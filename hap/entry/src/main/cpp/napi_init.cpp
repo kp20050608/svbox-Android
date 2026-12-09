@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 #include "android_runtime.h"
 #include "daemon_manager.h"
+#include "host_benchmark.h"
+#include "exec_tier_probe.h"
 #include "shared_app_pool.h"
 #include "xz_tiny.h"
 #include "ohos_bridge/audio_bridge.h"
@@ -11,6 +13,7 @@
 #include "ohos_bridge/usb_bridge.h"
 
 #include <ace/xcomponent/native_interface_xcomponent.h>
+#include <arkui/ui_input_event.h>
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
@@ -319,6 +322,27 @@ void DispatchMouseEventCB(OH_NativeXComponent* component, void* window) {
 }
 
 void DispatchHoverEventCB(OH_NativeXComponent*, bool) {}
+
+void DispatchAxisEventCB(OH_NativeXComponent* component, ArkUI_UIInputEvent* event,
+                         ArkUI_UIInputEvent_Type type) {
+    if (!component || !event || type != ARKUI_UIINPUTEVENT_TYPE_AXIS) return;
+    std::string instId;
+    int32_t slot = 0;
+    bool isDaemonTarget = ParseXCTarget(component, instId, slot);
+    float x = OH_ArkUI_PointerEvent_GetX(event);
+    float y = OH_ArkUI_PointerEvent_GetY(event);
+    float dx = static_cast<float>(OH_ArkUI_AxisEvent_GetHorizontalAxisValue(event));
+    float dy = static_cast<float>(OH_ArkUI_AxisEvent_GetVerticalAxisValue(event));
+    float pinch = static_cast<float>(OH_ArkUI_AxisEvent_GetPinchAxisScaleValue(event));
+    int32_t action = OH_ArkUI_AxisEvent_GetAxisAction(event);
+    int32_t srcType = OH_ArkUI_UIInputEvent_GetSourceType(event);
+    if (isDaemonTarget) {
+        svbox_daemon::DaemonManager::Instance().SendAxis(
+            instId, slot, x, y, dx, dy, pinch, action, srcType);
+        return;
+    }
+    InputBridge::Instance().InjectAxisForDisplay(slot, x, y, dx, dy, pinch, action, srcType);
+}
 
 static std::atomic<bool> g_xcCtrlLeftDown{false};
 static std::atomic<bool> g_xcCtrlRightDown{false};
@@ -651,6 +675,42 @@ napi_value SetArm32TranslatorModeNapi(napi_env env, napi_callback_info info) {
     AndroidRuntime::Instance().SetArm32TranslatorMode(mode);
     napi_value out = nullptr;
     napi_get_boolean(env, true, &out);
+    return out;
+}
+
+napi_value SetExecutionModeNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string mode = argc > 0 ? GetStringArg(env, args[0]) : "auto";
+    AndroidRuntime::Instance().SetExecutionMode(mode);
+    napi_value out = nullptr;
+    napi_get_boolean(env, true, &out);
+    return out;
+}
+
+napi_value GetExecutionModeNapi(napi_env env, napi_callback_info) {
+    std::string mode = AndroidRuntime::Instance().ExecutionMode();
+    napi_value out = nullptr;
+    napi_create_string_utf8(env, mode.c_str(), mode.size(), &out);
+    return out;
+}
+
+napi_value GetHybridJitStatsNapi(napi_env env, napi_callback_info) {
+    std::string json = AndroidRuntime::Instance().GetHybridJitStatsJson();
+    napi_value out = nullptr;
+    napi_create_string_utf8(env, json.c_str(), json.size(), &out);
+    return out;
+}
+
+napi_value SendAotControlCommandNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string cmd = argc > 0 ? GetStringArg(env, args[0]) : "status";
+    std::string json = AndroidRuntime::Instance().SendAotControlCommand(cmd);
+    napi_value out = nullptr;
+    napi_create_string_utf8(env, json.c_str(), json.size(), &out);
     return out;
 }
 
@@ -1803,6 +1863,12 @@ napi_value GetStatusNapi(napi_env env, napi_callback_info info) {
     const bool useGfx = rt.UseGfxstream();
 
     setBool("running", rt.IsRunning());
+    setStr("executionMode", rt.ExecutionMode());
+    setStr("executionTier", rt.ExecutionTierId());
+    setStr("executionTierLabel", rt.ExecutionTierLabel());
+    setStr("executionTierDetail", rt.ExecutionTierDetail());
+    setBool("fortAvailable", rt.IsFortAvailable());
+    setBool("shieldLocked", rt.IsShieldLocked());
     setBool("paused", rt.IsPaused());
     setBool("connected", useGfx ? gfx.IsConnected() : hwc.IsConnected());
     setBool("wmAgentReady", rt.IsWmAgentReady());
@@ -2504,6 +2570,17 @@ napi_value GetHostCapabilityNapi(napi_env env, napi_callback_info info) {
     setU32("memTotalMb", cap.memTotalMb);
     setU32("memAvailableMb", cap.memAvailableMb);
     setU32("safeMemBudgetMb", cap.safeMemBudgetMb);
+    {
+        auto ti = svbox_phone::DetectExecutionTier(true);
+        setStr("executionMode", ti.requestedMode);
+        setStr("executionTier", ti.id);
+        setStr("executionTierLabel", ti.label);
+        setStr("executionTierDetail", ti.detail);
+        setBool("wasmCacheEnabled", ti.wasmCacheEnabled);
+        setBool("tier1HwAvailable", ti.tier1HwAvailable);
+        setBool("tier2HwAvailable", ti.fortAvailable);
+        setBool("phoneTargetBuild", ti.phoneTargetBuild);
+    }
     setU32("maxSingleInstanceMemMb", cap.maxSingleInstanceMemMb);
     setU32("freeDiskMb", cap.freeDiskMb);
     setBool("vulkanSupported", cap.vulkanSupported);
@@ -2568,6 +2645,7 @@ napi_value DaemonStartAsyncNapi(napi_env env, napi_callback_info info) {
         ctx->cfg.gpuMode = GetObjStrProp(env, o, "gpuMode", "vulkan");
         ctx->cfg.syscallMode = GetObjStrProp(env, o, "syscallMode", "adaptive");
         ctx->cfg.arm32TranslatorMode = GetObjStrProp(env, o, "arm32TranslatorMode", "auto");
+        ctx->cfg.executionMode = GetObjStrProp(env, o, "executionMode", "auto");
         ctx->cfg.refreshRate = GetObjIntProp(env, o, "refreshRate", 60);
         ctx->cfg.sandboxTempDir = GetObjStrProp(env, o, "sandboxTempDir", "");
         ctx->cfg.svboxPath = GetObjStrProp(env, o, "svboxPath", "");
@@ -2986,6 +3064,65 @@ napi_value DaemonGetImeStateNapi(napi_env env, napi_callback_info info) {
     return out;
 }
 
+napi_value RunHostBenchmarkAsyncNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    auto* ctx = new DaemonStrAsyncCtx();
+    ctx->arg1 = argc > 0 ? GetStringArg(env, args[0]) : "/tmp";
+    napi_value promise = nullptr;
+    napi_create_promise(env, &ctx->deferred, &promise);
+    napi_value resName = nullptr;
+    napi_create_string_utf8(env, "RunHostBenchmark", NAPI_AUTO_LENGTH, &resName);
+    napi_create_async_work(
+        env, nullptr, resName,
+        [](napi_env, void* data) {
+            auto* c = static_cast<DaemonStrAsyncCtx*>(data);
+            c->result = svbox_bench::RunHostBenchmarkJson(c->arg1);
+        },
+        [](napi_env env, napi_status, void* data) {
+            auto* c = static_cast<DaemonStrAsyncCtx*>(data);
+            napi_value val = nullptr;
+            napi_create_string_utf8(env, c->result.c_str(), c->result.size(), &val);
+            napi_resolve_deferred(env, c->deferred, val);
+            napi_delete_async_work(env, c->work);
+            delete c;
+        },
+        ctx, &ctx->work);
+    napi_queue_async_work(env, ctx->work);
+    return promise;
+}
+
+napi_value ProbeHostEnvAndFeaturesAsyncNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    auto* ctx = new DaemonStrAsyncCtx();
+    ctx->arg1 = argc > 0 ? GetStringArg(env, args[0]) : "";
+    ctx->arg2 = argc > 1 ? GetStringArg(env, args[1]) : "/tmp";
+    napi_value promise = nullptr;
+    napi_create_promise(env, &ctx->deferred, &promise);
+    napi_value resName = nullptr;
+    napi_create_string_utf8(env, "ProbeHostEnvAndFeatures", NAPI_AUTO_LENGTH, &resName);
+    napi_create_async_work(
+        env, nullptr, resName,
+        [](napi_env, void* data) {
+            auto* c = static_cast<DaemonStrAsyncCtx*>(data);
+            c->result = svbox_bench::ProbeHostEnvAndFeaturesJson(c->arg1, c->arg2);
+        },
+        [](napi_env env, napi_status, void* data) {
+            auto* c = static_cast<DaemonStrAsyncCtx*>(data);
+            napi_value val = nullptr;
+            napi_create_string_utf8(env, c->result.c_str(), c->result.size(), &val);
+            napi_resolve_deferred(env, c->deferred, val);
+            napi_delete_async_work(env, c->work);
+            delete c;
+        },
+        ctx, &ctx->work);
+    napi_queue_async_work(env, ctx->work);
+    return promise;
+}
+
 napi_value DaemonGetIconsDirNapi(napi_env env, napi_callback_info info) {
     size_t argc = 1;
     napi_value args[1] = {};
@@ -2994,6 +3131,40 @@ napi_value DaemonGetIconsDirNapi(napi_env env, napi_callback_info info) {
     std::string dir = svbox_daemon::DaemonManager::Instance().GetIconsDir(id);
     napi_value out = nullptr;
     napi_create_string_utf8(env, dir.c_str(), NAPI_AUTO_LENGTH, &out);
+    return out;
+}
+
+napi_value SetSandboxFilesNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (argc >= 1) {
+        AndroidRuntime::Instance().SetSandboxFiles(GetStringArg(env, args[0]));
+    }
+    napi_value out = nullptr;
+    napi_get_undefined(env, &out);
+    return out;
+}
+
+napi_value DaemonSendAxisNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 9;
+    napi_value args[9] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (argc >= 7) {
+        std::string instId = GetStringArg(env, args[0]);
+        int32_t slot = GetInt32Arg(env, args[1], 0);
+        float x = static_cast<float>(GetDoubleArg(env, args[2], 0.0));
+        float y = static_cast<float>(GetDoubleArg(env, args[3], 0.0));
+        float dx = static_cast<float>(GetDoubleArg(env, args[4], 0.0));
+        float dy = static_cast<float>(GetDoubleArg(env, args[5], 0.0));
+        float pinch = static_cast<float>(GetDoubleArg(env, args[6], 0.0));
+        int32_t action = argc >= 8 ? GetInt32Arg(env, args[7], 0) : 0;
+        int32_t srcType = argc >= 9 ? GetInt32Arg(env, args[8], 1) : 1;
+        svbox_daemon::DaemonManager::Instance().SendAxis(
+            instId, slot, x, y, dx, dy, pinch, action, srcType);
+    }
+    napi_value out = nullptr;
+    napi_get_undefined(env, &out);
     return out;
 }
 
@@ -3033,6 +3204,10 @@ napi_value Init(napi_env env, napi_value exports) {
         { "setGpuMode", nullptr, SetGpuModeNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "setSyscallMode", nullptr, SetSyscallModeNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "setArm32TranslatorMode", nullptr, SetArm32TranslatorModeNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "setExecutionMode", nullptr, SetExecutionModeNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "getExecutionMode", nullptr, GetExecutionModeNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "getHybridJitStats", nullptr, GetHybridJitStatsNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "sendAotControlCommand", nullptr, SendAotControlCommandNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "getArm32TranslatorInfo", nullptr, GetArm32TranslatorInfoNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "installArm32TranslatorAsync", nullptr, InstallArm32TranslatorAsyncNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "removeArm32TranslatorAsync", nullptr, RemoveArm32TranslatorAsyncNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
@@ -3098,6 +3273,8 @@ napi_value Init(napi_env env, napi_value exports) {
         { "daemonSetMuted", nullptr, DaemonSetMutedNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "daemonSendNavKey", nullptr, DaemonSendNavKeyNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "daemonSendScroll", nullptr, DaemonSendScrollNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "daemonSendAxis", nullptr, DaemonSendAxisNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "setSandboxFiles", nullptr, SetSandboxFilesNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "daemonSetDisplay0Rotation", nullptr, DaemonSetDisplay0RotationNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "daemonSetPausedAsync", nullptr, DaemonSetPausedAsyncNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "daemonInstallApkAsync", nullptr, DaemonInstallApkAsyncNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
@@ -3107,6 +3284,8 @@ napi_value Init(napi_env env, napi_value exports) {
         { "daemonSetHostImeActive", nullptr, DaemonSetHostImeActiveNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "daemonGetImeState", nullptr, DaemonGetImeStateNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "daemonGetIconsDir", nullptr, DaemonGetIconsDirNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "runHostBenchmarkAsync", nullptr, RunHostBenchmarkAsyncNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "probeHostEnvAndFeaturesAsync", nullptr, ProbeHostEnvAndFeaturesAsyncNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
     };
     napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);
 
@@ -3116,9 +3295,10 @@ napi_value Init(napi_env env, napi_value exports) {
         if (napi_unwrap(env, xcVal, reinterpret_cast<void**>(&nativeXC)) == napi_ok && nativeXC) {
             OH_NativeXComponent_RegisterCallback(nativeXC, &g_xcCallback);
             OH_NativeXComponent_RegisterMouseEventCallback(nativeXC, &g_mouseCallback);
+            OH_NativeXComponent_RegisterUIInputEventCallback(nativeXC, DispatchAxisEventCB, ARKUI_UIINPUTEVENT_TYPE_AXIS);
             OH_NativeXComponent_RegisterKeyEventCallbackWithResult(nativeXC, DispatchKeyEventCB);
             OH_NativeXComponent_RegisterBlurEventCallback(nativeXC, OnBlurEventCB);
-            OH_LOG_INFO(LOG_APP, "Registered OH_NativeXComponent Surface + Touch + Mouse + Key + Blur callbacks");
+            OH_LOG_INFO(LOG_APP, "Registered OH_NativeXComponent Surface + Touch + Mouse + Axis + Key + Blur callbacks");
         }
     }
     return exports;

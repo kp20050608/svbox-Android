@@ -40,6 +40,7 @@ struct StartConfig {
     std::string gpuMode = "vulkan";
     std::string syscallMode = "adaptive";
     std::string arm32TranslatorMode = "auto";
+    std::string executionMode = "auto";
     int32_t refreshRate = 60;
 
     std::string sandboxTempDir;
@@ -116,6 +117,8 @@ public:
     void SendMouse(const std::string& instanceId, int32_t slot, int32_t action,
                    int32_t button, float x, float y);
     void SendScroll(const std::string& instanceId, int32_t slot, float x, float y, float deltaY);
+    void SendAxis(const std::string& instanceId, int32_t slot, float x, float y,
+                  float deltaX, float deltaY, float pinchScale, int32_t axisAction, int32_t sourceType);
     void SendOhosKey(const std::string& instanceId, int32_t slot, int32_t keyCode, bool down);
     void SendNavKey(const std::string& instanceId, int32_t slot, const std::string& key);
     void SendText(const std::string& instanceId, int32_t slot, const std::string& text);

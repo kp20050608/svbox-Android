@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <stdint.h>
 #include <stddef.h>
+#include <sys/auxv.h>
 #include <sys/mman.h>
 
 extern "C" {
@@ -142,6 +143,8 @@ struct TrampSeg {
     uint64_t vaddr;
     uint64_t filesz;
     uint64_t memsz;
+    uint64_t prot;
+    uint64_t direct_ok;
 };
 
 struct TrampProt {
@@ -182,7 +185,7 @@ static_assert(offsetof(TrampPlan, prot_count) == 88, "TrampPlan layout");
 static_assert(offsetof(TrampPlan, rand_vaddr) == 96, "TrampPlan layout");
 static_assert(offsetof(TrampPlan, rand_val) == 104, "TrampPlan layout");
 static_assert(sizeof(TrampUnmap) == 16, "TrampUnmap size");
-static_assert(sizeof(TrampSeg) == 32, "TrampSeg size");
+static_assert(sizeof(TrampSeg) == 48, "TrampSeg size");
 static_assert(sizeof(TrampProt) == 24, "TrampProt size");
 
 struct KeepRange {
@@ -463,36 +466,79 @@ struct HostScalarAuxv {
 };
 
 size_t ReadHostScalarAuxv(HostScalarAuxv* out, size_t cap) {
-    long fd = RawSyscall(kNrOpenat, AT_FDCWD,
-                         reinterpret_cast<long>("/proc/self/auxv"),
-                         O_RDONLY | O_CLOEXEC, 0);
-    if (fd < 0) return 0;
-    uint64_t raw[128];
-    long n = RawSyscall(kNrRead, fd, reinterpret_cast<long>(raw), sizeof(raw));
-    RawSyscall(kNrClose, fd);
-    if (n <= 0) return 0;
-    size_t pairs = static_cast<size_t>(n) / (2 * sizeof(uint64_t));
+    static constexpr uint64_t kScalarTypes[] = {
+        AT_HWCAP,
+        AT_CLKTCK,
+        AT_FLAGS,
+        26 /* AT_HWCAP2 */,
+        33 /* AT_SYSINFO_EHDR */,
+        19 /* AT_DCACHEBSIZE */,
+        20 /* AT_ICACHEBSIZE */,
+        21 /* AT_UCACHEBSIZE */,
+        51 /* AT_MINSIGSTKSZ */,
+    };
+
     size_t count = 0;
-    for (size_t i = 0; i < pairs && count < cap; ++i) {
-        uint64_t t = raw[i * 2];
-        uint64_t v = raw[i * 2 + 1];
-        if (t == AT_NULL) break;
-        switch (t) {
-            case AT_HWCAP:
-            case AT_CLKTCK:
-            case AT_FLAGS:
-            case 26 /* AT_HWCAP2 */:
-            case 33 /* AT_SYSINFO_EHDR */:
-            case 19 /* AT_DCACHEBSIZE */:
-            case 20 /* AT_ICACHEBSIZE */:
-            case 21 /* AT_UCACHEBSIZE */:
-            case 51 /* AT_MINSIGSTKSZ */:
-                out[count++] = {t, v};
-                break;
-            default:
-                break;
+    // Prefer libc's in-memory getauxval() first: in release normal_hap builds
+    // (PR_SET_DUMPABLE=0 / SELinux), open("/proc/self/auxv") fails with EACCES,
+    // which previously left AT_CLKTCK unset (0) and crashed Android system_server
+    // in ProcessCpuTracker.<init> (1000 / sysconf(_SC_CLK_TCK) -> divide by zero).
+    for (uint64_t t : kScalarTypes) {
+        if (count >= cap) break;
+        errno = 0;
+        unsigned long v = getauxval(static_cast<unsigned long>(t));
+        if (v != 0 || (errno == 0 && t == AT_FLAGS)) {
+            out[count++] = {t, static_cast<uint64_t>(v)};
         }
     }
+
+    if (count == 0) {
+        long fd = RawSyscall(kNrOpenat, AT_FDCWD,
+                             reinterpret_cast<long>("/proc/self/auxv"),
+                             O_RDONLY | O_CLOEXEC, 0);
+        if (fd >= 0) {
+            uint64_t raw[128];
+            long n = RawSyscall(kNrRead, fd, reinterpret_cast<long>(raw), sizeof(raw));
+            RawSyscall(kNrClose, fd);
+            if (n > 0) {
+                size_t pairs = static_cast<size_t>(n) / (2 * sizeof(uint64_t));
+                for (size_t i = 0; i < pairs && count < cap; ++i) {
+                    uint64_t t = raw[i * 2];
+                    uint64_t v = raw[i * 2 + 1];
+                    if (t == AT_NULL) break;
+                    switch (t) {
+                        case AT_HWCAP:
+                        case AT_CLKTCK:
+                        case AT_FLAGS:
+                        case 26 /* AT_HWCAP2 */:
+                        case 33 /* AT_SYSINFO_EHDR */:
+                        case 19 /* AT_DCACHEBSIZE */:
+                        case 20 /* AT_ICACHEBSIZE */:
+                        case 21 /* AT_UCACHEBSIZE */:
+                        case 51 /* AT_MINSIGSTKSZ */:
+                            out[count++] = {t, v};
+                            break;
+                        default:
+                            break;
+                    }
+                }
+            }
+        }
+    }
+
+    // Always guarantee a valid non-zero AT_CLKTCK (standard USER_HZ = 100).
+    bool hasClktck = false;
+    for (size_t i = 0; i < count; ++i) {
+        if (out[i].type == AT_CLKTCK) {
+            if (out[i].val == 0) out[i].val = 100;
+            hasClktck = true;
+            break;
+        }
+    }
+    if (!hasClktck && count < cap) {
+        out[count++] = {AT_CLKTCK, 100};
+    }
+
     return count;
 }
 
@@ -515,6 +561,107 @@ void* MmapAvoiding(size_t len, int prot, int extraFlags,
         RawSyscall(kNrMunmap, static_cast<long>(lo), static_cast<long>(len));
     }
     return MAP_FAILED;
+}
+
+// Locate the backing signed ELF file and file-page offset of an address inside
+// this shared library via /proc/self/maps, then map it directly PROT_READ|PROT_EXEC
+// at a safe address outside target ELF & new stack (zero anonymous mprotect(+X)!).
+bool MapFileBackedTramp(uint64_t codeStart, size_t codeSize,
+                        const uint64_t* hints, size_t hintCount,
+                        const KeepRange* avoid, size_t avoidCount,
+                        uint64_t* mapBaseOut, size_t* mapLenOut, uint64_t* entryOut) {
+    long fd = RawSyscall(kNrOpenat, AT_FDCWD, reinterpret_cast<long>("/proc/self/maps"),
+                         O_RDONLY | O_CLOEXEC, 0);
+    if (fd < 0) return false;
+    char buf[4096];
+    char line[512];
+    size_t lineLen = 0;
+    uint64_t vmaStart = 0, vmaFileOff = 0;
+    char backingPath[256];
+    backingPath[0] = '\0';
+    bool found = false;
+
+    auto processLine = [&]() {
+        if (found || lineLen == 0) return;
+        line[lineLen] = '\0';
+        const char* p = line;
+        uint64_t lo = 0, hi = 0, foff = 0;
+        if (!ParseHex(&p, &lo) || *p != '-') return;
+        ++p;
+        if (!ParseHex(&p, &hi) || *p != ' ') return;
+        if (codeStart < lo || codeStart + codeSize > hi) return;
+        ++p;
+        while (*p && *p != ' ') ++p; // perms
+        while (*p == ' ') ++p;
+        if (!ParseHex(&p, &foff)) return;
+        while (*p == ' ') ++p;
+        while (*p && *p != ' ') ++p; // dev
+        while (*p == ' ') ++p;
+        while (*p && *p != ' ') ++p; // inode
+        while (*p == ' ') ++p;
+        if (*p != '/') return;
+        size_t pi = 0;
+        while (*p && *p != '\n' && *p != '\r' && pi + 1 < sizeof(backingPath)) {
+            backingPath[pi++] = *p++;
+        }
+        backingPath[pi] = '\0';
+        vmaStart = lo;
+        vmaFileOff = foff;
+        found = (pi > 0);
+    };
+
+    while (!found) {
+        long nr = RawSyscall(kNrRead, fd, reinterpret_cast<long>(buf), sizeof(buf));
+        if (nr <= 0) break;
+        for (long i = 0; i < nr; ++i) {
+            if (buf[i] == '\n') {
+                processLine();
+                lineLen = 0;
+                if (found) break;
+            } else if (lineLen + 1 < sizeof(line)) {
+                line[lineLen++] = buf[i];
+            }
+        }
+    }
+    if (!found && lineLen > 0) processLine();
+    RawSyscall(kNrClose, fd);
+    if (!found) return false;
+
+    uint64_t fileAddr = vmaFileOff + (codeStart - vmaStart);
+    uint64_t filePgOff = AlignDown(fileAddr, kPageSize);
+    uint64_t inPageOff = fileAddr - filePgOff;
+    size_t mapLen = static_cast<size_t>(AlignUp(inPageOff + codeSize, kPageSize));
+
+    long tfd = RawSyscall(kNrOpenat, AT_FDCWD, reinterpret_cast<long>(backingPath),
+                          O_RDONLY | O_CLOEXEC, 0);
+    if (tfd < 0) return false;
+
+    void* mapped = MAP_FAILED;
+    for (size_t hi = 0; hi < hintCount; ++hi) {
+        long r = RawSyscall(kNrMmap, static_cast<long>(hints[hi]), static_cast<long>(mapLen),
+                            PROT_READ | PROT_EXEC, MAP_PRIVATE, tfd, static_cast<long>(filePgOff));
+        if (r < 0 && r > -4096) continue;
+        uint64_t base = static_cast<uint64_t>(r);
+        bool bad = false;
+        for (size_t a = 0; a < avoidCount; ++a) {
+            if (RangesOverlap(base, base + mapLen, avoid[a].lo, avoid[a].hi)) {
+                bad = true;
+                break;
+            }
+        }
+        if (!bad) {
+            mapped = reinterpret_cast<void*>(base);
+            break;
+        }
+        RawSyscall(kNrMunmap, static_cast<long>(base), static_cast<long>(mapLen));
+    }
+    RawSyscall(kNrClose, tfd);
+    if (mapped == MAP_FAILED) return false;
+
+    *mapBaseOut = reinterpret_cast<uint64_t>(mapped);
+    *mapLenOut = mapLen;
+    *entryOut = reinterpret_cast<uint64_t>(mapped) + inPageOff;
+    return true;
 }
 
 } // namespace
@@ -612,7 +759,7 @@ extern "C" int UserspaceExecStaticElf(const char* elfPath,
             if (ph.p_flags & PF_W) prot |= PROT_WRITE;
             if (ph.p_flags & PF_X) prot |= PROT_EXEC;
 
-            segs[segCount] = {ph.p_offset, ph.p_vaddr, ph.p_filesz, ph.p_memsz};
+            segs[segCount] = {ph.p_offset, ph.p_vaddr, ph.p_filesz, ph.p_memsz, prot, 0};
             segPgLo[segCount] = plo;
             segPgHi[segCount] = phi;
             segProt[segCount] = prot;
@@ -623,6 +770,52 @@ extern "C" int UserspaceExecStaticElf(const char* elfPath,
         RawSyscall(kNrClose, elfFd);
         errno = ENOEXEC;
         return -1;
+    }
+
+    // Only probe direct file-backed mmap(PROT_READ|PROT_EXEC) for bundle-signed ELFs
+    // under /data/storage/el1/bundle/. On HarmonyOS, mmap(PROT_READ|PROT_EXEC) on an
+    // unsigned file in el2 may return a valid VA and only fail with CODE_SIGN SIGKILL
+    // on first instruction fetch, so unsigned el2 binaries must use the anonymous copy path.
+    bool elfDirectExecOk = false;
+    static constexpr const char kBundlePrefix[] = "/data/storage/el1/bundle/";
+    bool isBundleSignedPath = true;
+    for (size_t k = 0; kBundlePrefix[k]; ++k) {
+        if (elfPath[k] != kBundlePrefix[k]) {
+            isBundleSignedPath = false;
+            break;
+        }
+    }
+    if (isBundleSignedPath) {
+        for (size_t i = 0; i < segCount; ++i) {
+            if ((segProt[i] & PROT_EXEC) && !(segProt[i] & PROT_WRITE) &&
+                segs[i].filesz == segs[i].memsz &&
+                (segs[i].file_off & (kPageSize - 1)) == (segs[i].vaddr & (kPageSize - 1))) {
+                uint64_t offPg = AlignDown(segs[i].file_off, kPageSize);
+                long pr = RawSyscall(kNrMmap, 0, static_cast<long>(kPageSize),
+                                     PROT_READ | PROT_EXEC, MAP_PRIVATE, elfFd,
+                                     static_cast<long>(offPg));
+                if (!(pr < 0 && pr > -4096)) {
+                    RawSyscall(kNrMunmap, pr, static_cast<long>(kPageSize));
+                    elfDirectExecOk = true;
+                }
+                break;
+            }
+        }
+    }
+    if (elfDirectExecOk) {
+        for (size_t i = 0; i < segCount; ++i) {
+            if (!(segProt[i] & PROT_WRITE) && segs[i].filesz == segs[i].memsz &&
+                (segs[i].file_off & (kPageSize - 1)) == (segs[i].vaddr & (kPageSize - 1))) {
+                bool overlaps = false;
+                for (size_t j = 0; j < segCount; ++j) {
+                    if (i != j && RangesOverlap(segPgLo[i], segPgHi[i], segPgLo[j], segPgHi[j])) {
+                        overlaps = true;
+                        break;
+                    }
+                }
+                if (!overlaps) segs[i].direct_ok = 1;
+            }
+        }
     }
 
     // Build disjoint sorted page-protection ranges (handles overlapping/gapped PT_LOADs cleanly)
@@ -655,11 +848,14 @@ extern "C" int UserspaceExecStaticElf(const char* elfPath,
         uint64_t lo = bounds[i];
         uint64_t hi = bounds[i + 1];
         uint64_t p = 0;
+        bool coveredDirect = false;
         for (size_t s = 0; s < segCount; ++s) {
             if (segPgLo[s] <= lo && hi <= segPgHi[s]) {
                 p |= segProt[s];
+                if (segs[s].direct_ok) coveredDirect = true;
             }
         }
+        if (coveredDirect) continue;
         if (protCount > 0 &&
             prots[protCount - 1].addr + prots[protCount - 1].len == lo &&
             prots[protCount - 1].prot == p) {
@@ -687,7 +883,9 @@ extern "C" int UserspaceExecStaticElf(const char* elfPath,
     uint64_t stackBase = reinterpret_cast<uint64_t>(stackMem);
     uint64_t stackTop = stackBase + kNewStackSize;
 
-    // Allocate 1-page trampoline avoiding target ELF and new stack
+    // Map trampoline avoiding target ELF and new stack.
+    // Prefer direct file-backed PROT_READ|PROT_EXEC remap of signed libentry.so
+    // (zero anonymous mprotect(+X), zero PR_HM_JIT); fall back to anonymous copy.
     const KeepRange trampAvoid[2] = {
         {minPg, maxPg},
         {stackBase, stackTop},
@@ -695,47 +893,53 @@ extern "C" int UserspaceExecStaticElf(const char* elfPath,
     const uint64_t trampHints[4] = {
         0x3ef0000000ULL, 0x3ee0000000ULL, 0x5f00000000ULL, 0
     };
-    void* trampMem = MmapAvoiding(kPageSize, PROT_READ | PROT_WRITE, 0,
-                                  trampHints, 4, trampAvoid, 2, true);
-    if (trampMem == MAP_FAILED) {
-        RawSyscall(kNrMunmap, static_cast<long>(stackBase), static_cast<long>(kNewStackSize));
-        RawSyscall(kNrClose, elfFd);
-        errno = ENOMEM;
-        return -1;
-    }
-    uint64_t trampBase = reinterpret_cast<uint64_t>(trampMem);
-
     size_t trampSize = static_cast<size_t>(userspace_exec_tramp_end - userspace_exec_tramp_start);
     if (trampSize == 0 || trampSize > kPageSize) {
-        RawSyscall(kNrMunmap, static_cast<long>(trampBase), static_cast<long>(kPageSize));
         RawSyscall(kNrMunmap, static_cast<long>(stackBase), static_cast<long>(kNewStackSize));
         RawSyscall(kNrClose, elfFd);
         errno = ENOEXEC;
         return -1;
     }
-    MemCpy(trampMem, userspace_exec_tramp_start, trampSize);
-    // Fast path: try direct mprotect first (succeeds directly with
-    // ALLOW_WRITABLE_CODE_MEMORY without touching PR_HM_JIT).
-    long mpRc = RawSyscall(kNrMprotect, static_cast<long>(trampBase),
-                           static_cast<long>(kPageSize), PROT_READ | PROT_EXEC);
-    if (mpRc != 0) {
-        for (int attempt = 0; attempt < 32; ++attempt) {
-            RawSyscall(kNrPrctl, kPrHmJit, 0, 0, 0, 0);
-            mpRc = RawSyscall(kNrMprotect, static_cast<long>(trampBase),
-                              static_cast<long>(kPageSize), PROT_READ | PROT_EXEC);
-            RawSyscall(kNrPrctl, kPrHmJit, 0, 1, 0, 0);
-            if (mpRc == 0) break;
-            RawSyscall(kNrSchedYield);
+    uint64_t trampBase = 0;
+    size_t trampMapLen = kPageSize;
+    uint64_t trampEntry = 0;
+    bool trampFileMapped = MapFileBackedTramp(
+        reinterpret_cast<uint64_t>(userspace_exec_tramp_start), trampSize,
+        trampHints, 4, trampAvoid, 2, &trampBase, &trampMapLen, &trampEntry);
+    if (!trampFileMapped) {
+        void* trampMem = MmapAvoiding(kPageSize, PROT_READ | PROT_WRITE, 0,
+                                      trampHints, 4, trampAvoid, 2, true);
+        if (trampMem == MAP_FAILED) {
+            RawSyscall(kNrMunmap, static_cast<long>(stackBase), static_cast<long>(kNewStackSize));
+            RawSyscall(kNrClose, elfFd);
+            errno = ENOMEM;
+            return -1;
         }
+        trampBase = reinterpret_cast<uint64_t>(trampMem);
+        trampMapLen = kPageSize;
+        trampEntry = trampBase;
+        MemCpy(trampMem, userspace_exec_tramp_start, trampSize);
+        long mpRc = RawSyscall(kNrMprotect, static_cast<long>(trampBase),
+                               static_cast<long>(kPageSize), PROT_READ | PROT_EXEC);
+        if (mpRc != 0) {
+            for (int attempt = 0; attempt < 32; ++attempt) {
+                RawSyscall(kNrPrctl, kPrHmJit, 0, 0, 0, 0);
+                mpRc = RawSyscall(kNrMprotect, static_cast<long>(trampBase),
+                                  static_cast<long>(kPageSize), PROT_READ | PROT_EXEC);
+                RawSyscall(kNrPrctl, kPrHmJit, 0, 1, 0, 0);
+                if (mpRc == 0) break;
+                RawSyscall(kNrSchedYield);
+            }
+        }
+        if (mpRc != 0) {
+            RawSyscall(kNrMunmap, static_cast<long>(trampBase), static_cast<long>(kPageSize));
+            RawSyscall(kNrMunmap, static_cast<long>(stackBase), static_cast<long>(kNewStackSize));
+            RawSyscall(kNrClose, elfFd);
+            errno = (mpRc < 0 && mpRc > -4096) ? static_cast<int>(-mpRc) : EACCES;
+            return -1;
+        }
+        FlushICache(trampMem, trampSize);
     }
-    if (mpRc != 0) {
-        RawSyscall(kNrMunmap, static_cast<long>(trampBase), static_cast<long>(kPageSize));
-        RawSyscall(kNrMunmap, static_cast<long>(stackBase), static_cast<long>(kNewStackSize));
-        RawSyscall(kNrClose, elfFd);
-        errno = (mpRc < 0 && mpRc > -4096) ? static_cast<int>(-mpRc) : EACCES;
-        return -1;
-    }
-    FlushICache(trampMem, trampSize);
 
     // Random bytes for AT_RANDOM and optional PT_OHOS_RANDOMDATA
     uint8_t randBytes[24];
@@ -769,7 +973,7 @@ extern "C" int UserspaceExecStaticElf(const char* elfPath,
     // AT_EXECFN string
     size_t execfnLen = StrLen(elfPath) + 1;
     if (cursor < planLimit + execfnLen + 65536) {
-        RawSyscall(kNrMunmap, static_cast<long>(trampBase), static_cast<long>(kPageSize));
+        RawSyscall(kNrMunmap, static_cast<long>(trampBase), static_cast<long>(trampMapLen));
         RawSyscall(kNrMunmap, static_cast<long>(stackBase), static_cast<long>(kNewStackSize));
         RawSyscall(kNrClose, elfFd);
         errno = E2BIG;
@@ -794,7 +998,7 @@ extern "C" int UserspaceExecStaticElf(const char* elfPath,
     size_t vecBytes = vecWords * sizeof(uint64_t);
 
     if (cursor < planLimit + totalStrBytes + vecBytes + 4096) {
-        RawSyscall(kNrMunmap, static_cast<long>(trampBase), static_cast<long>(kPageSize));
+        RawSyscall(kNrMunmap, static_cast<long>(trampBase), static_cast<long>(trampMapLen));
         RawSyscall(kNrMunmap, static_cast<long>(stackBase), static_cast<long>(kNewStackSize));
         RawSyscall(kNrClose, elfFd);
         errno = E2BIG;
@@ -868,7 +1072,7 @@ extern "C" int UserspaceExecStaticElf(const char* elfPath,
 
     KeepRange keeps[4] = {
         {stackBase, stackTop},
-        {trampBase, trampBase + kPageSize},
+        {trampBase, trampBase + trampMapLen},
         {0, 0},
         {0, 0},
     };
@@ -904,7 +1108,7 @@ extern "C" int UserspaceExecStaticElf(const char* elfPath,
     ResetExecKernelState((argc > 0 && argv[0] && argv[0][0]) ? argv[0] : elfPath);
 
     using TrampFn = void (*)(TrampPlan*);
-    auto tramp = reinterpret_cast<TrampFn>(trampBase);
+    auto tramp = reinterpret_cast<TrampFn>(trampEntry);
     tramp(plan);
 
     // Unreachable

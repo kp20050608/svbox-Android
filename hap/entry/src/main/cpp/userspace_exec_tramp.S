@@ -36,9 +36,15 @@ userspace_exec_tramp_start:
 .Lunmap_done:
 
     /* ------------------------------------------------------------
-     * Phase 2: mmap() bounding range [map_base, map_base + map_len)
-     *          as RW anonymous memory (zeros .bss automatically)
+     * Phase 2: Explicitly clear target bounding range, then mmap()
+     *          [map_base, map_base + map_len) as RW anonymous memory
+     *          (zeros .bss automatically).
      * ------------------------------------------------------------ */
+    ldr     x0, [x19, #32]      /* map_base */
+    ldr     x1, [x19, #40]      /* map_len */
+    mov     x8, #215            /* __NR_munmap */
+    svc     #0
+
     ldr     x0, [x19, #32]      /* map_base */
     ldr     x1, [x19, #40]      /* map_len */
     mov     x2, #3              /* PROT_READ | PROT_WRITE */
@@ -52,16 +58,39 @@ userspace_exec_tramp_start:
     b.ne    .Lfail_mmap
 
     /* ------------------------------------------------------------
-     * Phase 3: pread64() every PT_LOAD segment's file bytes
+     * Phase 3: Map non-writable direct_ok segments directly from
+     *          elf_fd via MAP_PRIVATE|MAP_FIXED (zero W^X/mprotect),
+     *          or pread64() segment bytes for RW/fallback segments.
+     *          TrampSeg (48 bytes):
+     *            +0: file_off, +8: vaddr, +16: filesz, +24: memsz,
+     *            +32: prot, +40: direct_ok
      * ------------------------------------------------------------ */
     ldr     x20, [x19, #64]     /* seg_ptr */
     ldr     x21, [x19, #72]     /* seg_count */
     ldr     x22, [x19, #24]     /* elf_fd */
 .Lseg_loop:
     cbz     x21, .Lseg_done
-    ldp     x23, x24, [x20, #0] /* x23 = file_off, x24 = vaddr */
-    ldr     x25, [x20, #16]     /* x25 = filesz */
-    add     x20, x20, #32
+    ldp     x23, x24, [x20, #0]  /* x23 = file_off, x24 = vaddr */
+    ldp     x25, x26, [x20, #16] /* x25 = filesz,   x26 = memsz */
+    ldp     x27, x28, [x20, #32] /* x27 = prot,     x28 = direct_ok */
+    add     x20, x20, #48
+    cbz     x28, .Lread_loop
+    /* Direct file-backed MAP_PRIVATE|MAP_FIXED mapping (zero mprotect(+X)) */
+    and     x9, x24, #~0xfff     /* plo = vaddr & ~4095 */
+    add     x10, x24, x26        /* vaddr + memsz */
+    add     x10, x10, #0xfff
+    and     x10, x10, #~0xfff    /* phi = AlignUp(vaddr + memsz, 4096) */
+    sub     x1, x10, x9          /* len = phi - plo */
+    mov     x0, x9               /* addr = plo */
+    mov     x2, x27              /* prot */
+    mov     x3, #0x12            /* MAP_PRIVATE | MAP_FIXED */
+    mov     x4, x22              /* fd = elf_fd */
+    and     x5, x23, #~0xfff     /* offset = file_off & ~4095 */
+    mov     x8, #222             /* __NR_mmap */
+    svc     #0
+    cmp     x0, x9
+    b.ne    .Lfail_mmap
+    b       .Lseg_next
 .Lread_loop:
     cbz     x25, .Lseg_next
     mov     x0, x22             /* fd */

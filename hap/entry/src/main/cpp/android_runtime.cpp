@@ -4,6 +4,7 @@
  * graphics HALs, SurfaceFlinger, and either BootAnimation demo or full
  * Android 14 (Zygote64 -> system_server) using svbox. */
 #include "android_runtime.h"
+#include "exec_tier_probe.h"
 #include "shared_app_pool.h"
 #include "userspace_exec.h"
 #include "ohos_bridge/audio_bridge.h"
@@ -1353,7 +1354,12 @@ bool ExtractTarToDir(const std::string& tarPath,
             std::string targetRel = CleanTarPath(linkName);
             if (!targetRel.empty()) {
                 unlink(full.c_str());
-                link((dstDir + "/" + targetRel).c_str(), full.c_str());
+                const std::string targetFull = dstDir + "/" + targetRel;
+                if (link(targetFull.c_str(), full.c_str()) != 0) {
+                    if (!CopyRegularFile(targetFull, full)) {
+                        deferredSymlinks.emplace_back(rel, "/" + targetRel);
+                    }
+                }
             }
             if (!skipExact(padded)) { close(fd); return false; }
         } else if (type == '0' || type == '\0') {
@@ -1434,6 +1440,86 @@ void AndroidRuntime::SetStatus(const std::string& s) {
 std::string AndroidRuntime::StatusText() const {
     std::lock_guard<std::mutex> lk(mu_);
     return status_;
+}
+
+void AndroidRuntime::SetExecutionMode(const std::string& mode) {
+    svbox_phone::SetExecutionMode(mode);
+}
+
+std::string AndroidRuntime::ExecutionMode() const {
+    return svbox_phone::GetExecutionMode();
+}
+
+std::string AndroidRuntime::ExecutionTierId() const {
+    return svbox_phone::DetectExecutionTier().id;
+}
+
+std::string AndroidRuntime::ExecutionTierLabel() const {
+    return svbox_phone::DetectExecutionTier().label;
+}
+
+std::string AndroidRuntime::ExecutionTierDetail() const {
+    return svbox_phone::DetectExecutionTier().detail;
+}
+
+bool AndroidRuntime::IsFortAvailable() const {
+    return svbox_phone::DetectExecutionTier(true).fortAvailable;
+}
+
+bool AndroidRuntime::IsShieldLocked() const {
+    return svbox_phone::DetectExecutionTier().shieldLocked;
+}
+
+std::string AndroidRuntime::SendAotControlCommand(const std::string& cmd) const {
+    if (!hybridJitServer_.IsRunning()) {
+        return "{\"ok\":false,\"error\":\"HybridJitServer not running\"}";
+    }
+    return hybridJitServer_.SendAotControlCommand(cmd);
+}
+
+std::string AndroidRuntime::GetHybridJitStatsJson() const {
+    if (hybridJitServer_.IsRunning()) {
+        return hybridJitServer_.GetStatsJson();
+    }
+    // Even in strict native / Shield Mode (server not started), still report deny-log events!
+    std::string denyPath;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        denyPath = execDenyLogPath_;
+        if (denyPath.empty() && !sandboxFiles_.empty()) {
+            std::string cand = sandboxFiles_ + "/hap_logs/exec_deny.log";
+            if (FileExists(cand)) denyPath = cand;
+        }
+    }
+    uint64_t deniedCount = 0;
+    std::string lastLib;
+    std::vector<std::string> libs;
+    svbox_hybrid::HybridJitServer::ParseDenyLog(denyPath, deniedCount, lastLib, libs);
+    auto ti = svbox_phone::DetectExecutionTier();
+    auto esc = [](const std::string& s) {
+        std::string o;
+        for (unsigned char c : s) {
+            if (c == '\\') o += "\\\\";
+            else if (c == '"') o += "\\\"";
+            else if (c >= 0x20) o.push_back(static_cast<char>(c));
+        }
+        return o;
+    };
+    std::string out = std::string("{\"running\":false,\"fortAvailable\":") +
+        (ti.fortAvailable ? "true" : "false") +
+        ",\"l2bReady\":false,\"sessionsConnected\":0,\"l2bCalls\":0,\"l2bExecNs\":0,"
+        "\"l3CompiledFuncs\":0,\"l3DbtCalls\":0,\"l3CacheHits\":0,\"l3ExecNs\":0,\"l3InterpCalls\":0,"
+        "\"deniedCount\":" + std::to_string(deniedCount) +
+        ",\"lastDeniedLib\":\"" + esc(lastLib) +
+        "\",\"detail\":\"" + esc(ti.detail) + "\",\"deniedLibs\":[";
+    for (size_t i = 0; i < libs.size(); ++i) {
+        if (i) out.push_back(',');
+        out.push_back('"');
+        out += esc(libs[i]);
+        out.push_back('"');
+    }
+    out += "]}";
+    return out;
 }
 
 std::string AndroidRuntime::Profile() const {
@@ -1893,6 +1979,7 @@ void AndroidRuntime::ReapBootAnimation() {
 std::string AndroidRuntime::TrimMemory() {
     if (!running_.load()) return "Not running";
     if (paused_.load()) return "Paused";
+    if (!wmAgentReady_.load()) return "Booting";
     bool expected = false;
     if (!trimBusy_.compare_exchange_strong(expected, true)) {
         return "Trimming";
@@ -2352,13 +2439,44 @@ std::vector<std::string> AndroidRuntime::BaseSvboxArgs(bool includeStorageSubmou
         "--seccomp-backstop",
         "--trap-sigsys",
     });
-    if (syscallMode == "pure_seccomp") {
+    const bool useSignedHsp = svbox_phone::ShouldUseSignedHspNative();
+    if (useSignedHsp || syscallMode == "pure_seccomp") {
         args.push_back("--no-inline-patch");
     } else if (syscallMode != "inline") {
         args.push_back("--no-inline-patch-prefix");
         args.push_back("/data");
         args.push_back("--no-inline-patch-prefix");
         args.push_back("/data_mirror");
+    }
+    if (useSignedHsp && !signedPayloadPath_.empty()) {
+        args.push_back("--payload");
+        args.push_back(signedPayloadPath_);
+    }
+    if (useSignedHsp && !signedRoFileMapPath_.empty()) {
+        args.push_back("--ro-file-map");
+        args.push_back(signedRoFileMapPath_);
+    }
+    if (useSignedHsp) {
+        const std::string bridgePath = "/data/storage/el1/bundle/libs/arm64/libsvbox_hybrid_bridge.so";
+        if (activeHybridJit_.load() && !hybridRpcSockPath_.empty() && FileExists(bridgePath)) {
+            args.push_back("--ro-exec-policy");
+            args.push_back("hybrid");
+            args.push_back("--hybrid-bridge");
+            args.push_back(bridgePath);
+            args.push_back("--hybrid-rpc-sock");
+            args.push_back(hybridRpcSockPath_);
+            args.push_back("--hybrid-arena-gb");
+            args.push_back("4");
+            args.push_back("--hybrid-arena-min-uid");
+            args.push_back("10000");
+        } else {
+            args.push_back("--ro-exec-policy");
+            args.push_back("strict");
+        }
+        if (!execDenyLogPath_.empty()) {
+            args.push_back("--exec-deny-log");
+            args.push_back(execDenyLogPath_);
+        }
     }
     args.insert(args.end(), {
         "--deny-memfd-prefix", "jit-",
@@ -2383,6 +2501,18 @@ std::vector<std::string> AndroidRuntime::BaseSvboxArgs(bool includeStorageSubmou
     if (FileExists(androidDir_ + "/hap_logs/enable_fault_log")) {
         args.push_back("--fault-log");
         args.push_back(androidDir_ + "/hap_logs/fault.log");
+    } else if (!shareHostDir_.empty() && FileExists(shareHostDir_ + "/enable_fault_log")) {
+        args.push_back("--fault-log");
+        args.push_back(shareHostDir_ + "/fault.log");
+    } else if (useSignedHsp) {
+        const std::string logBase = FileExists(androidDir_)
+            ? (androidDir_ + "/hap_logs")
+            : (sandboxFiles_ + "/hap_logs");
+        const std::string faultLogDir = (instanceTag_.empty() || instanceTag_ == "inst_0")
+            ? logBase
+            : (logBase + "/" + instanceTag_);
+        args.push_back("--fault-log");
+        args.push_back(faultLogDir + "/fault.log");
     }
     if (has32Bit_ && !qemuArmPath_.empty()) {
         args.push_back("--binfmt");
@@ -2628,6 +2758,8 @@ pid_t AndroidRuntime::Spawn(const std::vector<std::string>& argv,
         cenv.push_back(nullptr);
     }
 
+    const bool useSignedHsp = svbox_phone::ShouldUseSignedHspNative();
+
     pid_t pid = -1;
     for (int attempt = 0; attempt < 4; ++attempt) {
         pid = fork();
@@ -2708,6 +2840,11 @@ pid_t AndroidRuntime::Spawn(const std::vector<std::string>& argv,
         }
         extern char** environ;
         char* const* envVec = useCleanEnv ? cenv.data() : environ;
+        if (useSignedHsp) {
+            // Tier 1S (Zero-WCM Signed-HSP Native 1.0x): built-in host daemons run natively
+            // in-lib; svbox loader/payload/guest ELFs map directly from signed HAP/HSP libs.
+            svbox_phone::TryExecBuiltinDaemonInChild(argv);
+        }
         // Launch static AArch64 ELFs (svbox, svbox-binderd, svbox-propd, svbox-net)
         // directly in userspace without execve(2) — eliminates HNP and code-signing
         // restrictions uniformly across HarmonyOS PC, Tablet, and Phone.
@@ -3246,6 +3383,58 @@ std::string AndroidRuntime::DataSubdir() const {
     return dataSubdir_;
 }
 
+void AndroidRuntime::SetSandboxFiles(const std::string& filesDir) {
+    if (filesDir.empty()) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    sandboxFiles_ = filesDir;
+}
+
+void AndroidRuntime::QueueScrollInject(int displaySlot, float nx, float ny, float vscroll, float hscroll) {
+    if (!running_.load() || !wmAgentReady_.load()) return;
+    if (displaySlot < 0 || displaySlot > 8) return;
+    {
+        std::lock_guard<std::mutex> lk(scrollMu_);
+        PendingScroll& ps = pendingScroll_[displaySlot];
+        ps.nx = nx;
+        ps.ny = ny;
+        ps.vscroll = std::clamp(ps.vscroll + vscroll, -24.0f, 24.0f);
+        ps.hscroll = std::clamp(ps.hscroll + hscroll, -24.0f, 24.0f);
+        ps.pending = true;
+    }
+    scrollCv_.notify_one();
+}
+
+void AndroidRuntime::ScrollInjectLoop() {
+    while (true) {
+        int slot = -1;
+        PendingScroll item;
+        {
+            std::unique_lock<std::mutex> lk(scrollMu_);
+            scrollCv_.wait(lk, [this]() {
+                if (scrollThreadStop_ || !running_.load()) return true;
+                for (int i = 0; i <= 8; ++i) {
+                    if (pendingScroll_[i].pending) return true;
+                }
+                return false;
+            });
+            if (scrollThreadStop_ || !running_.load()) break;
+            for (int i = 0; i <= 8; ++i) {
+                if (pendingScroll_[i].pending) {
+                    slot = i;
+                    item = pendingScroll_[i];
+                    pendingScroll_[i] = PendingScroll{};
+                    break;
+                }
+            }
+        }
+        if (slot < 0 || !running_.load() || !wmAgentReady_.load()) continue;
+        char cmdBuf[128];
+        std::snprintf(cmdBuf, sizeof(cmdBuf), "INJECT_SCROLL %d %.4f %.4f %.3f %.3f",
+                      slot, item.nx, item.ny, item.vscroll, item.hscroll);
+        WmRpc(cmdBuf, 350);
+    }
+}
+
 static std::string ResolveWritableShareDir(const std::string& sandboxFiles) {
     auto tryDir = [](const std::string& p) -> bool {
         if (p.empty()) return false;
@@ -3439,6 +3628,8 @@ std::string AndroidRuntime::Start(const std::string& sandboxTempDir,
     } else {
         if (hasUsableSandboxRootfs(imgRedroid64)) {
             rootfs = imgRedroid64;
+        } else if (hasUsableSandboxRootfs(sandboxRootfs)) {
+            rootfs = sandboxRootfs;
         } else if (FileExists(sandboxRootfs + "/.imported_a14_v2") ||
                    FileExists(sandboxRootfs + "/.imported_a14_v1") ||
                    FileExists(rootfsTar)) {
@@ -3450,11 +3641,15 @@ std::string AndroidRuntime::Start(const std::string& sandboxTempDir,
     }
     (void)imgRedroid3264Ready;
 
-    OH_LOG_INFO(LOG_APP, "AndroidRuntime::Start temp=%{public}s svbox=%{public}s img=%{public}s rootfs=%{public}s mode=%{public}s %dx%d",
-                sandboxTempDir.c_str(), resolvedSvbox.c_str(), chosenBaseImage.c_str(), rootfs.c_str(), mode.c_str(), width, height);
-    if (!FileExists(resolvedSvbox)) return "Missing svbox binary: " + resolvedSvbox;
-    if (!FileExists(binderd)) return "Missing svbox-binderd: " + binderd;
-    if (!FileExists(propd)) return "Missing svbox-propd: " + propd;
+    const auto tierInfo = svbox_phone::DetectExecutionTier();
+    const bool useSignedHsp = (tierInfo.tier == svbox_phone::ExecutionTier::kTier1SignedHsp);
+    OH_LOG_INFO(LOG_APP, "AndroidRuntime::Start tier=%{public}s temp=%{public}s svbox=%{public}s img=%{public}s rootfs=%{public}s mode=%{public}s %dx%d",
+                tierInfo.id.c_str(), sandboxTempDir.c_str(), resolvedSvbox.c_str(), chosenBaseImage.c_str(), rootfs.c_str(), mode.c_str(), width, height);
+    if (!useSignedHsp) {
+        if (!FileExists(resolvedSvbox)) return "Missing svbox binary: " + resolvedSvbox;
+        if (!FileExists(binderd)) return "Missing svbox-binderd: " + binderd;
+        if (!FileExists(propd)) return "Missing svbox-propd: " + propd;
+    }
     if (!useSandboxTar && !useSandboxTar3264 && !hasRootfs(rootfs)) {
         return "Missing Android 14 rootfs at: " + rootfs;
     }
@@ -3478,7 +3673,19 @@ std::string AndroidRuntime::Start(const std::string& sandboxTempDir,
         ? SharedAppPool::LayerRoot(sandboxFiles) : "";
     adbPort_.store(ProbeFreeTcpPort(adbPort_.load()));
     shareHostDir_ = ResolveWritableShareDir(sandboxFiles);
-    svboxPath_ = resolvedSvbox;
+    signedPayloadPath_.clear();
+    signedHspLibsDir_.clear();
+    signedManifestSrc_.clear();
+    signedRoFileMapPath_.clear();
+    if (useSignedHsp) {
+        const auto hsp = svbox_phone::GetSignedHspPaths();
+        svboxPath_ = hsp.loaderPath;
+        signedPayloadPath_ = hsp.payloadPath;
+        signedHspLibsDir_ = hsp.hspLibsDir;
+        signedManifestSrc_ = sandboxFiles + "/signed_elf_manifest.tsv";
+    } else {
+        svboxPath_ = resolvedSvbox;
+    }
     qemuArmPath_ = resolvedQemuArm;
     arm32BinfmtFlags_ = "H0";
     arm32UsesCompat32_ = false;
@@ -3538,7 +3745,8 @@ std::string AndroidRuntime::Start(const std::string& sandboxTempDir,
     gpuGuest32Dir_ = gpuGuest32Dir;
     androidDir_ = androidDir;
     rootfs_ = rootfs;
-    has32Bit_ = ((useSandboxTar3264 || (!useSandboxTar && FileExists(rootfs + "/system/bin/app_process32"))) &&
+    has32Bit_ = (!useSignedHsp &&
+                 (useSandboxTar3264 || (!useSandboxTar && FileExists(rootfs + "/system/bin/app_process32"))) &&
                  !qemuArmPath_.empty());
     OH_LOG_INFO(LOG_APP, "AndroidRuntime::Start 32-bit support=%{public}d qemu=%{public}s gpu32=%{public}s",
                 has32Bit_ ? 1 : 0, qemuArmPath_.c_str(), gpuGuest32Dir_.c_str());
@@ -4204,15 +4412,135 @@ void AndroidRuntime::LogdwLoop(std::string sockPath, std::string outPath) {
             out.flush();
         }
         if (prio >= 6 && tagLen > 0) {
-            if ((tagLen == 4 && std::memcmp(tag, "artd", 4) == 0) ||
+            if (svbox_phone::ShouldUseSignedHspNative() ||
+                (tagLen == 4 && std::memcmp(tag, "artd", 4) == 0) ||
+                (tagLen == 4 && std::memcmp(tag, "libc", 4) == 0) ||
+                (tagLen == 6 && std::memcmp(tag, "linker", 6) == 0) ||
                 (tagLen >= 7 && std::memcmp(tag, "dex2oat", 7) == 0) ||
                 (tagLen == 10 && std::memcmp(tag, "ArtService", 10) == 0) ||
                 (tagLen == 8 && std::memcmp(tag, "art_exec", 8) == 0) ||
-                (tagLen == 7 && std::memcmp(tag, "profman", 7) == 0)) {
+                (tagLen == 7 && std::memcmp(tag, "profman", 7) == 0) ||
+                (tagLen == 6 && std::memcmp(tag, "Zygote", 6) == 0) ||
+                (tagLen == 14 && std::memcmp(tag, "AndroidRuntime", 14) == 0) ||
+                (tagLen == 12 && std::memcmp(tag, "SystemServer", 12) == 0) ||
+                (tagLen == 14 && std::memcmp(tag, "SurfaceFlinger", 14) == 0) ||
+                (tagLen == 20 && std::memcmp(tag, "SystemServiceManager", 20) == 0) ||
+                (tagLen == 15 && std::memcmp(tag, "ActivityManager", 15) == 0)) {
                 std::string tStr(tag, tagLen);
-                std::string mStr(msg, std::min<size_t>(msgLen, 360));
-                OH_LOG_WARN(LOG_APP, "[logcat %{public}c/%{public}s] %{public}s",
-                            pc, tStr.c_str(), mStr.c_str());
+                std::string mStr(msg, std::min<size_t>(msgLen, 480));
+                OH_LOG_WARN(LOG_APP, "[logcat %{public}c/%{public}s(%{public}u)] %{public}s",
+                            pc, tStr.c_str(), static_cast<unsigned>(tid), mStr.c_str());
+
+                // Auto-recover when Android ActivityManager cancels a launch because a dying
+                // ProcessRecord refused to die (otherwise SplashScreenStartingWindow stays frozen
+                // on the app's logo forever until the user manually force-stops the package).
+                if (tagLen == 15 && std::memcmp(tag, "ActivityManager", 15) == 0 &&
+                    mStr.find("refused to die while trying to launch") != std::string::npos) {
+                    size_t prPos = mStr.find("ProcessRecord{");
+                    size_t spPos = (prPos != std::string::npos) ? mStr.find(' ', prPos + 14) : std::string::npos;
+                    size_t colPos = (spPos != std::string::npos) ? mStr.find(':', spPos + 1) : std::string::npos;
+                    size_t slPos = (colPos != std::string::npos) ? mStr.find('/', colPos + 1) : std::string::npos;
+                    if (spPos != std::string::npos && colPos != std::string::npos &&
+                        slPos != std::string::npos && colPos > spPos + 1 && slPos > colPos + 1) {
+                        int stalePid = std::atoi(mStr.substr(spPos + 1, colPos - spPos - 1).c_str());
+                        if (stalePid <= 1) {
+                            size_t brPos = mStr.find("} ", slPos);
+                            if (brPos != std::string::npos) {
+                                stalePid = std::atoi(mStr.c_str() + brPos + 2);
+                            }
+                        }
+                        std::string procName = mStr.substr(colPos + 1, slPos - colPos - 1);
+                        size_t subPos = procName.find(':');
+                        std::string pkg = (subPos != std::string::npos) ? procName.substr(0, subPos) : procName;
+                        bool pkgValid = !pkg.empty() && pkg.size() <= 160;
+                        for (char c : pkg) {
+                            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                                  (c >= '0' && c <= '9') || c == '.' || c == '_')) {
+                                pkgValid = false;
+                                break;
+                            }
+                        }
+                        if (pkgValid) {
+                            static std::mutex sRecoverMu;
+                            static std::unordered_map<std::string, std::chrono::steady_clock::time_point> sLastRecover;
+                            const auto nowTp = std::chrono::steady_clock::now();
+                            bool shouldRecover = false;
+                            {
+                                std::lock_guard<std::mutex> lk(sRecoverMu);
+                                auto it = sLastRecover.find(pkg);
+                                if (it == sLastRecover.end() ||
+                                    std::chrono::duration_cast<std::chrono::milliseconds>(nowTp - it->second).count() >= 4000) {
+                                    sLastRecover[pkg] = nowTp;
+                                    shouldRecover = true;
+                                }
+                            }
+                            if (shouldRecover) {
+                                const bool isActivityLaunch =
+                                    (mStr.find("activity") != std::string::npos) ||
+                                    (mStr.find("Activity") != std::string::npos);
+                                OH_LOG_WARN(LOG_APP,
+                                            "Auto-recovering wedged process pid=%{public}d pkg=%{public}s after AM refused-to-die",
+                                            stalePid, pkg.c_str());
+                                std::thread([this, stalePid, pkg, isActivityLaunch]() {
+                                    if (!running_.load()) return;
+                                    std::string sh;
+                                    if (stalePid > 1) {
+                                        sh += "kill -9 " + std::to_string(stalePid) + " 2>/dev/null || true; ";
+                                    }
+                                    sh += "am force-stop " + pkg + " 2>/dev/null || true";
+                                    (void)RunGuestCmd(sh, "");
+                                    if (!SleepCancelableMs(250) || !running_.load()) return;
+                                    int32_t slot = FindDisplaySlotForPkg(pkg);
+                                    if (slot >= 1) {
+                                        std::string rep = WmRpc("LAUNCH_APP " + std::to_string(slot) + " " + pkg, 8000);
+                                        OH_LOG_WARN(LOG_APP, "Auto-relaunch pkg=%{public}s on slot=%{public}d -> %{public}s",
+                                                    pkg.c_str(), slot, rep.c_str());
+                                    } else if (isActivityLaunch) {
+                                        std::string rep = WmRpc("LAUNCH_APP 0 " + pkg, 8000);
+                                        OH_LOG_WARN(LOG_APP, "Auto-relaunch pkg=%{public}s on display0 -> %{public}s",
+                                                    pkg.c_str(), rep.c_str());
+                                    }
+                                }).detach();
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (false) {
+            if ((tagLen == 6 && std::memcmp(tag, "Zygote", 6) == 0) ||
+                (tagLen == 12 && std::memcmp(tag, "SystemServer", 12) == 0) ||
+                (tagLen == 20 && std::memcmp(tag, "SystemServiceManager", 20) == 0) ||
+                (tagLen == 14 && std::memcmp(tag, "SurfaceFlinger", 14) == 0) ||
+                (tagLen == 13 && std::memcmp(tag, "BootAnimation", 13) == 0) ||
+                (tagLen == 15 && std::memcmp(tag, "ActivityManager", 15) == 0) ||
+                (tagLen == 19 && std::memcmp(tag, "ActivityTaskManager", 19) == 0) ||
+                (tagLen == 14 && std::memcmp(tag, "PackageManager", 14) == 0) ||
+                (tagLen == 13 && std::memcmp(tag, "WindowManager", 13) == 0) ||
+                (tagLen == 8  && std::memcmp(tag, "Watchdog", 8) == 0) ||
+                (tagLen == 12 && std::memcmp(tag, "SvboxWmAgent", 12) == 0) ||
+                (tagLen == 14 && std::memcmp(tag, "AndroidRuntime", 14) == 0) ||
+                (tagLen >= 10 && std::memcmp(tag, "Permission", 10) == 0) ||
+                (tagLen >= 16 && std::memcmp(tag, "ServiceConnector", 16) == 0) ||
+                (tagLen == 14 && std::memcmp(tag, "ActivityThread", 14) == 0) ||
+                (tagLen >= 8  && std::memcmp(tag, "SystemUI", 8) == 0) ||
+                (tagLen >= 8  && std::memcmp(tag, "Launcher", 8) == 0) ||
+                (tagLen == 9  && std::memcmp(tag, "LoadedApk", 9) == 0) ||
+                (tagLen == 11 && std::memcmp(tag, "RoleManager", 11) == 0) ||
+                (tagLen == 11 && std::memcmp(tag, "RoleService", 11) == 0) ||
+                (tagLen == 14 && std::memcmp(tag, "ActiveServices", 14) == 0) ||
+                (tagLen == 21 && std::memcmp(tag, "ContentProviderHelper", 21) == 0) ||
+                (tagLen == 16 && std::memcmp(tag, "SettingsProvider", 16) == 0) ||
+                (tagLen == 6  && std::memcmp(tag, "Binder", 6) == 0) ||
+                (tagLen == 10 && std::memcmp(tag, "JavaBinder", 10) == 0) ||
+                (tagLen == 6  && std::memcmp(tag, "Parcel", 6) == 0) ||
+                (tagLen == 10 && std::memcmp(tag, "System.err", 10) == 0) ||
+                (tagLen == 14 && std::memcmp(tag, "IPCThreadState", 14) == 0) ||
+                (tagLen == 11 && std::memcmp(tag, "ContextImpl", 11) == 0) ||
+                (tagLen == 12 && std::memcmp(tag, "AssetManager", 12) == 0)) {
+                std::string tStr(tag, tagLen);
+                std::string mStr(msg, std::min<size_t>(msgLen, 320));
+                OH_LOG_WARN(LOG_APP, "[pvm-boot %{public}c/%{public}s(%{public}u)] %{public}s",
+                            pc, tStr.c_str(), static_cast<unsigned>(tid), mStr.c_str());
             }
         }
     }
@@ -4624,6 +4952,16 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
             "dalvik.vm.heapminfree=8m\n"
             "dalvik.vm.heapmaxfree=24m\n";
     }
+    const bool useSignedHspProps = svbox_phone::ShouldUseSignedHspNative();
+    if (useSignedHspProps) {
+        // Under Zero-WCM Signed-HSP Native, disable ART runtime JIT
+        // (avoids anonymous mprotect(RX) on Phone; system .oat/.odex already run 1.0x natively).
+        // Keep pm.dexopt.*=verify and enable pure-data .art App Image (RW only, 0 PROT_EXEC) warmup!
+        memProps += "dalvik.vm.usejit=false\n";
+        memProps += "dalvik.vm.usejitprofiles=true\n";
+        memProps += "dalvik.vm.appimageformat=lz4\n";
+    }
+    const char* dexoptFilter = useSignedHspProps ? "verify" : "speed-profile";
     memProps +=
         "dalvik.vm.madvise.artfile.size=33554432\n"
         "dalvik.vm.madvise.odexfile.size=16777216\n"
@@ -4635,16 +4973,16 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
         "dalvik.vm.dex2oat-Xmx=512m\n"
         "dalvik.vm.dex2oat-resolve-startup-strings=true\n"
         "dalvik.vm.dex2oat-minidebuginfo=false\n"
-        "pm.dexopt.install=speed-profile\n"
-        "pm.dexopt.install-fast=speed-profile\n"
-        "pm.dexopt.install-bulk=speed-profile\n"
+        "pm.dexopt.install=" + std::string(dexoptFilter) + "\n"
+        "pm.dexopt.install-fast=" + std::string(dexoptFilter) + "\n"
+        "pm.dexopt.install-bulk=" + std::string(dexoptFilter) + "\n"
         "pm.dexopt.install-bulk-downgraded=verify\n"
         "pm.dexopt.install-bulk-secondary=verify\n"
         "pm.dexopt.install-bulk-secondary-downgraded=verify\n"
         "pm.dexopt.first-boot=verify\n"
         "pm.dexopt.post-boot=verify\n"
-        "pm.dexopt.bg-dexopt=speed-profile\n"
-        "pm.dexopt.cmdline=speed-profile\n";
+        "pm.dexopt.bg-dexopt=" + std::string(dexoptFilter) + "\n"
+        "pm.dexopt.cmdline=" + std::string(dexoptFilter) + "\n";
 
     std::string abiProps;
     if (has32Bit_) {
@@ -4738,6 +5076,7 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
         ? logBase
         : (logBase + "/" + instanceTag_);
     MkdirP(logDir);
+    unlink((logDir + "/fault.log").c_str());
     int bootLogFd = open((logDir + "/boot.log").c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     struct ScopedFd { int fd; ~ScopedFd() { if (fd >= 0) close(fd); } } bootLogGuard{bootLogFd};
     auto logLine = [&](const std::string& s) {
@@ -4747,11 +5086,151 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
         }
         OH_LOG_INFO(LOG_APP, "%{public}s", s.c_str());
     };
-    logLine("BootWorker start: runBase=" + runBase_ + " dataBase=" + dataBase_ +
+    const bool useSignedHsp = svbox_phone::ShouldUseSignedHspNative();
+    const auto tierInfo = svbox_phone::DetectExecutionTier();
+    // Prepare strict/hybrid exec_deny.log and optional Host HybridJitServer (FORT OH_JSVM)
+    {
+        const std::string logBase = FileExists(androidDir_)
+            ? (androidDir_ + "/hap_logs")
+            : (sandboxFiles_ + "/hap_logs");
+        const std::string denyDir = (instanceTag_.empty() || instanceTag_ == "inst_0")
+            ? logBase
+            : (logBase + "/" + instanceTag_);
+        MkdirP(denyDir);
+        const std::string denyPath = denyDir + "/exec_deny.log";
+        (void)unlink(denyPath.c_str());
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            execDenyLogPath_ = denyPath;
+            hybridRpcSockPath_.clear();
+        }
+        activeHybridJit_.store(false);
+        hybridJitServer_.Stop();
+        if (useSignedHsp && tierInfo.hybridJitActive) {
+            MkdirP(runBase_ + "/ipc");
+            MkdirP(dataBase_ + "/cache/hybrid_wcache");
+            MkdirP(dataBase_ + "/cache/aot_decrypted_snapshots");
+            svbox_hybrid::HybridJitConfig hcfg;
+            hcfg.sockPath = runBase_ + "/ipc/hybrid_jit.sock";
+            hcfg.aotCtlSockPath = runBase_ + "/ipc/aot_ctl.sock";
+            hcfg.aotStatusPath = runBase_ + "/ipc/aot_status.json";
+            hcfg.wasmLibsDir = sandboxFiles_ + "/wasm_libs";
+            hcfg.wasmCacheDir = dataBase_ + "/cache/hybrid_wcache";
+            hcfg.aotSnapshotDir = dataBase_ + "/cache/aot_decrypted_snapshots";
+            hcfg.androidDataDir = dataBase_ + "/data";
+            hcfg.signedManifestPath = signedManifestSrc_;
+            hcfg.execDenyLogPath = denyPath;
+            hcfg.inProcess = false;
+            if (hybridJitServer_.Start(hcfg)) {
+                auto hs = hybridJitServer_.GetStats();
+                if (hs.fortAvailable) {
+                    {
+                        std::lock_guard<std::mutex> lk(mu_);
+                        hybridRpcSockPath_ = hcfg.sockPath;
+                    }
+                    activeHybridJit_.store(true);
+                    OH_LOG_WARN(LOG_APP, "Hybrid JIT FORT active (l2b=%{public}d, sock=%{public}s, detail=%{public}s)",
+                                hs.l2bReady ? 1 : 0, hcfg.sockPath.c_str(), hs.detail.c_str());
+                } else {
+                    OH_LOG_WARN(LOG_APP, "Hybrid JIT FORT probe negative -> locking strict native (%{public}s)",
+                                hs.detail.c_str());
+                    hybridJitServer_.Stop();
+                }
+            }
+        }
+    }
+    if (useSignedHsp && !signedHspLibsDir_.empty() && FileExists(signedManifestSrc_)) {
+        const std::string mapDst = runBase_ + "/signed_ro_file_map.tsv";
+        std::ifstream mfIn(signedManifestSrc_);
+        std::string mapOut;
+        mapOut.reserve(256 * 1024);
+        std::string line;
+        size_t mappedCount = 0;
+        size_t missingCount = 0;
+        while (std::getline(mfIn, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            auto tab = line.find('\t');
+            if (tab == std::string::npos || tab == 0 || tab + 1 >= line.size()) continue;
+            std::string guestPath = line.substr(0, tab);
+            auto tab2 = line.find('\t', tab + 1);
+            std::string soName = (tab2 == std::string::npos)
+                ? line.substr(tab + 1)
+                : line.substr(tab + 1, tab2 - (tab + 1));
+            std::string sliceSuffix = (tab2 == std::string::npos) ? std::string() : line.substr(tab2);
+            std::string hostSo = signedHspLibsDir_ + "/" + soName;
+            if (FileExists(hostSo)) {
+                mapOut += guestPath;
+                mapOut.push_back('\t');
+                mapOut += hostSo;
+                if (!sliceSuffix.empty()) {
+                    mapOut += sliceSuffix;
+                }
+                mapOut.push_back('\n');
+                ++mappedCount;
+                static const std::string kVndkCur = "/apex/com.android.vndk.current/";
+                if (sliceSuffix.empty() && guestPath.rfind(kVndkCur, 0) == 0) {
+                    mapOut += "/apex/com.android.vndk.v34/";
+                    mapOut += guestPath.substr(kVndkCur.size());
+                    mapOut.push_back('\t');
+                    mapOut += hostSo;
+                    mapOut.push_back('\n');
+                    ++mappedCount;
+                }
+            } else {
+                ++missingCount;
+            }
+        }
+        const std::string benchHostSo = "/data/storage/el1/bundle/libs/arm64/libsvbox_bench_guest.so";
+        if (FileExists(benchHostSo)) {
+            mapOut += "/data/local/tmp/svbox_bench_guest\t";
+            mapOut += benchHostSo;
+            mapOut.push_back('\n');
+            ++mappedCount;
+        }
+        if (mappedCount > 0) {
+            WriteFile(mapDst, mapOut);
+            if (FileExists(mapDst)) {
+                signedRoFileMapPath_ = mapDst;
+                OH_LOG_WARN(LOG_APP,
+                            "Tier 1S Signed-HSP map ready: entries=%{public}zu missing=%{public}zu dir=%{public}s",
+                            mappedCount, missingCount, signedHspLibsDir_.c_str());
+            } else {
+                OH_LOG_ERROR(LOG_APP, "Tier 1S Signed-HSP map write failed: %{public}s", mapDst.c_str());
+            }
+        } else {
+            OH_LOG_ERROR(LOG_APP,
+                         "Tier 1S Signed-HSP map generation failed (mapped=%{public}zu missing=%{public}zu)",
+                         mappedCount, missingCount);
+        }
+    } else if (useSignedHsp) {
+        OH_LOG_ERROR(LOG_APP,
+                     "Tier 1S Signed-HSP map skipped: dir=%{public}s manifest=%{public}s exists=%{public}d",
+                     signedHspLibsDir_.c_str(), signedManifestSrc_.c_str(),
+                     FileExists(signedManifestSrc_) ? 1 : 0);
+    }
+    // Always stage the 8 KB static-PIE bench binary into /data/local/tmp so vfs_exec reads valid
+    // ELF headers in both Tier 1 and Tier 1S (on Tier 1S, ro_file_map redirects exec_host to the
+    // officially signed bundle .so for zero-WCM execution).
+    {
+        const std::string benchHostSo = "/data/storage/el1/bundle/libs/arm64/libsvbox_bench_guest.so";
+        if (FileExists(benchHostSo)) {
+            MkdirP(dataBase_ + "/data/local/tmp");
+            const std::string dstBench = dataBase_ + "/data/local/tmp/svbox_bench_guest";
+            std::ifstream src(benchHostSo, std::ios::binary);
+            std::ofstream dst(dstBench, std::ios::binary | std::ios::trunc);
+            if (src && dst) {
+                dst << src.rdbuf();
+                dst.close();
+                chmod(dstBench.c_str(), 0755);
+            }
+        }
+    }
+    logLine("BootWorker start: tier=" + tierInfo.id + " (" + tierInfo.detail + ")" +
+            " runBase=" + runBase_ + " dataBase=" + dataBase_ +
             " mode=" + mode + " gpu=" + gpuModeSnap + " syscall=" + syscallModeSnap +
             " svbox=" + svboxPath_ + " binderd=" + binderd + " rootfs=" + rootfs_ +
             " gpuGuest=" + gpuGuestDir_ + " shareHost=" + shareHostDir_);
-    {
+    if (!useSignedHsp) {
         // Empirical probe of anonymous executable memory WITHOUT calling prctl(PR_HM_JIT)
         int rwxErr = 0, rxErr = 0, execOk = 0;
         void* pRwx = mmap(nullptr, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
@@ -4938,8 +5417,9 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
     Spawn({ binderd, sockDir + "/hwbinder.sock" }, false, logDir + "/hwbinderd.log");
     Spawn({ binderd, sockDir + "/vndbinder.sock" }, false, logDir + "/vndbinderd.log");
     netSockPath_.clear();
-    if (FileExists(svboxNet)) {
-        Spawn({ svboxNet,
+    if (useSignedHsp || FileExists(svboxNet)) {
+        std::string netCmd = (useSignedHsp && !FileExists(svboxNet)) ? "svbox-net" : svboxNet;
+        Spawn({ netCmd,
                 "--sock", sockDir + "/net.sock",
                 "--iface", "eth0:192.168.100.15/24:192.168.100.1:" + ethMac,
                 "--dns", "223.5.5.5",
@@ -5130,12 +5610,25 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
     }
 
     // Start Layer 2 ohos_bridge services (display, evdev touch/kbd/gamepad, OHAudio, USB/serial)
-    logdwThread_ = std::thread(&AndroidRuntime::LogdwLoop, this, sockDir + "/logdw", logDir + "/logcat.txt");
+    const std::string logcatPath = (!shareHostDir_.empty() && FileExists(shareHostDir_ + "/enable_fault_log"))
+        ? (shareHostDir_ + "/logcat.txt")
+        : (logDir + "/logcat.txt");
+    logdwThread_ = std::thread(&AndroidRuntime::LogdwLoop, this, sockDir + "/logdw", logcatPath);
     InputBridge::Instance().Start(sockDir + "/input_touch.sock", sockDir + "/input_kbd.sock",
                                   width, height, sockDir + "/input_gamepad.sock", true);
     for (int i = 1; i <= InputBridge::kMaxSecondaryDisplays; ++i) {
         InputBridge::Instance().StartSecondaryTouch(i, sockDir + "/input_touch_" + std::to_string(i) + ".sock");
     }
+    {
+        std::lock_guard<std::mutex> lk(scrollMu_);
+        scrollThreadStop_ = false;
+        for (int i = 0; i <= 8; ++i) pendingScroll_[i] = PendingScroll{};
+    }
+    scrollThread_ = std::thread(&AndroidRuntime::ScrollInjectLoop, this);
+    InputBridge::Instance().SetScrollInjectCallback(
+        [this](int slot, float nx, float ny, float vscroll, float hscroll) {
+            QueueScrollInject(slot, nx, ny, vscroll, hscroll);
+        });
     if (enableAudio_.load()) {
         AudioBridge::Instance().Start(ipcDir + "/audio.sock");
     }
@@ -5430,8 +5923,9 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
         }
         const bool useRealAudio = !audioHalPath_.empty() && FileExists(audioHalPath_) &&
                                   FileExists(rootfs_ + "/vendor/bin/hw/android.hardware.audio.service");
-        if (FileExists(netd)) {
-            std::vector<std::string> netdArgs = { netd, sockDir + "/binder.sock", "--data-dir", dataBase_ };
+        if (useSignedHsp || FileExists(netd)) {
+            std::string netdCmd = (useSignedHsp && !FileExists(netd)) ? "svbox-netd" : netd;
+            std::vector<std::string> netdArgs = { netdCmd, sockDir + "/binder.sock", "--data-dir", dataBase_ };
             if (!netSockPath_.empty()) {
                 netdArgs.push_back("--net-sock");
                 netdArgs.push_back(netSockPath_);
@@ -5471,10 +5965,14 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
             launchPaced("mediaserver", { "system/bin/mediaserver" });
         }
         {
-            // Remove legacy --jitless override now that svbox isolates guest seccomp
-            // from PR_HM_JIT and Chromium WebView V8 JIT CodeRange works natively.
             const std::string wvFlags = dataBase_ + "/data/local/tmp/webview-command-line";
-            unlink(wvFlags.c_str());
+            if (useSignedHsp) {
+                MkdirP(dataBase_ + "/data/local/tmp");
+                WriteFile(wvFlags, "chrome --js-flags=--jitless\n");
+                chmod(wvFlags.c_str(), 0644);
+            } else {
+                unlink(wvFlags.c_str());
+            }
         }
         // Native Android 14 64-bit adbd on TCP 127.0.0.1:5555 (only when root/debug is enabled)
         if (allowRoot && FileExists(rootfs_ + "/system/apex/com.android.adbd/bin/adbd")) {
@@ -5585,6 +6083,24 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
             launchPaced("gpuservice", { "-e", sfLdPath, "system/bin/gpuservice" });
         }
         if (FileExists(rootfs_ + "/system/bin/keystore2")) {
+            // Auto-heal corrupted keystore2 SQLite DB left by abrupt force-stop/power-loss,
+            // which otherwise causes keystore2 panic (SQLITE3 Error 26) and hangs TrustManagerService on boot.
+            const std::string ksDb = dataBase_ + "/data/misc/keystore/persistent.sqlite";
+            struct stat ksSt{};
+            if (stat(ksDb.c_str(), &ksSt) == 0 && ksSt.st_size > 0) {
+                char hdr[16] = {};
+                int kfd = open(ksDb.c_str(), O_RDONLY | O_CLOEXEC);
+                ssize_t kr = (kfd >= 0) ? read(kfd, hdr, sizeof(hdr)) : -1;
+                if (kfd >= 0) close(kfd);
+                if (kr != 16 || std::memcmp(hdr, "SQLite format 3\0", 16) != 0) {
+                    OH_LOG_WARN(LOG_APP, "Corrupted keystore2 DB detected (%s, size=%lld); resetting for clean boot",
+                                ksDb.c_str(), static_cast<long long>(ksSt.st_size));
+                    unlink(ksDb.c_str());
+                    unlink((ksDb + "-wal").c_str());
+                    unlink((ksDb + "-shm").c_str());
+                    unlink((ksDb + "-journal").c_str());
+                }
+            }
             launchPaced("keystore2", { "-e", sfLdPath, "system/bin/keystore2", "/data/misc/keystore" });
         }
         if (FileExists(rootfs_ + "/system/bin/credstore")) {
@@ -5699,33 +6215,68 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
                 int zst = 0;
                 pid_t wr = waitpid(zygPid, &zst, WNOHANG);
                 if (wr == zygPid || (kill(zygPid, 0) != 0 && errno == ESRCH)) {
-                    std::string lcLog;
+                    std::vector<std::string> hits;
                     {
                         std::ifstream lf(logDir + "/logcat.txt");
                         std::string ln;
-                        std::vector<std::string> hits;
                         int contextAfter = 0;
                         while (std::getline(lf, ln)) {
                             bool match = (ln.find("FATAL EXCEPTION") != std::string::npos ||
                                           ln.find("ZygoteFailure") != std::string::npos ||
                                           ln.find("CANNOT LINK") != std::string::npos ||
                                           ln.find("System zygote died") != std::string::npos ||
+                                          ln.find("Caused by:") != std::string::npos ||
                                           ln.find("Check failed") != std::string::npos);
                             if (match) {
-                                contextAfter = 6;
+                                contextAfter = 18;
                             }
                             if (match || contextAfter > 0) {
                                 hits.push_back(ln);
-                                if (hits.size() > 14) hits.erase(hits.begin());
+                                if (hits.size() > 40) hits.erase(hits.begin());
                                 if (!match && contextAfter > 0) contextAfter--;
                             }
                         }
-                        for (const auto& h : hits) {
-                            lcLog += h + " | ";
+                    }
+                    if (hits.empty()) {
+                        std::ifstream lf2(logDir + "/logcat.txt");
+                        std::string ln;
+                        while (std::getline(lf2, ln)) {
+                            if (ln.find("cutils-trace") != std::string::npos ||
+                                ln.find("APM_AudioPolicyManager") != std::string::npos ||
+                                ln.find("option[") != std::string::npos) {
+                                continue;
+                            }
+                            hits.push_back(ln);
+                            if (hits.size() > 30) hits.erase(hits.begin());
                         }
                     }
-                    OH_LOG_ERROR(LOG_APP, "Zygote64 (pid=%{public}d) exited unexpectedly during boot (status=0x%{public}x, retry=%{public}d) logcat=%{public}s",
-                                 static_cast<int>(zygPid), zst, zygRetries, lcLog.c_str());
+                    if (hits.empty()) {
+                        for (const char* extraLog : {"/servicemanager.log", "/mediaswcodec.log", "/logd.log"}) {
+                            std::ifstream ef(logDir + extraLog);
+                            std::string eln;
+                            while (std::getline(ef, eln)) {
+                                if (!eln.empty()) hits.push_back(std::string(extraLog + 1) + ": " + eln);
+                                if (hits.size() >= 12) break;
+                            }
+                            if (!hits.empty()) break;
+                        }
+                    }
+                    OH_LOG_ERROR(LOG_APP, "Zygote64 (pid=%{public}d) exited unexpectedly during boot (status=0x%{public}x, retry=%{public}d, lines=%{public}zu)",
+                                 static_cast<int>(zygPid), zst, zygRetries, hits.size());
+                    {
+                        std::string chunk;
+                        int chunkIdx = 0;
+                        for (const auto& h : hits) {
+                            if (chunk.size() + h.size() + 3 > 760 && !chunk.empty()) {
+                                OH_LOG_ERROR(LOG_APP, "Zygote64 crash[%d]: %{public}s", chunkIdx++, chunk.c_str());
+                                chunk.clear();
+                            }
+                            chunk += h + " | ";
+                        }
+                        if (!chunk.empty()) {
+                            OH_LOG_ERROR(LOG_APP, "Zygote64 crash[%d]: %{public}s", chunkIdx++, chunk.c_str());
+                        }
+                    }
                     if (zygRetries < 2 && running_.load() && zfd >= 0 && ufd >= 0) {
                         zygRetries++;
                         if (!SleepCancelableMs(400)) return true;
@@ -5816,8 +6367,9 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
                 wmAgentRespawns_.store(0);
                 SpawnWmAgentProcess(logDir);
 
-                // Wait up to 60s (240 * 250ms) for SvboxWmAgent + system_server core services
-                for (int i = 0; i < 240 && running_.load(); ++i) {
+                // Wait up to 300s (1200 * 250ms) for SvboxWmAgent + system_server core services
+                // (covers Tier 1 ~12s as well as Tier 2 Wasm JIT / Tier 3 cold boots)
+                for (int i = 0; i < 1200 && running_.load(); ++i) {
                     if ((i % 4) == 0 && checkZygoteDead()) return;
                     if (FileExists(wmSockCopy)) {
                         std::string resp = WmRpc("PING", 2000);
@@ -5951,6 +6503,8 @@ std::string AndroidRuntime::Stop() {
     std::lock_guard<std::mutex> stopLk(stopMu_);
     // Immediately stop host DisplayVk posting (lock-free) before guest teardown.
     GfxstreamBridge::Instance().SetVisible(false);
+    activeHybridJit_.store(false);
+    hybridJitServer_.Stop();
     FlushGuestStateBeforeStop();
     running_.store(false);
     paused_.store(false);
@@ -6011,8 +6565,27 @@ std::string AndroidRuntime::Stop() {
             if (*it > 0) {
                 kill(-(*it), SIGKILL);
                 kill(*it, SIGKILL);
-                int st = 0;
-                waitpid(*it, &st, WNOHANG);
+            }
+        }
+        // Bounded reap loop so SIGKILL'd Tier 2 / Tier 1 children (and reparented
+        // grandchildren) do not remain as defunct zombies in the host process.
+        if (!pidsCopy.empty()) {
+            for (int waited = 0; waited < 200; waited += 10) {
+                bool anyPending = false;
+                for (pid_t& p : pidsCopy) {
+                    if (p <= 0) continue;
+                    int st = 0;
+                    pid_t r = waitpid(p, &st, WNOHANG);
+                    if (r == 0) {
+                        anyPending = true;
+                    } else {
+                        p = -1;
+                    }
+                }
+                int zst = 0;
+                while (waitpid(-1, &zst, WNOHANG) > 0) {}
+                if (!anyPending) break;
+                usleep(10000);
             }
         }
         for (int fd : fdsCopy) {
@@ -6024,6 +6597,15 @@ std::string AndroidRuntime::Stop() {
     // and host bridge / RenderThread workers exit without waiting on live guests.
     killAndReapPids();
 
+    InputBridge::Instance().SetScrollInjectCallback(nullptr);
+    {
+        std::lock_guard<std::mutex> lk(scrollMu_);
+        scrollThreadStop_ = true;
+    }
+    scrollCv_.notify_all();
+    if (scrollThread_.joinable()) {
+        scrollThread_.join();
+    }
     HwcRenderer::Instance().Stop();
     InputBridge::Instance().Stop();
     AudioBridge::Instance().Stop();
@@ -7374,7 +7956,12 @@ std::string AndroidRuntime::ExtractTarGzSync(const std::string& tarGzPath,
             std::string targetRel = CleanTarPath(linkName);
             if (!targetRel.empty()) {
                 unlink(full.c_str());
-                (void)link((outDir + "/" + targetRel).c_str(), full.c_str());
+                const std::string targetFull = outDir + "/" + targetRel;
+                if (link(targetFull.c_str(), full.c_str()) != 0) {
+                    if (!CopyRegularFile(targetFull, full)) {
+                        deferredSymlinks.emplace_back(rel, "/" + targetRel);
+                    }
+                }
             }
             if (!skipExact(padded)) return "ERR:TAR 硬链跳过失败";
         } else if (type == '0' || type == '\0') {

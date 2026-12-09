@@ -1,10 +1,12 @@
 /* SPDX-License-Identifier: MIT */
 #pragma once
 
+#include "hybrid_jit_server.h"
 #include "ohos_bridge/gpu_bridge.h"
 #include "ohos_bridge/sched_qos.h"
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <mutex>
@@ -56,6 +58,7 @@ public:
     std::string ActiveInstanceId() const;
     std::string DataSubdir() const;
     std::string ShareHostDir() const;
+    void SetSandboxFiles(const std::string& filesDir);
     void SetGpuMode(const std::string& gpuMode);
     std::string GpuMode() const;
     void SetSyscallMode(const std::string& syscallMode);
@@ -144,6 +147,15 @@ public:
     bool IsRunning() const { return running_.load(); }
     bool IsPaused() const { return paused_.load(); }
     std::string StatusText() const;
+    void SetExecutionMode(const std::string& mode);
+    std::string ExecutionMode() const;
+    std::string ExecutionTierId() const;
+    std::string ExecutionTierLabel() const;
+    std::string ExecutionTierDetail() const;
+    bool IsFortAvailable() const;
+    bool IsShieldLocked() const;
+    std::string GetHybridJitStatsJson() const;
+    std::string SendAotControlCommand(const std::string& cmd) const;
     std::string Profile() const;
     std::string ActiveCpuset() const;
     uint32_t MemLimitMb() const { return memLimitMb_.load(); }
@@ -235,7 +247,22 @@ private:
     std::thread lmkdThread_;
     std::thread logdwThread_;
     std::thread dnsThread_;
+    std::thread scrollThread_;
     int dnsListenFd_ = -1;
+
+    struct PendingScroll {
+        bool pending = false;
+        float nx = 0.5f;
+        float ny = 0.5f;
+        float vscroll = 0.0f;
+        float hscroll = 0.0f;
+    };
+    std::mutex scrollMu_;
+    std::condition_variable scrollCv_;
+    PendingScroll pendingScroll_[9];
+    bool scrollThreadStop_ = false;
+    void QueueScrollInject(int displaySlot, float nx, float ny, float vscroll, float hscroll);
+    void ScrollInjectLoop();
 
     std::string sandboxFiles_;
     std::string runBase_;
@@ -246,6 +273,14 @@ private:
     std::string microgLayerDir_;
     std::string shareHostDir_;
     std::string svboxPath_;
+    std::string signedPayloadPath_;
+    std::string signedHspLibsDir_;
+    std::string signedManifestSrc_;
+    std::string signedRoFileMapPath_;
+    std::string execDenyLogPath_;
+    std::string hybridRpcSockPath_;
+    std::atomic<bool> activeHybridJit_{false};
+    svbox_hybrid::HybridJitServer hybridJitServer_;
     std::string qemuArmPath_;
     std::string arm32BinfmtFlags_ = "H0";
     bool arm32UsesCompat32_ = false;

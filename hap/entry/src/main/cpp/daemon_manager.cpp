@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "daemon_manager.h"
 #include "android_runtime.h"
+#include "exec_tier_probe.h"
 #include "ohos_bridge/audio_bridge.h"
 #include "ohos_bridge/gpu_bridge.h"
 #include "ohos_bridge/input_bridge.h"
@@ -82,12 +83,14 @@ constexpr uint32_t kCmdSetKeymap = 30;
 constexpr uint32_t kCmdReleaseAllKeys = 31;
 constexpr uint32_t kCmdGetPid = 32;
 constexpr uint32_t kCmdTouchFrame = 33;
+constexpr uint32_t kCmdAxis = 34;
 
 constexpr uint32_t kFastMagic = 0x5356494Eu; // 'SVIN'
 constexpr uint16_t kFastTouchFrame = 1;
 constexpr uint16_t kFastMouse = 2;
 constexpr uint16_t kFastScroll = 3;
 constexpr uint16_t kFastOhosKey = 4;
+constexpr uint16_t kFastAxis = 5;
 
 struct FastTouchPointWire {
     int32_t fingerId;
@@ -101,11 +104,13 @@ struct FastInputPacket {
     uint16_t kind;
     uint16_t count;
     int32_t slot;
-    int32_t arg0; // button or keyCode
-    int32_t arg1; // action or down
+    int32_t arg0; // button or keyCode or axisAction
+    int32_t arg1; // action or down or sourceType
     float fx;
     float fy;
     float fz;
+    float fx2;
+    float fy2;
     int64_t timeStampNs;
     int64_t sentMonotonicNs;
     FastTouchPointWire pts[10];
@@ -200,6 +205,10 @@ std::string BuildLocalStatusJson(const std::string& instanceId, bool syncTelemet
         << "\"guestRotation\":" << rt.Display0Rotation() << ","
         << "\"gpuMode\":\"" << JsonEscape(rt.GpuMode()) << "\","
         << "\"gpuRenderer\":\"" << JsonEscape(GfxstreamBridge::Instance().RendererName()) << "\","
+        << "\"executionMode\":\"" << JsonEscape(rt.ExecutionMode()) << "\","
+        << "\"executionTier\":\"" << JsonEscape(rt.ExecutionTierId()) << "\","
+        << "\"executionTierLabel\":\"" << JsonEscape(rt.ExecutionTierLabel()) << "\","
+        << "\"executionTierDetail\":\"" << JsonEscape(rt.ExecutionTierDetail()) << "\","
         << "\"status\":\"" << JsonEscape(rt.StatusText()) << "\","
         << "\"cpuset\":\"" << JsonEscape(rt.ActiveCpuset()) << "\","
         << "\"muted\":" << (AudioBridge::Instance().IsMuted() ? "true" : "false") << ","
@@ -264,6 +273,7 @@ void WriteStartConfigToParcel(OHIPCParcel* p, const svbox_daemon::StartConfig& c
     OH_IPCParcel_WriteString(p, c.gpuMode.c_str());
     OH_IPCParcel_WriteString(p, c.syscallMode.c_str());
     OH_IPCParcel_WriteString(p, c.arm32TranslatorMode.c_str());
+    OH_IPCParcel_WriteString(p, c.executionMode.c_str());
     OH_IPCParcel_WriteInt32(p, c.refreshRate);
 
     OH_IPCParcel_WriteString(p, c.sandboxTempDir.c_str());
@@ -309,6 +319,7 @@ svbox_daemon::StartConfig ReadStartConfigFromParcel(const OHIPCParcel* p) {
     c.gpuMode = SafeReadStr(p);
     c.syscallMode = SafeReadStr(p);
     c.arm32TranslatorMode = SafeReadStr(p);
+    c.executionMode = SafeReadStr(p);
     c.refreshRate = SafeReadInt(p, 60);
 
     c.sandboxTempDir = SafeReadStr(p);
@@ -330,6 +341,7 @@ std::string StartLocalRuntime(const svbox_daemon::StartConfig& c) {
     rt.SetGpuMode(c.gpuMode);
     rt.SetSyscallMode(c.syscallMode.empty() ? "adaptive" : c.syscallMode);
     rt.SetArm32TranslatorMode(c.arm32TranslatorMode.empty() ? "auto" : c.arm32TranslatorMode);
+    rt.SetExecutionMode(c.executionMode.empty() ? "auto" : c.executionMode);
     rt.SetRefreshRate(c.refreshRate);
     std::string res = rt.Start(c.sandboxTempDir, c.svboxPath, c.androidDir, c.bootMode, c.width, c.height);
     // Start headless (display 0 invisible) until a viewer surface actually attaches.
@@ -426,6 +438,9 @@ void StartChildFastInputServer(const std::string& sockPath) {
                 }
             } else if (pkt.kind == kFastScroll) {
                 InputBridge::Instance().InjectScrollForDisplay(pkt.slot, pkt.fx, pkt.fy, pkt.fz);
+            } else if (pkt.kind == kFastAxis) {
+                InputBridge::Instance().InjectAxisForDisplay(
+                    pkt.slot, pkt.fx, pkt.fy, pkt.fx2, pkt.fz, pkt.fy2, pkt.arg0, pkt.arg1);
             } else if (pkt.kind == kFastOhosKey) {
                 bool down = pkt.arg1 != 0;
                 if (!InputBridge::Instance().ShouldSuppressKeyForHostIme(pkt.slot, pkt.arg0, down)) {
@@ -709,6 +724,18 @@ int OnDaemonRemoteRequest(uint32_t code, const OHIPCParcel* data, OHIPCParcel* r
             float y = BitsToFloat(SafeReadInt(data, 0));
             float dy = BitsToFloat(SafeReadInt(data, 0));
             InputBridge::Instance().InjectScrollForDisplay(slot, x, y, dy);
+            return 0;
+        }
+        case kCmdAxis: {
+            int32_t slot = SafeReadInt(data, 0);
+            float x = BitsToFloat(SafeReadInt(data, 0));
+            float y = BitsToFloat(SafeReadInt(data, 0));
+            float dx = BitsToFloat(SafeReadInt(data, 0));
+            float dy = BitsToFloat(SafeReadInt(data, 0));
+            float pinch = BitsToFloat(SafeReadInt(data, 0));
+            int32_t axisAction = SafeReadInt(data, 0);
+            int32_t sourceType = SafeReadInt(data, 0);
+            InputBridge::Instance().InjectAxisForDisplay(slot, x, y, dx, dy, pinch, axisAction, sourceType);
             return 0;
         }
         case kCmdOhosKey: {
@@ -1018,8 +1045,10 @@ std::string DaemonManager::StartInstance(const StartConfig& cfg) {
         return "Already running (" + id + ")";
     }
 
-    // Spawn a dedicated headless NativeChildProcess (PC / Tablet).
-    // Falls back seamlessly to local in-process AndroidRuntime on Phone/Foldable (801).
+    // Apply requested execution mode ("native" | "hybrid_jit") BEFORE deciding child-process strategy.
+    svbox_phone::SetExecutionMode(cfg.executionMode.empty() ? "native" : cfg.executionMode);
+
+    // Spawn a dedicated headless NativeChildProcess (PC / Tablet Tier 1).
     OHIPCRemoteProxy* proxy = nullptr;
     int spawnErr = -1;
     {
@@ -1671,6 +1700,44 @@ void DaemonManager::SendScroll(const std::string& instanceId, int32_t slot, floa
     OH_IPCParcel_WriteInt32(req, FloatToBits(y));
     OH_IPCParcel_WriteInt32(req, FloatToBits(deltaY));
     SendAsync(d, kCmdScroll, req);
+    OH_IPCParcel_Destroy(req);
+}
+
+void DaemonManager::SendAxis(const std::string& instanceId, int32_t slot, float x, float y,
+                             float deltaX, float deltaY, float pinchScale,
+                             int32_t axisAction, int32_t sourceType) {
+    auto d = LookupDaemon(instanceId);
+    if (!d) return;
+    if (d->isLocal) {
+        InputBridge::Instance().InjectAxisForDisplay(
+            slot, x, y, deltaX, deltaY, pinchScale, axisAction, sourceType);
+        return;
+    }
+    FastInputPacket pkt = {};
+    pkt.magic = kFastMagic;
+    pkt.kind = kFastAxis;
+    pkt.slot = slot;
+    pkt.arg0 = axisAction;
+    pkt.arg1 = sourceType;
+    pkt.fx = x;
+    pkt.fy = y;
+    pkt.fz = deltaY;
+    pkt.fx2 = deltaX;
+    pkt.fy2 = pinchScale;
+    pkt.sentMonotonicNs = NowMonotonicNs();
+    if (d->TrySendFastPacket(pkt, offsetof(FastInputPacket, pts))) {
+        return;
+    }
+    OHIPCParcel* req = OH_IPCParcel_Create();
+    OH_IPCParcel_WriteInt32(req, slot);
+    OH_IPCParcel_WriteInt32(req, FloatToBits(x));
+    OH_IPCParcel_WriteInt32(req, FloatToBits(y));
+    OH_IPCParcel_WriteInt32(req, FloatToBits(deltaX));
+    OH_IPCParcel_WriteInt32(req, FloatToBits(deltaY));
+    OH_IPCParcel_WriteInt32(req, FloatToBits(pinchScale));
+    OH_IPCParcel_WriteInt32(req, axisAction);
+    OH_IPCParcel_WriteInt32(req, sourceType);
+    SendAsync(d, kCmdAxis, req);
     OH_IPCParcel_Destroy(req);
 }
 

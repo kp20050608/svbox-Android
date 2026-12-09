@@ -29,6 +29,12 @@ export interface RuntimeStatus {
   arm32TranslatorMode?: string;
   arm32TranslatorActive?: string;
   gpuRenderer: string;
+  executionMode?: string; // 'native' | 'hybrid_jit'
+  executionTier?: string; // 'tier1_native' | 'tier1s_signed_hsp' | 'hybrid_jit' | 'tier2_wasm_jit' | 'tier3_zero_jit'
+  executionTierLabel?: string;
+  executionTierDetail?: string;
+  fortAvailable?: boolean;
+  shieldLocked?: boolean;
   cpuset: string;
   topology: string;
   statusText: string;
@@ -145,6 +151,10 @@ export interface Arm32TranslatorInfo {
 export const setGpuMode: (gpuMode: string) => boolean;
 export const setSyscallMode: (syscallMode: string) => boolean;
 export const setArm32TranslatorMode: (mode: string) => boolean;
+export const setExecutionMode: (mode: string) => boolean;
+export const getExecutionMode: () => string;
+export const getHybridJitStats: () => string;
+export const sendAotControlCommand: (cmd: string) => string;
 export const getArm32TranslatorInfo: (filesDir: string) => Arm32TranslatorInfo;
 export const installArm32TranslatorAsync: (
   filesDir: string,
@@ -197,6 +207,14 @@ export interface HostCapabilityInfo {
   vulkanSupported: boolean;
   allowNativeResolution: boolean;
   perfTier: string; // 'entry' | 'standard' | 'high' | 'flagship'
+  executionMode?: string;
+  executionTier?: string;
+  executionTierLabel?: string;
+  executionTierDetail?: string;
+  wasmCacheEnabled?: boolean;
+  tier1HwAvailable?: boolean;
+  tier2HwAvailable?: boolean;
+  phoneTargetBuild?: boolean;
 }
 
 export const getHostCapability: (filesDir?: string) => HostCapabilityInfo;
@@ -242,6 +260,7 @@ export interface DaemonStartConfig {
   gpuMode: string;
   syscallMode: string;
   arm32TranslatorMode: string;
+  executionMode?: string;
   refreshRate: number;
   sandboxTempDir: string;
   svboxPath: string;
@@ -267,6 +286,18 @@ export const daemonSetRefreshRate: (instanceId: string, slot: number, hz: number
 export const daemonSetMuted: (instanceId: string, muted: boolean) => void;
 export const daemonSendNavKey: (instanceId: string, key: string, slot?: number) => void;
 export const daemonSendScroll: (instanceId: string, slot: number, x: number, y: number, dy: number) => void;
+export const daemonSendAxis: (
+  instanceId: string,
+  slot: number,
+  x: number,
+  y: number,
+  dx: number,
+  dy: number,
+  pinch: number,
+  action?: number,
+  sourceType?: number
+) => void;
+export const setSandboxFiles: (filesDir: string) => void;
 export const daemonSetDisplay0Rotation: (instanceId: string, rot: number) => void;
 export const daemonSetPausedAsync: (instanceId: string, paused: boolean) => Promise<string>;
 export const daemonInstallApkAsync: (instanceId: string, guestApkPath: string) => Promise<string>;
@@ -283,3 +314,5 @@ export const daemonInjectNormTouch: (
 export const daemonSetHostImeActive: (instanceId: string, slot: number, active: boolean) => void;
 export const daemonGetImeState: (instanceId: string) => string;
 export const daemonGetIconsDir: (instanceId: string) => string;
+export const runHostBenchmarkAsync: (tempDir: string) => Promise<string>;
+export const probeHostEnvAndFeaturesAsync: (filesDir: string, tempDir: string) => Promise<string>;
