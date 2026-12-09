@@ -79,6 +79,7 @@ export default class EntryAbility extends UIAbility {
     const rawTap: Object | undefined = want.parameters ? want.parameters['injectTap'] : undefined;
     const rawRoot: Object | undefined = want.parameters ? want.parameters['enableRoot'] : undefined;
     const rawSyscall: Object | undefined = want.parameters ? want.parameters['syscallMode'] : undefined;
+    const rawExecMode: Object | undefined = want.parameters ? want.parameters['executionMode'] : undefined;
     const rawDiskGb: Object | undefined = want.parameters ? want.parameters['diskLimitGb'] : undefined;
     const rawMemMb: Object | undefined = want.parameters ? want.parameters['memLimitMb'] : undefined;
     const rawGms: Object | undefined = want.parameters ? want.parameters['enableGms'] : undefined;
@@ -113,6 +114,7 @@ export default class EntryAbility extends UIAbility {
     const tapStr: string = typeof rawTap === 'string' ? rawTap : '';
     const rootStr: string = typeof rawRoot === 'string' ? rawRoot : (typeof rawRoot === 'boolean' ? String(rawRoot) : '');
     const syscallStr: string = typeof rawSyscall === 'string' ? rawSyscall : '';
+    const execModeStr: string = typeof rawExecMode === 'string' ? rawExecMode : '';
     const diskGbStr: string = typeof rawDiskGb === 'string' ? rawDiskGb : (typeof rawDiskGb === 'number' ? String(rawDiskGb) : '');
     const memMbStr: string = typeof rawMemMb === 'string' ? rawMemMb : (typeof rawMemMb === 'number' ? String(rawMemMb) : '');
     const gmsStr: string = typeof rawGms === 'string' ? rawGms : (typeof rawGms === 'boolean' ? String(rawGms) : '');
@@ -193,6 +195,16 @@ export default class EntryAbility extends UIAbility {
         syscallStr === 'hybrid' || syscallStr === 'inline') {
       AppStorage.setOrCreate<string>('requestedSyscallMode', syscallStr);
     }
+    if (execModeStr === 'native' || execModeStr === 'hybrid_jit' || execModeStr === 'hybrid' ||
+        execModeStr === 'auto' || execModeStr === 'tier1_native' ||
+        execModeStr === 'tier1s_signed_hsp' ||
+        execModeStr === 'tier2_wasm_jit' || execModeStr === 'tier2_wasm_nocache' ||
+        execModeStr === 'tier3_zero_jit') {
+      const normExec: string = (execModeStr === 'hybrid_jit' || execModeStr === 'hybrid' ||
+        execModeStr === 'tier2_wasm_jit' || execModeStr === 'tier2_wasm_nocache') ? 'hybrid_jit' : 'native';
+      AppStorage.setOrCreate<string>('requestedExecutionMode', normExec);
+      native.setExecutionMode(normExec);
+    }
     if (diskGbStr.length > 0) {
       const gb: number = Number(diskGbStr);
       if (gb === 8 || gb === 16 || gb === 32 || gb === 64 || gb === 128) {
@@ -254,6 +266,10 @@ export default class EntryAbility extends UIAbility {
   onCreate(want: Want, _launchParam: AbilityConstant.LaunchParam): void {
     hilog.info(0x0000, TAG, 'EntryAbility onCreate');
     registerPrimaryBridgeContext(this.context);
+    try {
+      native.setSandboxFiles(this.context.filesDir);
+    } catch (_e) {
+    }
     AppStorage.setOrCreate<string>('sandboxTempDir', this.context.tempDir);
     AppStorage.setOrCreate<string>('sandboxFilesDir', this.context.filesDir);
     AppStorage.setOrCreate<number>('launchSeq', 0);

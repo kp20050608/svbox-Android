@@ -21,6 +21,7 @@ import {
 import { getAppLang, initAppLang, normalizeLangPref, tr } from '../common/I18n';
 import {
   ensurePublicDownloadAccess,
+  getAppBundleName,
   PersistedMountEntry,
   pickAndPersistFolder,
   requestDesktopDirPermission,
@@ -1355,7 +1356,7 @@ export struct GlobalSettingsSheet {
                   if (!ctx) return;
                   const dlBase: string = await ensurePublicDownloadAccess(ctx);
                   if (dlBase.length > 0) {
-                    const target: string = dlBase.endsWith('org.svbox.android')
+                    const target: string = dlBase.endsWith(getAppBundleName())
                       ? `${dlBase}/backups`
                       : `${dlBase}/svbox-backups`;
                     native.ensureDir(target);

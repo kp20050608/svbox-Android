@@ -1,0 +1,33 @@
+{
+  "apiType": "stageMode",
+  "buildOption": {},
+  "buildOptionSet": [
+    {
+      "name": "debug",
+      "nativeLib": {
+        "debugSymbol": {
+          "strip": false,
+          "exclude": []
+        }
+      }
+    },
+    {
+      "name": "release",
+      "nativeLib": {
+        "debugSymbol": {
+          "strip": false,
+          "exclude": []
+        }
+      }
+    }
+  ],
+  "targets": [
+    { "name": "default" },
+    {
+      "name": "phone",
+      "config": {
+        "deviceType": ["phone"]
+      }
+    }
+  ]
+}

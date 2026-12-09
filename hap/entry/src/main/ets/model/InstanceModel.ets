@@ -38,9 +38,10 @@ export function normalizeDiskLimitGb(gb: number | undefined): number {
 }
 
 export function normalizeBaseImageId(id: string | undefined): string {
-  if (id === 'aosp14_play' || id === 'redroid14_3264' || id === 'redroid14') {
+  if (id === 'redroid14_3264' || id === 'redroid14') {
     return id;
   }
+  // Legacy 'aosp14_play' (unbootable AVD system.img preview) migrates cleanly to standard 'redroid14'.
   return 'redroid14';
 }
 
@@ -51,7 +52,9 @@ export function formatBaseImageLabel(id: string, lang?: string): string {
 }
 
 export function formatRunModeLabel(runMode: string, lang?: string): string {
-  return runMode === 'multiwindow' ? tr('融合模式', 'Fusion Mode', lang) : tr('传统模式', 'Classic Mode', lang);
+  return runMode === 'multiwindow'
+    ? tr('应用融合模式', 'App Fusion Mode', lang)
+    : tr('传统模拟器模式', 'Classic Emulator Mode', lang);
 }
 
 export function normalizeGmsMode(mode: string | undefined, legacyEnableGms?: boolean): string {
@@ -84,6 +87,7 @@ export interface DeviceInstance {
   gpuMode: string;         // 'vulkan' | 'gles' | 'swiftshader'
   syscallMode: string;     // 'adaptive' | 'pure_seccomp' | 'hybrid'
   arm32TranslatorMode: string; // 'auto' | 'qemu'
+  executionMode?: string;  // Canonical Two-Mode: 'native' | 'hybrid_jit'
   profile: string;         // 'Performance' | 'Balanced' | 'Eco'
   cpuCores: number;        // 1 | 2 | 4 | 6 | 8
   memLimitMb: number;      // 1024 | 1536 | 2048 | 3072 | 4096 | 6144 | 8192
@@ -229,6 +233,7 @@ export function cloneInstanceRecord(src: DeviceInstance): DeviceInstance {
     gpuMode: src.gpuMode,
     syscallMode: normalizeSyscallMode(src.syscallMode),
     arm32TranslatorMode: normalizeArm32TranslatorMode(src.arm32TranslatorMode),
+    executionMode: normalizeExecutionMode(src.executionMode),
     profile: src.profile,
     cpuCores: src.cpuCores,
     memLimitMb: src.memLimitMb,
@@ -293,6 +298,22 @@ export function normalizeArm32TranslatorMode(mode: string | undefined): string {
   return 'auto';
 }
 
+export function normalizeExecutionMode(mode: string | undefined): string {
+  if (mode === 'hybrid_jit' || mode === 'hybrid' ||
+      mode === 'tier2_wasm_jit' || mode === 'tier2_wasm_nocache') {
+    return 'hybrid_jit';
+  }
+  return 'native';
+}
+
+export function formatExecutionModeLabel(mode: string | undefined, lang?: string): string {
+  if (mode === 'tier1_native') return tr('原生运行（1.0×）', 'Native (1.0x)', lang);
+  if (mode === 'tier1s_signed_hsp') return tr('原生运行（1.0× 无 JIT）', 'Native (1.0x Zero-JIT)', lang);
+  const norm: string = normalizeExecutionMode(mode);
+  if (norm === 'hybrid_jit') return tr('混合 JIT（FORT）', 'Hybrid JIT (FORT)', lang);
+  return tr('原生运行（无 JIT / 坚盾兼容）', 'Native (Zero-JIT / Shield Safe)', lang);
+}
+
 export function formatArm32TranslatorModeLabel(mode: string, lang?: string): string {
   return mode === 'qemu'
     ? tr('内置通用兼容引擎', 'Built-in Compat Engine', lang)
@@ -350,7 +371,7 @@ class InstanceManagerStore {
       androidVersion: 'Android 14',
       baseImageId: 'redroid14',
       dataSubdir: 'userdata14',
-      runMode: legacy.runMode === 'emulator' ? 'emulator' : 'multiwindow',
+      runMode: (form === 'phone' || form === 'foldable') ? 'emulator' : (legacy.runMode === 'emulator' ? 'emulator' : 'multiwindow'),
       resolutionKey: preset.key,
       width: preset.w,
       height: preset.h,
@@ -359,6 +380,7 @@ class InstanceManagerStore {
       gpuMode: legacy.gpuMode,
       syscallMode: 'adaptive',
       arm32TranslatorMode: 'auto',
+      executionMode: 'native',
       profile: form === 'foldable' ? 'Balanced' : legacy.profile,
       cpuCores: clampedCores,
       memLimitMb: clampedMem,
@@ -600,6 +622,7 @@ class InstanceManagerStore {
         gpuMode: opts.gpuMode,
         syscallMode: 'adaptive',
         arm32TranslatorMode: 'auto',
+        executionMode: 'native',
         profile: profile,
         cpuCores: cpuCores,
         memLimitMb: memMb,

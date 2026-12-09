@@ -69,6 +69,58 @@ export default class MyAbilityStage extends AbilityStage {
     }
   }
 
+  private stageSignedElfManifest(): void {
+    try {
+      const filesDir: string = this.context.filesDir;
+      if (filesDir && filesDir.length > 0) {
+        const mfBytes: Uint8Array = this.context.resourceManager.getRawFileContentSync('signed_elf_manifest.tsv');
+        if (mfBytes && mfBytes.byteLength > 0) {
+          const mfDst: string = `${filesDir}/signed_elf_manifest.tsv`;
+          const mf: fileIo.File = fileIo.openSync(
+            mfDst,
+            fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC | fileIo.OpenMode.WRITE_ONLY
+          );
+          try {
+            const ab: ArrayBuffer = mfBytes.buffer.slice(mfBytes.byteOffset, mfBytes.byteOffset + mfBytes.byteLength);
+            fileIo.writeSync(mf.fd, ab);
+          } finally {
+            try { fileIo.closeSync(mf); } catch (_e) {}
+          }
+          hilog.info(0x0000, TAG, 'Staged signed_elf_manifest.tsv (bytes=%{public}d)', mfBytes.byteLength);
+        }
+      }
+    } catch (_e) {
+      // Optional: signed_elf_manifest.tsv is only present when android14_core HSP is staged
+    }
+  }
+
+  private stageWasmBridgeLibs(): void {
+    try {
+      const filesDir: string = this.context.filesDir;
+      if (!filesDir || filesDir.length === 0) return;
+      const wasmBytes: Uint8Array = this.context.resourceManager.getRawFileContentSync(
+        'wasm_libs/libsvbox_wasm_codec.wasm'
+      );
+      if (!wasmBytes || wasmBytes.byteLength === 0) return;
+      const dir: string = `${filesDir}/wasm_libs`;
+      try { fileIo.mkdirSync(dir); } catch (_e) {}
+      const dst: string = `${dir}/libsvbox_wasm_codec.wasm`;
+      const f: fileIo.File = fileIo.openSync(
+        dst,
+        fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC | fileIo.OpenMode.WRITE_ONLY
+      );
+      try {
+        const ab: ArrayBuffer = wasmBytes.buffer.slice(wasmBytes.byteOffset, wasmBytes.byteOffset + wasmBytes.byteLength);
+        fileIo.writeSync(f.fd, ab);
+      } finally {
+        try { fileIo.closeSync(f); } catch (_e) {}
+      }
+      hilog.info(0x0000, TAG, 'Staged wasm_libs/libsvbox_wasm_codec.wasm (bytes=%{public}d)', wasmBytes.byteLength);
+    } catch (_e) {
+      // Optional L2-B Wasm codec library
+    }
+  }
+
   onCreate(): void {
     hilog.info(0x0000, TAG, 'MyAbilityStage onCreate');
     try {
@@ -78,6 +130,8 @@ export default class MyAbilityStage extends AbilityStage {
       initAppLang('auto');
     }
     this.stageGuestRawfileBundle();
+    this.stageSignedElfManifest();
+    this.stageWasmBridgeLibs();
   }
 
   private sanitizeInstanceKey(raw: Object | undefined): string {

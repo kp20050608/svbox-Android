@@ -27,12 +27,18 @@
       "nativeLib": {
         "debugSymbol": {
           "strip": true,
-          "exclude": []
+          "exclude": ["libsvbox_loader.so", "libsvbox_payload.so", "libsvbox_bench_guest.so", "libsvbox_hybrid_bridge.so", "libsvbox_superblocks.so"]
         }
       }
     }
   ],
   "targets": [
-    { "name": "default" }
+    { "name": "default" },
+    {
+      "name": "phone",
+      "config": {
+        "deviceType": ["phone"]
+      }
+    }
   ]
 }

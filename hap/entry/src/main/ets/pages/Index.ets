@@ -38,6 +38,7 @@ import {
 import {
   checkLaunchMemoryBudget,
   DeviceFormFactor,
+  formatExecutionTierBadge,
   formatMbToGb,
   getDeviceFormFactor,
   getHostCapability,
@@ -71,13 +72,15 @@ import { BackupRestoreSheet } from '../components/BackupRestoreDialog';
 import { GlobalSettingsSheet } from '../components/GlobalSettingsDialog';
 import { RunningInstanceBrief, SharedAppPoolDialog } from '../components/SharedAppPoolDialog';
 import { FirmwareManagerSheet } from '../components/FirmwareManagerDialog';
+import { BenchmarkSheet } from '../components/BenchmarkDialog';
 import { MultiOpenWallView } from '../components/MultiOpenWallView';
+import { checkPhoneRuntimeInstalled, fetchPhoneRuntimeModule, PhoneRuntimeDownloadProgress } from '../common/PhoneRuntimeHelper';
 import { imageManager } from '../common/ImageManager';
 import { daemonClient, DaemonRuntimeStatus } from '../common/DaemonClient';
 import { backgroundKeepAlive } from '../common/BackgroundKeepAlive';
 import { notificationBridge } from '../common/NotificationBridge';
 import { gallerySyncManager } from '../common/GallerySyncHelper';
-import { importMultipleFilesToDir, pickPhotosToDir } from '../common/UserDirHelper';
+import { getAppBundleName, importMultipleFilesToDir, pickPhotosToDir } from '../common/UserDirHelper';
 import {
   handleHostPickEvent,
   handleHostSaveEvent,
@@ -153,9 +156,12 @@ struct Index {
   @State private showCreateSheet: boolean = false;
   @State private showDeviceSettingsSheet: boolean = false;
   @State private showGmsRegisterSheet: boolean = false;
+  @State private showBenchmarkSheet: boolean = false;
   @State private showBackupSheet: boolean = false;
   @State private showGlobalSettingsSheet: boolean = false;
   @State private editingInstance: DeviceInstance | undefined = undefined;
+  @State private appsBootCompleted: boolean = false;
+  @State private phoneRuntimeFetching: boolean = false;
 
   // Live Runtime State
   @State private running: boolean = false;
@@ -189,6 +195,9 @@ struct Index {
   @State private appFilter: string = 'all';
   @State private pinnedIds: string[] = [];
   @State private prefEpoch: number = 0;
+  @State private aotPrecompileActive: boolean = false;
+  @State private aotProgressPct: number = 0;
+  @State private aotCurrentTask: string = '';
 
   // Lightweight Rename Dialog Controller
   private renameDialogCtrl: CustomDialogController | null = null;
@@ -196,6 +205,8 @@ struct Index {
   private pollTimer: number = -1;
   private gallerySyncTick: number = 0;
   private lastLaunchSeq: number = 0;
+  private lastExecDenyCount: number = 0;
+  private lastExecDenyToastMs: number = 0;
   private appsFetchedOnce: boolean = false;
   private pendingAppsRefresh: boolean = false;
   private pendingAppsForceIcons: boolean = false;
@@ -284,18 +295,26 @@ struct Index {
 
   private getLocalizedDeviceFormLabel(): string {
     const f: DeviceFormFactor = getDeviceFormFactor();
-    if (f === 'pc') return tr('HarmonyOS 电脑', 'HarmonyOS PC', this.appLang);
-    if (f === 'tablet') {
-      return isSystemFreeformWindow()
+    let base: string = tr('HarmonyOS 手机', 'HarmonyOS Phone', this.appLang);
+    if (f === 'pc') {
+      base = tr('HarmonyOS 电脑', 'HarmonyOS PC', this.appLang);
+    } else if (f === 'tablet') {
+      base = isSystemFreeformWindow()
         ? tr('HarmonyOS 平板 · 自由多窗', 'HarmonyOS Tablet · Freeform', this.appLang)
         : tr('HarmonyOS 平板', 'HarmonyOS Tablet', this.appLang);
-    }
-    if (f === 'foldable') {
-      return isFoldableExpanded()
+    } else if (f === 'foldable') {
+      base = isFoldableExpanded()
         ? tr('HarmonyOS 折叠屏 · 展开态', 'HarmonyOS Foldable · Expanded', this.appLang)
         : tr('HarmonyOS 折叠屏', 'HarmonyOS Foldable', this.appLang);
     }
-    return tr('HarmonyOS 手机', 'HarmonyOS Phone', this.appLang);
+    const tier: string = this.hostCap?.executionTier ?? '';
+    if (tier === 'hybrid_jit' || tier === 'tier1s_signed_hsp') {
+      const badge: string = formatExecutionTierBadge(this.hostCap, this.appLang);
+      if (badge.length > 0) {
+        return `${base} · ${badge}`;
+      }
+    }
+    return base;
   }
 
   private getFooterStatusText(): string {
@@ -703,6 +722,17 @@ struct Index {
         AppStorage.setOrCreate<string>('requestedSyscallMode', '');
         dirty = true;
       }
+      const reqExecMode: string | undefined = AppStorage.get<string>('requestedExecutionMode');
+      if (reqExecMode === 'native' || reqExecMode === 'hybrid_jit' ||
+          reqExecMode === 'auto' || reqExecMode === 'tier1_native' ||
+          reqExecMode === 'tier1s_signed_hsp' ||
+          reqExecMode === 'tier2_wasm_jit' || reqExecMode === 'tier2_wasm_nocache' ||
+          reqExecMode === 'tier3_zero_jit') {
+        primary.executionMode = (reqExecMode === 'hybrid_jit' || reqExecMode === 'tier2_wasm_jit' || reqExecMode === 'tier2_wasm_nocache')
+          ? 'hybrid_jit' : 'native';
+        AppStorage.setOrCreate<string>('requestedExecutionMode', '');
+        dirty = true;
+      }
       const reqDiskGb: number | undefined = AppStorage.get<number>('requestedDiskLimitGb');
       if (reqDiskGb === 8 || reqDiskGb === 16 || reqDiskGb === 32 || reqDiskGb === 64 || reqDiskGb === 128) {
         primary.diskLimitGb = reqDiskGb;
@@ -718,6 +748,7 @@ struct Index {
       const reqGms: string | undefined = AppStorage.get<string>('requestedEnableGms');
       if (reqGms === 'true' || reqGms === 'false') {
         primary.enableGms = (reqGms === 'true');
+        primary.gmsMode = primary.enableGms ? 'full' : 'none';
         AppStorage.setOrCreate<string>('requestedEnableGms', '');
         dirty = true;
       }
@@ -835,6 +866,16 @@ struct Index {
             target.syscallMode = reqSyscall;
             AppStorage.setOrCreate<string>('requestedSyscallMode', '');
           }
+          const reqExecMode: string | undefined = AppStorage.get<string>('requestedExecutionMode');
+          if (reqExecMode === 'native' || reqExecMode === 'hybrid_jit' ||
+              reqExecMode === 'auto' || reqExecMode === 'tier1_native' ||
+              reqExecMode === 'tier1s_signed_hsp' ||
+              reqExecMode === 'tier2_wasm_jit' || reqExecMode === 'tier2_wasm_nocache' ||
+              reqExecMode === 'tier3_zero_jit') {
+            target.executionMode = (reqExecMode === 'hybrid_jit' || reqExecMode === 'tier2_wasm_jit' || reqExecMode === 'tier2_wasm_nocache')
+              ? 'hybrid_jit' : 'native';
+            AppStorage.setOrCreate<string>('requestedExecutionMode', '');
+          }
           const reqDiskGb: number | undefined = AppStorage.get<number>('requestedDiskLimitGb');
           if (reqDiskGb === 8 || reqDiskGb === 16 || reqDiskGb === 32 || reqDiskGb === 64 || reqDiskGb === 128) {
             target.diskLimitGb = reqDiskGb;
@@ -848,6 +889,7 @@ struct Index {
           const reqGms: string | undefined = AppStorage.get<string>('requestedEnableGms');
           if (reqGms === 'true' || reqGms === 'false') {
             target.enableGms = (reqGms === 'true');
+            target.gmsMode = target.enableGms ? 'full' : 'none';
             AppStorage.setOrCreate<string>('requestedEnableGms', '');
           }
           instanceManager.updateInstance(this.getSandboxFilesDir(), target);
@@ -858,7 +900,7 @@ struct Index {
             this.startDeviceInstance(target, mode);
           } else if (mode === 'restart') {
             this.running = false;
-            native.stopContainerAsync().then(() => {
+            daemonClient.stopInstance(target.id).then(() => {
               this.startDeviceInstance(target, 'full');
             }).catch(() => {
               this.startDeviceInstance(target, 'full');
@@ -941,6 +983,36 @@ struct Index {
       this.gpuRenderer = st.gpuRenderer;
       if (st.running) {
         this.statusText = localizeRuntimeStatus(st.status, st.running, st.wmAgentReady, st.paused, this.appLang);
+        try {
+          const hjRaw: string = native.getHybridJitStats();
+          if (hjRaw && hjRaw.length > 2) {
+            const hj = JSON.parse(hjRaw) as Record<string, Object>;
+            this.aotPrecompileActive = hj['aotPrecompileActive'] === true;
+            this.aotProgressPct = typeof hj['aotProgressPct'] === 'number' ? (hj['aotProgressPct'] as number) : 0;
+            this.aotCurrentTask = typeof hj['aotCurrentTask'] === 'string' ? (hj['aotCurrentTask'] as string) : '';
+            const cnt: number = typeof hj['deniedCount'] === 'number' ? (hj['deniedCount'] as number) : 0;
+            const lastLib: string = typeof hj['lastDeniedLib'] === 'string' ? (hj['lastDeniedLib'] as string) : '';
+            const curInst: DeviceInstance | undefined = this.instances.find((i: DeviceInstance) => i.id === this.activeInstanceId);
+            const curExecMode: string = curInst ? (curInst.executionMode || 'native') : 'native';
+            if (cnt > this.lastExecDenyCount && lastLib.length > 0) {
+              this.lastExecDenyCount = cnt;
+              if (curExecMode !== 'hybrid_jit' && !lastLib.startsWith('<')) {
+                const nowMs: number = Date.now();
+                if (nowMs - this.lastExecDenyToastMs > 5000) {
+                  this.lastExecDenyToastMs = nowMs;
+                  const slash: number = lastLib.lastIndexOf('/');
+                  const base: string = slash >= 0 ? lastLib.substring(slash + 1) : lastLib;
+                  this.showToast(tr(
+                    `原生无 JIT 模式已拦截未签名库 ${base}（需要运行请切换「混合 JIT」）`,
+                    `Native Zero-JIT blocked unsigned lib ${base} (switch to Hybrid JIT to run)`,
+                    this.appLang
+                  ));
+                }
+              }
+            }
+          }
+        } catch (_hjErr) {
+        }
       } else if (this.daemonStatuses.length > 0) {
         this.statusText = tr(
           `${this.daemonStatuses.length} 台设备运行中`,
@@ -1062,14 +1134,17 @@ struct Index {
       const raw: string = await native.daemonWmRpcAsync(targetId, forceExtractIcons ? 'LIST_APPS 1' : 'LIST_APPS 0');
       const rep: ListAppsReply = JSON.parse(raw) as ListAppsReply;
       if (rep.ok && rep.apps) {
-        // Protect populated cache/grid from transient Direct-Boot partial responses
-        // (e.g. only Settings visible before User 0 finishes unlocking).
-        if (rep.apps.length <= 1 && this.appList.length > 2 && rep.bootCompleted === false) {
+        // Protect app center from transient Direct-Boot partial responses
+        // (e.g. only Settings visible before User 0 finishes unlocking),
+        // even when appList is empty on a fresh cold boot.
+        if (rep.bootCompleted === false && rep.apps.length <= 2) {
+          this.appsBootCompleted = false;
           hilog.warn(0x0000, TAG, 'Ignoring transient Direct-Boot app list (len=%{public}d, cached=%{public}d); retrying',
             rep.apps.length, this.appList.length);
-          this.scheduleAppsRetry(1500, true);
+          this.scheduleAppsRetry(1000, true);
           return;
         }
+        this.appsBootCompleted = true;
         this.lastAppsRefreshMs = Date.now();
         if (!this.isSameAppList(this.appList, rep.apps)) {
           this.appList = rep.apps;
@@ -1077,9 +1152,6 @@ struct Index {
           saveCachedAppList(filesDir, targetInst ? targetInst.dataSubdir : 'userdata14', rep.apps);
         } else if (forceExtractIcons) {
           saveCachedAppList(filesDir, targetInst ? targetInst.dataSubdir : 'userdata14', rep.apps);
-        }
-        if (rep.bootCompleted === false && rep.apps.length <= 2) {
-          this.scheduleAppsRetry(1500, true);
         }
       }
     } catch (err) {
@@ -1149,7 +1221,11 @@ struct Index {
 
       const res: string = await native.daemonInstallApkAsync(targetId, guestStagePath);
       if (res === 'OK') {
-        this.showToast(tr('离线 APK 安装成功，正在刷新应用列表...', 'APK installed successfully, refreshing app list...', this.appLang));
+        this.showToast(tr('离线 APK 安装成功，正在后台预编译加速缓存...', 'APK installed, precompiling AOT cache in background...', this.appLang));
+        try {
+          native.sendAotControlCommand('compile-all');
+        } catch (_aotErr) {
+        }
         await this.refreshApps(true);
       } else {
         this.showToast(tr(`安装失败：${res}`, `Install failed: ${res}`, this.appLang));
@@ -1292,9 +1368,16 @@ struct Index {
         );
         this.refreshRunningInstances();
       }
-      // Wait for Fusion daemon's wmAgentReady BEFORE opening AppWindowAbility
-      if (daemonClient.isRunning(targetId) && !daemonClient.getStatus(targetId, false).wmAgentReady) {
+      // Wait for Fusion daemon's wmAgentReady & full app list BEFORE opening AppWindowAbility
+      if (daemonClient.isRunning(targetId) && (!daemonClient.getStatus(targetId, false).wmAgentReady || !this.appsBootCompleted)) {
         const appName: string = label.length > 0 ? label : pkg;
+        if (!daemonClient.getStatus(targetId, false).wmAgentReady) {
+          this.showToast(tr(
+            `Android 系统正在启动中，完成后自动打开「${appName}」`,
+            `Android is booting; "${appName}" will open automatically`,
+            this.appLang
+          ));
+        }
         this.statusText = tr(`正在准备启动「${appName}」...`, `Preparing to launch "${appName}"...`, this.appLang);
         for (let step: number = 0; step < 140; step++) {
           if (!daemonClient.isRunning(targetId)) {
@@ -1302,14 +1385,19 @@ struct Index {
             return;
           }
           if (daemonClient.getStatus(targetId, false).wmAgentReady) {
-            break;
+            if (!this.appsBootCompleted) {
+              await this.refreshApps(false);
+            }
+            if (this.appsBootCompleted || step >= 12) {
+              break;
+            }
           }
           await this.sleepMs(250);
         }
       }
       const ctx: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
       const want: Want = {
-        bundleName: 'org.svbox.android',
+        bundleName: getAppBundleName(),
         abilityName: 'AppWindowAbility',
         parameters: {
           'instanceId': targetId,
@@ -1331,7 +1419,7 @@ struct Index {
       daemonClient.addToStandalone(inst.id);
       const ctx: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
       const want: Want = {
-        bundleName: 'org.svbox.android',
+        bundleName: getAppBundleName(),
         abilityName: 'EmulatorWindowAbility',
         parameters: {
           'resolutionKey': inst.resolutionKey,
@@ -1430,7 +1518,34 @@ struct Index {
   }
 
   private startDeviceInstance(inst: DeviceInstance, bootMode: string): void {
-    // 0. Ensure required Android system firmware is installed before booting
+    // 0a. On phone target, ensure on-demand `android14_core` HSP runtime is installed before booting
+    if (!this.isInstanceRunning(inst) && getDeviceFormFactor() === 'phone') {
+      const rtStatus = checkPhoneRuntimeInstalled();
+      if (!rtStatus.installed) {
+        if (this.phoneRuntimeFetching) {
+          this.showToast(tr('正在下载 Android 14 运行库，请稍候...', 'Downloading Android 14 runtime, please wait...', this.appLang));
+          return;
+        }
+        this.phoneRuntimeFetching = true;
+        this.showToast(rtStatus.detail);
+        const ctx: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
+        fetchPhoneRuntimeModule(ctx, (p: PhoneRuntimeDownloadProgress): void => {
+          this.statusText = p.statusText;
+        }).then((res: string): void => {
+          this.phoneRuntimeFetching = false;
+          if (res === 'OK') {
+            this.showToast(tr('Android 14 运行库安装完成，正在启动设备...', 'Runtime installed, starting device...', this.appLang));
+            this.startDeviceInstance(inst, bootMode);
+          } else {
+            this.showToast(res.replace('ERR:', ''));
+          }
+        }).catch(() => {
+          this.phoneRuntimeFetching = false;
+        });
+        return;
+      }
+    }
+    // 0b. Ensure required Android system firmware is installed before booting
     if (!this.isInstanceRunning(inst) && !this.isInstanceFirmwareReady(inst)) {
       this.openFirmwareSheet(inst.baseImageId, inst.name);
       return;
@@ -2091,12 +2206,18 @@ struct Index {
     const prevDiskGb: number = this.editingInstance ? this.editingInstance.diskLimitGb : updated.diskLimitGb;
     const prevGmsMode: string = this.editingInstance ? this.editingInstance.gmsMode : 'none';
     const prevTransMode: string = this.editingInstance ? this.editingInstance.arm32TranslatorMode : 'auto';
+    const prevExecMode: string = this.editingInstance ? (this.editingInstance.executionMode || 'native') : 'native';
     if (closeSheet) {
       this.showDeviceSettingsSheet = false;
     }
     this.editingInstance = updated;
     instanceManager.updateInstance(this.getSandboxFilesDir(), updated);
     this.reloadInstances(true);
+    try {
+      native.setExecutionMode(updated.executionMode || 'native');
+      this.hostCap = getHostCapability(this.getSandboxFilesDir());
+    } catch (_em) {
+    }
     const runningNow: boolean = this.isInstanceRunning(updated);
     if (runningNow) {
       try {
@@ -2112,6 +2233,8 @@ struct Index {
         `Storage limit (${updated.diskLimitGb} GB) saved; restart device to apply`,
         this.appLang
       ));
+    } else if (runningNow && (updated.executionMode || 'native') !== prevExecMode) {
+      this.showToast(tr('已保存执行引擎模式，重启设备后生效', 'Execution engine mode saved; restart device to apply', this.appLang));
     } else if (runningNow && updated.arm32TranslatorMode !== prevTransMode) {
       this.showToast(tr('已保存 32 位兼容策略，重启设备后生效', '32-bit compatibility saved; restart device to apply', this.appLang));
     } else if (prevGmsMode !== 'full' && updated.gmsMode === 'full') {
@@ -2132,23 +2255,20 @@ struct Index {
       compactLayout: this.bp === 'sm',
       onConfirm: (opts: CreateInstanceOptions) => {
         this.showCreateSheet = false;
+        this.fwEpoch += 1;
         const created: DeviceInstance[] = instanceManager.createInstances(this.getSandboxFilesDir(), opts);
         this.reloadInstances(true);
-        if (opts.baseImageId === 'aosp14_play') {
-          this.showToast(tr(
-            `已创建 ${created.length} 台设备（Play 镜像适配中，当前使用标准版启动）`,
-            `Created ${created.length} device(s) (Play image adapting; using Standard for now)`,
-            this.appLang
-          ));
-        } else {
-          this.showToast(tr(`已成功创建 ${created.length} 台新设备`, `Created ${created.length} new device(s)`, this.appLang));
-        }
+        this.showToast(tr(`已成功创建 ${created.length} 台新设备`, `Created ${created.length} new device(s)`, this.appLang));
       },
       onCancel: () => {
         this.showCreateSheet = false;
+        this.fwEpoch += 1;
       },
       onToast: (msg: string) => {
         this.showToast(msg);
+      },
+      onFirmwareChanged: () => {
+        this.fwEpoch += 1;
       }
     })
   }
@@ -2179,7 +2299,29 @@ struct Index {
       },
       onResetGmsCache: () => {
         this.refreshGmsPlayCacheAndRestart(this.editingInstance, false);
+      },
+      onOpenFirmwareManager: (highlightId: string) => {
+        this.showDeviceSettingsSheet = false;
+        setTimeout(() => {
+          this.openFirmwareSheet(highlightId, '');
+        }, 220);
+      },
+      onOpenBenchmark: () => {
+        this.showDeviceSettingsSheet = false;
+        setTimeout(() => {
+          this.showBenchmarkSheet = true;
+        }, 220);
       }
+    })
+  }
+
+  @Builder
+  private benchmarkSheetBuilder() {
+    BenchmarkSheet({
+      instance: this.editingInstance ?? this.getInstanceById(this.activeInstanceId) ?? this.instances[0],
+      compactLayout: this.bp === 'sm' || this.winWidthVp < 680,
+      onClose: (): void => { this.showBenchmarkSheet = false; },
+      onToast: (msg: string): void => { this.showToast(msg); }
     })
   }
 
@@ -2216,10 +2358,12 @@ struct Index {
     FirmwareManagerSheet({
       filesDir: this.getSandboxFilesDir(),
       androidDir: this.androidDir,
+      instances: this.instances,
       highlightItemId: this.fwHighlightId,
       promptDeviceName: this.fwPromptDeviceName,
       onClose: () => {
         this.showFirmwareSheet = false;
+        this.fwEpoch += 1;
       },
       onToast: (msg: string) => {
         this.showToast(msg);
@@ -2389,6 +2533,13 @@ struct Index {
             },
             onResetGmsCache: () => {
               this.refreshGmsPlayCacheAndRestart(this.getMobileSettingsTargetInstance(), false);
+            },
+            onOpenFirmwareManager: (highlightId: string) => {
+              this.openFirmwareSheet(highlightId, '');
+            },
+            onOpenBenchmark: () => {
+              this.editingInstance = this.getMobileSettingsTargetInstance();
+              this.showBenchmarkSheet = true;
             }
           })
         }
@@ -2460,6 +2611,18 @@ struct Index {
     Menu() {
       MenuItem({ content: tr('设备设置', 'Device Settings', this.appLang) })
         .onClick(() => { this.openDeviceSettingsSheet(inst); })
+      MenuItem({ content: tr('性能基准测试...', 'Performance Benchmark...', this.appLang) })
+        .onClick(() => {
+          this.editingInstance = inst;
+          this.showBenchmarkSheet = true;
+        })
+      if (inst.gmsMode === 'full') {
+        MenuItem({ content: tr('Google 认证向导（GSF ID）', 'Google Certification (GSF ID)', this.appLang) })
+          .onClick(() => {
+            this.editingInstance = inst;
+            this.showGmsRegisterSheet = true;
+          })
+      }
       if (inst.runMode === 'multiwindow') {
         MenuItem({ content: tr('打开应用列表', 'Open Apps', this.appLang) })
           .onClick(() => {
@@ -3349,7 +3512,10 @@ struct Index {
                 blurStyle: BlurStyle.COMPONENT_ULTRA_THICK,
                 dragBar: false,
                 showClose: false,
-                shadow: ShadowStyle.OUTER_DEFAULT_LG
+                shadow: ShadowStyle.OUTER_DEFAULT_LG,
+                onDisappear: (): void => {
+                  this.fwEpoch += 1;
+                }
               })
 
               if (this.getRunningInstanceCount() > 1) {
@@ -3551,7 +3717,7 @@ struct Index {
               .transition(Motion.cardTransition())
             },
             (inst: DeviceInstance): string =>
-              `g_${inst.id}_${inst.name}_${inst.runMode}_${inst.gpuMode}_${inst.refreshRate}_${inst.cpuCores}_${inst.memLimitMb}_${this.isInstanceRunning(inst) ? 1 : 0}_${this.isInstancePaused(inst.id) ? 1 : 0}_${this.isInstanceWmReady(inst.id) ? 1 : 0}_${this.batchMode ? 1 : 0}_${this.selectedIds.length}_${this.bp}_${this.fwEpoch}_${this.appLang}`
+              `g_${inst.id}_${inst.name}_${inst.baseImageId}_${this.isInstanceFirmwareReady(inst) ? 1 : 0}_${inst.runMode}_${inst.gpuMode}_${inst.refreshRate}_${inst.cpuCores}_${inst.memLimitMb}_${this.isInstanceRunning(inst) ? 1 : 0}_${this.isInstancePaused(inst.id) ? 1 : 0}_${this.isInstanceWmReady(inst.id) ? 1 : 0}_${this.batchMode ? 1 : 0}_${this.selectedIds.length}_${this.bp}_${this.fwEpoch}_${this.appLang}`
           )
         }
         .columnsTemplate('1fr 1fr')
@@ -3580,7 +3746,7 @@ struct Index {
               .transition(Motion.cardTransition())
             },
             (inst: DeviceInstance): string =>
-              `${inst.id}_${inst.name}_${inst.runMode}_${inst.gpuMode}_${inst.refreshRate}_${inst.cpuCores}_${inst.memLimitMb}_${this.isInstanceRunning(inst) ? 1 : 0}_${this.isInstancePaused(inst.id) ? 1 : 0}_${this.isInstanceWmReady(inst.id) ? 1 : 0}_${this.batchMode ? 1 : 0}_${this.selectedIds.length}_${this.viewMode}_${this.bp}_${this.fwEpoch}_${this.appLang}`
+              `${inst.id}_${inst.name}_${inst.baseImageId}_${this.isInstanceFirmwareReady(inst) ? 1 : 0}_${inst.runMode}_${inst.gpuMode}_${inst.refreshRate}_${inst.cpuCores}_${inst.memLimitMb}_${this.isInstanceRunning(inst) ? 1 : 0}_${this.isInstancePaused(inst.id) ? 1 : 0}_${this.isInstanceWmReady(inst.id) ? 1 : 0}_${this.batchMode ? 1 : 0}_${this.selectedIds.length}_${this.viewMode}_${this.bp}_${this.fwEpoch}_${this.appLang}`
           )
         }
         .width('100%')
@@ -4204,7 +4370,7 @@ struct Index {
           Stack() {
             EmbeddedComponent(
               {
-                bundleName: 'org.svbox.android',
+                bundleName: getAppBundleName(),
                 abilityName: slot.abilityName,
                 parameters: {
                   'instanceId': slot.instanceId,
@@ -4561,6 +4727,16 @@ struct Index {
           .width('100%')
           .height('100%')
           .visibility(this.isViewingWorkbenchDevice() ? Visibility.None : Visibility.Visible)
+          .bindSheet($$this.showBenchmarkSheet, this.benchmarkSheetBuilder(), {
+            preferType: this.computeSheetType(),
+            width: this.computeSheetWidth(680),
+            height: this.computeSheetHeight(620),
+            blurStyle: BlurStyle.COMPONENT_ULTRA_THICK,
+            dragBar: this.bp === 'sm',
+            showClose: false,
+            shadow: ShadowStyle.OUTER_DEFAULT_LG,
+            onDisappear: (): void => { this.showBenchmarkSheet = false; }
+          })
 
           if (this.hasWorkbenchSessions()) {
             this.workbenchLiveStage()
@@ -4588,6 +4764,9 @@ struct Index {
         blurStyle: BlurStyle.COMPONENT_ULTRA_THICK,
         dragBar: this.bp === 'sm',
         showClose: true,
+        onDisappear: (): void => {
+          this.fwEpoch += 1;
+        },
         title: {
           title: tr('新建 Android 设备', 'New Android Device', this.appLang),
           subtitle: tr('选择系统版本与配置方案，每台设备拥有独立存储空间', 'Choose system version and preset; each device has isolated storage', this.appLang)
@@ -4645,6 +4824,21 @@ struct Index {
                   .fontSize(FontSize.MICRO)
                   .fontColor($r('sys.color.font_emphasize'))
               }
+              .transition(Motion.pillPopTransition())
+            } else if (this.aotPrecompileActive) {
+              Row({ space: Spacing.XS + 2 }) {
+                LoadingProgress().width(14).height(14).color($r('sys.color.brand'))
+                Text(tr(
+                  `正在预编译原生加速缓存 ${this.aotProgressPct}%${this.aotCurrentTask.length > 0 ? ` · ${this.aotCurrentTask}` : ''}`,
+                  `Precompiling AOT cache ${this.aotProgressPct}%${this.aotCurrentTask.length > 0 ? ` · ${this.aotCurrentTask}` : ''}`,
+                  this.appLang
+                ))
+                  .fontSize(FontSize.MICRO)
+                  .fontColor($r('sys.color.font_emphasize'))
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+              }
+              .layoutWeight(1)
               .transition(Motion.pillPopTransition())
             } else {
               Text(`· ${this.getFooterStatusText()}`)

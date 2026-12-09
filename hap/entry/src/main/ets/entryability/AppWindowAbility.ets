@@ -301,7 +301,17 @@ export default class AppWindowAbility extends UIAbility {
       try {
         this.mainWindow.on('windowStatusChange', (st: window.WindowStatusType) => {
           this.localStorage.setOrCreate<number>('winStatusType', st);
-          if (this.mainWindow) this.updateAvoidArea(this.mainWindow);
+          if (this.mainWindow) {
+            this.updateAvoidArea(this.mainWindow);
+            try {
+              const p: window.WindowProperties = this.mainWindow.getWindowProperties();
+              if (p.windowRect.width > 0 && p.windowRect.height > 0) {
+                this.localStorage.setOrCreate<number>('winPxW', p.windowRect.width);
+                this.localStorage.setOrCreate<number>('winPxH', p.windowRect.height);
+              }
+            } catch (_pe) {
+            }
+          }
         });
       } catch (_e) {
       }
@@ -353,11 +363,26 @@ export default class AppWindowAbility extends UIAbility {
       unregisterSlotWindow(slot);
       try {
         if (daemonClient.isRunning(this.instanceId)) {
+          const instId: string = this.instanceId;
+          const finishDestroy = (): void => {
+            native.daemonWmRpcAsync(instId, `DESTROY_DISPLAY ${slot}`, 4000)
+              .catch(() => '')
+              .then(() => {
+                try {
+                  native.daemonReleaseDisplaySlot(instId, slot);
+                } catch (_re) {
+                }
+              });
+          };
           if (!pulledBack) {
-            native.daemonWmRpcAsync(this.instanceId, `CLOSE_APP ${slot} ${pkg}`).catch(() => {});
+            native.daemonWmRpcAsync(instId, `CLOSE_APP ${slot} ${pkg}`, 2500)
+              .catch(() => '')
+              .then(() => {
+                finishDestroy();
+              });
+          } else {
+            finishDestroy();
           }
-          native.daemonWmRpcAsync(this.instanceId, `DESTROY_DISPLAY ${slot}`).catch(() => {});
-          native.daemonReleaseDisplaySlot(this.instanceId, slot);
         }
       } catch (_e) {
       }

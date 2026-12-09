@@ -470,7 +470,11 @@ static void handle_prop_client(int cfd)
     close(cfd);
 }
 
+#ifdef SVBOX_DAEMON_LIB
+int svbox_propd_main(int argc, char **argv)
+#else
 int main(int argc, char **argv)
+#endif
 {
     const char *prop_dir = NULL;
     const char *sock_path = NULL;

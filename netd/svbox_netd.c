@@ -1778,7 +1778,11 @@ static void handle_transaction(const struct sv_binder_transaction_data *tr)
     }
 }
 
+#ifdef SVBOX_DAEMON_LIB
+int svbox_netd_main(int argc, char **argv)
+#else
 int main(int argc, char **argv)
+#endif
 {
     if (argc < 2) {
         fprintf(stderr, "Usage: %s <binder.sock> [--net-sock PATH] [--fwmark-sock PATH] [--data-dir PATH] [--no-audio-stubs] [--no-vold]\n", argv[0]);

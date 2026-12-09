@@ -14,6 +14,7 @@ import {
   buildSameAspectResolutionPresets,
   formatMbToGb,
   getHostCapability,
+  isPcDevice,
   isSystemFreeformWindow,
   requiresSameAspectResolution
 } from '../common/DeviceProfile';
@@ -27,6 +28,7 @@ import {
 } from '../common/DesignTokens';
 import { daemonClient, DaemonRuntimeStatus } from '../common/DaemonClient';
 import { getAppLang, tr } from '../common/I18n';
+import { imageManager } from '../common/ImageManager';
 import { resolveBestBackupDir, resolveBestShareDir } from '../common/UserDirHelper';
 import {
   TANGO_OTA_PRESETS,
@@ -41,12 +43,14 @@ import {
   DeviceModelPreset,
   DISK_SIZE_OPTIONS_GB,
   formatDiskSize,
+  formatExecutionModeLabel,
   formatGpuModeLabel,
   formatRunModeLabel,
   normalizeArm32TranslatorMode,
   normalizeCloseAction,
   normalizeDiskLimitGb,
   normalizeDisplayHost,
+  normalizeExecutionMode,
   normalizeGmsMode,
   normalizeSyscallMode,
   profileToCpuCores
@@ -164,6 +168,8 @@ export struct DeviceSettingsSheet {
   onToast: (msg: string) => void = (): void => {};
   onOpenGmsRegister: () => void = (): void => {};
   onResetGmsCache: () => void = (): void => {};
+  onOpenFirmwareManager: (highlightId: string) => void = (_highlightId: string): void => {};
+  onOpenBenchmark: () => void = (): void => {};
 
   @StorageProp('appLang') appLang: string = getAppLang();
 
@@ -178,6 +184,7 @@ export struct DeviceSettingsSheet {
   @State private draftGpuMode: string = 'vulkan';
   @State private draftSyscallMode: string = 'adaptive';
   @State private draftArm32TranslatorMode: string = 'auto';
+  @State private draftExecutionMode: string = 'auto';
   @State private draftRefreshRate: number = 120;
   @State private draftRunMode: string = 'emulator';
   @State private draftDeviceType: string = 'phone';
@@ -207,6 +214,9 @@ export struct DeviceSettingsSheet {
   @State private gsfAndroidId: string = '';
   @State private gsfBackups: string[] = [];
   @State private gsfBusy: boolean = false;
+  @State private gmsFullInstalled: boolean = false;
+  @State private microgInstalled: boolean = false;
+  @State private showAdvancedEngine: boolean = false;
   @State private shareDir: string = '/storage/Users/currentUser/Download/svbox-share';
   @State private cleaningDisk: boolean = false;
   @State private diagStatus: RuntimeStatus | undefined = undefined;
@@ -234,6 +244,7 @@ export struct DeviceSettingsSheet {
     { key: 'shortcuts', label: '快捷键', icon: $r('sys.symbol.keyboard') },
     { key: 'other', label: '其他', icon: $r('sys.symbol.slider_horizontal_2') },
   ];
+  @State private exportingLogs: boolean = false;
 
   aboutToAppear(): void {
     if (this.instance) {
@@ -246,6 +257,7 @@ export struct DeviceSettingsSheet {
       this.draftGpuMode = snap.gpuMode;
       this.draftSyscallMode = normalizeSyscallMode(snap.syscallMode);
       this.draftArm32TranslatorMode = normalizeArm32TranslatorMode(snap.arm32TranslatorMode);
+      this.draftExecutionMode = normalizeExecutionMode(snap.executionMode);
       this.draftRefreshRate = snap.refreshRate;
       this.draftRunMode = snap.runMode;
       this.draftDeviceType = snap.deviceType;
@@ -325,6 +337,7 @@ export struct DeviceSettingsSheet {
       this.draftGpuMode !== b.gpuMode ||
       normalizeSyscallMode(this.draftSyscallMode) !== normalizeSyscallMode(b.syscallMode) ||
       normalizeArm32TranslatorMode(this.draftArm32TranslatorMode) !== normalizeArm32TranslatorMode(b.arm32TranslatorMode) ||
+      normalizeExecutionMode(this.draftExecutionMode) !== normalizeExecutionMode(b.executionMode) ||
       this.draftRefreshRate !== b.refreshRate ||
       this.draftRunMode !== b.runMode ||
       this.draftDeviceType !== b.deviceType ||
@@ -356,6 +369,7 @@ export struct DeviceSettingsSheet {
       this.draftGpuMode !== 'vulkan' ||
       this.draftSyscallMode !== 'adaptive' ||
       this.draftArm32TranslatorMode !== 'auto' ||
+      this.draftExecutionMode !== 'auto' ||
       this.draftRefreshRate !== 120 ||
       this.draftRunMode !== 'emulator' ||
       this.draftDeviceType !== 'phone' ||
@@ -475,6 +489,7 @@ export struct DeviceSettingsSheet {
             gpuMode: ds.gpuMode.length > 0 ? ds.gpuMode : base.gpuMode,
             syscallMode: base.syscallMode,
             arm32TranslatorMode: base.arm32TranslatorMode,
+            executionMode: base.executionMode || 'native',
             arm32TranslatorActive: base.arm32TranslatorActive,
             gpuRenderer: ds.gpuRenderer.length > 0 ? ds.gpuRenderer : base.gpuRenderer,
             cpuset: ds.cpuset.length > 0 ? ds.cpuset : base.cpuset,
@@ -686,7 +701,19 @@ export struct DeviceSettingsSheet {
     }
   }
 
+  private async refreshGmsInstallStates(): Promise<void> {
+    if (this.filesDir.length === 0) return;
+    try {
+      const fullSt = await imageManager.probeItemStatus('gms_full', this.filesDir, '');
+      const microgSt = await imageManager.probeItemStatus('gms_microg', this.filesDir, '');
+      this.gmsFullInstalled = fullSt.installed;
+      this.microgInstalled = microgSt.installed;
+    } catch (_e) {
+    }
+  }
+
   private refreshLightState(): void {
+    this.refreshGmsInstallStates();
     try {
       const st: RuntimeStatus = this.queryLiveStatus(false);
       this.diagStatus = st;
@@ -904,6 +931,7 @@ export struct DeviceSettingsSheet {
       this.draftGpuMode = 'vulkan';
       this.draftSyscallMode = 'adaptive';
       this.draftArm32TranslatorMode = 'auto';
+      this.draftExecutionMode = 'auto';
       this.draftRefreshRate = 120;
       this.draftRunMode = 'emulator';
       this.draftDeviceType = 'phone';
@@ -947,6 +975,7 @@ export struct DeviceSettingsSheet {
     next.gpuMode = this.draftGpuMode;
     next.syscallMode = normalizeSyscallMode(this.draftSyscallMode);
     next.arm32TranslatorMode = normalizeArm32TranslatorMode(this.draftArm32TranslatorMode);
+    next.executionMode = normalizeExecutionMode(this.draftExecutionMode);
     next.refreshRate = this.draftRefreshRate;
     next.runMode = this.draftRunMode;
     next.deviceType = this.draftDeviceType;
@@ -1610,6 +1639,120 @@ export struct DeviceSettingsSheet {
           .fontSize(FontSize.MICRO)
           .fontColor($r('sys.color.font_tertiary'))
           .lineHeight(17)
+      }
+      .width('100%')
+      .padding(this.isCompact() ? Spacing.MD : Spacing.LG)
+      .borderRadius(Radius.CARD)
+      .backgroundColor($r('sys.color.comp_background_primary'))
+      .border({ width: 0.6, color: $r('sys.color.comp_divider') })
+      .alignItems(HorizontalAlign.Start)
+
+      // Execution Engine & Built-in Performance Benchmark
+      Column({ space: Spacing.MD }) {
+        Row({ space: Spacing.SM }) {
+          Column({ space: 2 }) {
+            Text(tr('运行引擎与性能基准', 'Execution Engine & Benchmark', this.appLang))
+              .fontSize(FontSize.BODY_LG)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('sys.color.font_primary'))
+            Text(tr(
+              '默认自动根据当前设备匹配最优原生加速引擎，无需手动调整',
+              'Automatically selects the fastest native engine for your device',
+              this.appLang
+            ))
+              .fontSize(FontSize.MICRO)
+              .fontColor($r('sys.color.font_tertiary'))
+          }
+          .alignItems(HorizontalAlign.Start)
+          .layoutWeight(1)
+
+          Text(formatExecutionModeLabel(this.draftExecutionMode, this.appLang))
+            .fontSize(FontSize.MICRO)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.draftExecutionMode === 'auto'
+              ? $r('sys.color.confirm')
+              : $r('sys.color.font_emphasize'))
+            .padding({ left: Spacing.SM, right: Spacing.SM, top: 3, bottom: 3 })
+            .borderRadius(Radius.BADGE)
+            .backgroundColor(this.draftExecutionMode === 'auto'
+              ? '#1F64BB5C'
+              : $r('sys.color.comp_emphasize_tertiary'))
+            .flexShrink(0)
+        }
+        .width('100%')
+
+        Flex({
+          wrap: FlexWrap.Wrap,
+          alignItems: ItemAlign.Center,
+          space: { main: { value: Spacing.SM, unit: LengthUnit.VP }, cross: { value: Spacing.SM, unit: LengthUnit.VP } }
+        }) {
+          Button({ type: ButtonType.Capsule }) {
+            Row({ space: Spacing.XS + 2 }) {
+              SymbolGlyph($r('sys.symbol.bolt_fill'))
+                .fontSize(IconSize.XS)
+                .fontColor([$r('sys.color.icon_on_primary')])
+              Text(tr('运行性能基准测试', 'Run Performance Benchmark', this.appLang))
+                .fontSize(FontSize.CAPTION)
+                .fontWeight(FontWeight.Medium)
+                .fontColor($r('sys.color.font_on_primary'))
+            }
+          }
+          .height(ControlSize.BTN_SM)
+          .padding({ left: Spacing.MD, right: Spacing.MD })
+          .backgroundColor($r('sys.color.brand'))
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
+          .onClick(() => {
+            this.onOpenBenchmark();
+          })
+
+          Button(
+            this.showAdvancedEngine
+              ? tr('收起高级引擎选项', 'Hide Advanced Engine Options', this.appLang)
+              : tr('高级引擎选项（开发者）', 'Advanced Engine (Dev)', this.appLang),
+            { type: ButtonType.Capsule }
+          )
+            .height(ControlSize.BTN_SM)
+            .padding({ left: Spacing.MD, right: Spacing.MD })
+            .fontSize(FontSize.CAPTION)
+            .fontColor($r('sys.color.font_secondary'))
+            .backgroundColor($r('sys.color.comp_background_tertiary'))
+            .onClick(() => {
+              this.animateOption(() => {
+                this.showAdvancedEngine = !this.showAdvancedEngine;
+              });
+            })
+        }
+        .width('100%')
+
+        if (this.showAdvancedEngine) {
+          Divider().color($r('sys.color.comp_divider')).opacity(0.35)
+
+          Flex({
+            wrap: FlexWrap.Wrap,
+            space: { main: { value: Spacing.SM, unit: LengthUnit.VP }, cross: { value: Spacing.SM, unit: LengthUnit.VP } }
+          }) {
+            SettingsOptionPill({
+              label: tr('原生运行（推荐 / 坚盾兼容）', 'Native (Recommended / Shield Safe)', this.appLang),
+              active: normalizeExecutionMode(this.draftExecutionMode) === 'native',
+              onTap: () => { this.animateOption(() => { this.draftExecutionMode = 'native'; }); }
+            })
+            SettingsOptionPill({
+              label: tr('混合 JIT（FORT 加速）', 'Hybrid JIT (FORT)', this.appLang),
+              active: normalizeExecutionMode(this.draftExecutionMode) === 'hybrid_jit',
+              onTap: () => { this.animateOption(() => { this.draftExecutionMode = 'hybrid_jit'; }); }
+            })
+          }
+          .width('100%')
+
+          Text(tr(
+            '原生运行：系统与已签名库以 1.0× 原生执行，零 JIT，完全兼容坚盾守护模式（未签名第三方库将被拦截提示）。\n混合 JIT（FORT）：在原生运行基础上启用 FORT Wasm 桥接与缓存加速，兼容含未签名原生库的应用与游戏；开启坚盾守护或无 FORT 权限时自动锁定原生运行。修改后需重启设备生效。',
+            'Native: 1.0x native execution with zero JIT, fully compatible with Shield Mode (unsigned native libs are blocked with notice).\nHybrid JIT (FORT): adds FORT Wasm bridge + cache for third-party unsigned native libraries; auto-locks to Native when Shield Mode is on or FORT is unavailable. Restart device to apply.',
+            this.appLang
+          ))
+            .fontSize(FontSize.MICRO)
+            .fontColor($r('sys.color.font_tertiary'))
+            .lineHeight(17)
+        }
       }
       .width('100%')
       .padding(this.isCompact() ? Spacing.MD : Spacing.LG)
@@ -2447,8 +2590,8 @@ export struct DeviceSettingsSheet {
               }
             })
             SettingsOptionPill({
-              label: this.diagStatus && this.diagStatus.microgAvailable
-                ? tr('轻量 microG', 'Lightweight microG', this.appLang)
+              label: (this.microgInstalled || (this.diagStatus && this.diagStatus.microgAvailable))
+                ? tr('轻量 microG（已安装）', 'Lightweight microG (Installed)', this.appLang)
                 : tr('轻量 microG（未下载）', 'Lightweight microG (Not Downloaded)', this.appLang),
               active: this.draftGmsMode === 'microg',
               onTap: () => {
@@ -2460,8 +2603,8 @@ export struct DeviceSettingsSheet {
               }
             })
             SettingsOptionPill({
-              label: this.diagStatus && this.diagStatus.gmsAvailable
-                ? tr('完整 GMS（Play 商店）', 'Full GMS (Play Store)', this.appLang)
+              label: (this.gmsFullInstalled || (this.diagStatus && this.diagStatus.gmsAvailable))
+                ? tr('完整 GMS（已安装）', 'Full GMS (Installed)', this.appLang)
                 : tr('完整 GMS（未下载）', 'Full GMS (Not Downloaded)', this.appLang),
               active: this.draftGmsMode === 'full',
               onTap: () => {
@@ -2476,18 +2619,33 @@ export struct DeviceSettingsSheet {
           }
           .width('100%')
 
-          Text(this.draftGmsMode === 'full'
-            ? (this.diagStatus && this.diagStatus.gmsAvailable
-              ? tr('启用完整 Google 服务框架与 Play 商店（独立隔离，重启设备后生效）', 'Enable full Google Play Services & Play Store (isolated; restart required)', this.appLang)
-              : tr('尚未下载完整 Google 服务扩展包，可在「新建设备」中一键下载', 'Full Google Services package not downloaded yet. Download it from Create Device', this.appLang))
-            : (this.draftGmsMode === 'microg'
-              ? (this.diagStatus && this.diagStatus.microgAvailable
-                ? tr('轻量开源兼容服务，内存占用更低且无需设备注册（重启设备后生效）', 'Lightweight open-source compatibility layer with low RAM usage and no device registration (restart required)', this.appLang)
-                : tr('尚未下载轻量兼容服务扩展包，可在「新建设备」中一键下载', 'Lightweight microG package not downloaded yet. Download it from Create Device', this.appLang))
-              : tr('关闭 Google 服务框架，保持最低内存与后台耗电（重启设备后生效）', 'Disable Google Services for minimum RAM and battery usage (restart required)', this.appLang)))
-            .fontSize(FontSize.MICRO)
-            .fontColor($r('sys.color.font_tertiary'))
-            .width('100%')
+          Row({ space: Spacing.SM }) {
+            Text(this.draftGmsMode === 'full'
+              ? ((this.gmsFullInstalled || (this.diagStatus && this.diagStatus.gmsAvailable))
+                ? tr('完整 Google 服务扩展包已就绪（重启设备后生效）', 'Full GMS package ready (restart device to apply)', this.appLang)
+                : tr('尚未下载完整 Google 服务扩展包，点击右侧按钮一键下载与管理', 'Full GMS package not downloaded yet — manage or download on the right', this.appLang))
+              : (this.draftGmsMode === 'microg'
+                ? ((this.microgInstalled || (this.diagStatus && this.diagStatus.microgAvailable))
+                  ? tr('轻量开源 microG 已就绪，无需设备认证（重启设备后生效）', 'Lightweight microG ready; no certification needed (restart required)', this.appLang)
+                  : tr('尚未下载轻量 microG 扩展包，点击右侧按钮一键下载与管理', 'Lightweight microG not downloaded yet — manage or download on the right', this.appLang))
+                : tr('关闭 Google 服务框架，保持最低内存与后台耗电（重启设备后生效）', 'Disable Google Services for minimum RAM and battery usage (restart required)', this.appLang)))
+              .fontSize(FontSize.MICRO)
+              .fontColor($r('sys.color.font_tertiary'))
+              .layoutWeight(1)
+
+            Button(tr('下载 / 管理 GMS', 'Manage GMS', this.appLang), { type: ButtonType.Capsule })
+              .height(26)
+              .padding({ left: Spacing.MD, right: Spacing.MD })
+              .fontSize(FontSize.MICRO)
+              .fontColor($r('sys.color.font_emphasize'))
+              .backgroundColor($r('sys.color.comp_emphasize_tertiary'))
+              .flexShrink(0)
+              .onClick(() => {
+                this.onOpenFirmwareManager(this.draftGmsMode === 'microg' ? 'gms_microg' : 'gms_full');
+              })
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Center)
         }
         .width('100%')
         .alignItems(HorizontalAlign.Start)
@@ -2814,6 +2972,12 @@ export struct DeviceSettingsSheet {
         })
         Divider().color($r('sys.color.comp_divider')).opacity(0.3)
         SettingsDiagRow({
+          label: tr('执行引擎', 'Execution Engine', this.appLang),
+          textVal: formatExecutionModeLabel(this.draftExecutionMode, this.appLang),
+          compact: this.isCompact()
+        })
+        Divider().color($r('sys.color.comp_divider')).opacity(0.3)
+        SettingsDiagRow({
           label: tr('显示规格', 'Display', this.appLang),
           textVal: this.diagStatus && this.diagStatus.running
             ? `${this.diagStatus.width}×${this.diagStatus.height} @ ${this.diagStatus.fps}/${this.diagStatus.refreshRate}Hz`
@@ -2860,8 +3024,234 @@ export struct DeviceSettingsSheet {
       .borderRadius(Radius.CARD)
       .backgroundColor($r('sys.color.comp_background_primary'))
       .border({ width: 0.6, color: $r('sys.color.comp_divider') })
+
+      // Diagnostic Log Export Card
+      Column({ space: Spacing.SM }) {
+        Text(tr('故障日志与诊断导出', 'Diagnostic Logs & Crash Export', this.appLang))
+          .fontSize(FontSize.BODY_MD)
+          .fontWeight(FontWeight.Medium)
+          .fontColor($r('sys.color.font_primary'))
+          .width('100%')
+        Text(tr(
+          '遇到系统启动失败或闪退时，可一键导出完整启动与 Android logcat 日志，或复制报错摘要。',
+          'Export full boot & Android logcat logs or copy the crash summary when troubleshooting boot failures.',
+          this.appLang
+        ))
+          .fontSize(FontSize.CAPTION)
+          .fontColor($r('sys.color.font_secondary'))
+          .width('100%')
+        Row({ space: Spacing.SM }) {
+          Button(
+            this.exportingLogs
+              ? tr('正在导出...', 'Exporting...', this.appLang)
+              : tr('导出完整日志', 'Export Full Logs', this.appLang),
+            { type: ButtonType.Capsule }
+          )
+            .height(ControlSize.BTN_SM)
+            .padding({ left: Spacing.MD, right: Spacing.MD })
+            .fontSize(FontSize.CAPTION)
+            .fontColor($r('sys.color.font_on_primary'))
+            .backgroundColor($r('sys.color.brand'))
+            .enabled(!this.exportingLogs)
+            .onClick((): void => {
+              this.exportDiagLogsToFile();
+            })
+
+          Button(tr('复制报错摘要', 'Copy Error Summary', this.appLang), { type: ButtonType.Capsule })
+            .height(ControlSize.BTN_SM)
+            .padding({ left: Spacing.MD, right: Spacing.MD })
+            .fontSize(FontSize.CAPTION)
+            .fontColor($r('sys.color.font_emphasize'))
+            .backgroundColor($r('sys.color.comp_emphasize_tertiary'))
+            .enabled(!this.exportingLogs)
+            .onClick((): void => {
+              this.copyDiagErrorSummary();
+            })
+        }
+        .width('100%')
+        .margin({ top: Spacing.XS })
+      }
+      .width('100%')
+      .padding(Spacing.LG)
+      .borderRadius(Radius.CARD)
+      .backgroundColor($r('sys.color.comp_background_primary'))
+      .border({ width: 0.6, color: $r('sys.color.comp_divider') })
     }
     .width('100%')
+  }
+
+  private resolveInstanceLogDir(): string {
+    const base: string = `${this.filesDir}/hap_logs`;
+    if (this.instance && this.instance.id.length > 0 && this.instance.id !== 'inst_0') {
+      const sanitized: string = this.instance.id.replace(/[^a-zA-Z0-9_-]/g, '_');
+      const sub: string = `${base}/${sanitized}`;
+      try {
+        if (fileIo.accessSync(sub)) {
+          return sub;
+        }
+      } catch (_e) {}
+    }
+    return base;
+  }
+
+  private readLogTail(filePath: string, maxBytes: number): string {
+    try {
+      const st: fileIo.Stat = fileIo.statSync(filePath);
+      if (st.size <= 0) {
+        return '(empty)';
+      }
+      const len: number = st.size > maxBytes ? maxBytes : st.size;
+      const offset: number = st.size > maxBytes ? (st.size - maxBytes) : 0;
+      const prefix: string = offset > 0 ? `... (truncated, last ${len} of ${st.size} bytes)\n` : '';
+      return prefix + fileIo.readTextSync(filePath, { offset: offset, length: len });
+    } catch (_e) {
+      return '(not found)';
+    }
+  }
+
+  private buildDiagBundleText(): string {
+    const logDir: string = this.resolveInstanceLogDir();
+    const instId: string = this.instance ? this.instance.id : 'unknown';
+    const instName: string = this.instance ? this.instance.name : 'unknown';
+    const baseImg: string = this.instance ? this.instance.baseImageId : 'unknown';
+    const sections: string[] = [];
+    sections.push('========================================');
+    sections.push('SVBox Diagnostic Log Bundle');
+    sections.push(`Timestamp: ${new Date().toISOString()}`);
+    sections.push(`Instance: ${instName} (${instId}) | BaseImage: ${baseImg}`);
+    sections.push(`Config: ${this.draftWidth}x${this.draftHeight}@${this.draftRefreshRate}Hz | GPU=${this.draftGpuMode} | Syscall=${this.draftSyscallMode}`);
+    sections.push(`LogDir: ${logDir}`);
+    sections.push('========================================\n');
+
+    const files: string[] = ['boot.log', 'fault.log', 'logcat.txt', 'binderd.log', 'propd.log', 'wm_agent.log', 'svbox_net.log'];
+    const limits: number[] = [65536, 65536, 262144, 32768, 32768, 32768, 32768];
+    for (let i = 0; i < files.length; i++) {
+      const name: string = files[i];
+      sections.push(`\n---------- ${name} ----------\n`);
+      sections.push(this.readLogTail(`${logDir}/${name}`, limits[i]));
+    }
+    return sections.join('\n');
+  }
+
+  private async exportDiagLogsToFile(): Promise<void> {
+    if (this.exportingLogs || this.filesDir.length === 0) {
+      return;
+    }
+    this.exportingLogs = true;
+    try {
+      const bundleText: string = this.buildDiagBundleText();
+      const ctx: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      const docPicker: picker.DocumentViewPicker = new picker.DocumentViewPicker(ctx);
+      const saveOpts: picker.DocumentSaveOptions = new picker.DocumentSaveOptions();
+      const instId: string = this.instance ? this.instance.id : 'inst';
+      saveOpts.newFileNames = [`svbox-diag-${instId}-${Date.now()}.txt`];
+      const uris: string[] = await docPicker.save(saveOpts);
+      if (!uris || uris.length === 0 || !uris[0]) {
+        return;
+      }
+      const outFile: fileIo.File = fileIo.openSync(
+        uris[0],
+        fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC | fileIo.OpenMode.WRITE_ONLY
+      );
+      try {
+        fileIo.writeSync(outFile.fd, bundleText);
+      } finally {
+        try { fileIo.closeSync(outFile); } catch (_e) {}
+      }
+      this.onToast(tr('诊断日志已导出', 'Diagnostic logs exported', this.appLang));
+    } catch (e) {
+      this.onToast(tr(`导出失败: ${String(e)}`, `Export failed: ${String(e)}`, this.appLang));
+    } finally {
+      this.exportingLogs = false;
+    }
+  }
+
+  private copyDiagErrorSummary(): void {
+    if (this.filesDir.length === 0) {
+      return;
+    }
+    try {
+      const logDir: string = this.resolveInstanceLogDir();
+      const bootTail: string = this.readLogTail(`${logDir}/boot.log`, 8192);
+      const wmTail: string = this.readLogTail(`${logDir}/wm_agent.log`, 4096);
+      const faultTail: string = this.readLogTail(`${logDir}/fault.log`, 12288);
+      const logcatRaw: string = this.readLogTail(`${logDir}/logcat.txt`, 262144);
+      const allLines: string[] = logcatRaw.split('\n');
+      const sysServerErrors: string[] = [];
+      const firstErrors: string[] = [];
+      const tailErrors: string[] = [];
+      let sysCtxAfter: number = 0;
+      let ctxAfter: number = 0;
+      for (let i: number = 0; i < allLines.length; i++) {
+        const ln: string = allLines[i];
+        const sysHit: boolean = ln.indexOf('FATAL EXCEPTION IN SYSTEM PROCESS') >= 0 ||
+          ln.indexOf('*** WATCHDOG KILLING SYSTEM PROCESS') >= 0 ||
+          ln.indexOf('System zygote died') >= 0 ||
+          (ln.indexOf('Process: system_server') >= 0) ||
+          (ln.indexOf('SystemServer') >= 0 && (ln.indexOf('E/') >= 0 || ln.indexOf('F/') >= 0 || ln.indexOf('FATAL') >= 0)) ||
+          (ln.indexOf('Watchdog') >= 0 && (ln.indexOf('E/') >= 0 || ln.indexOf('W/') >= 0 || ln.indexOf('F/') >= 0));
+        if (sysHit) {
+          sysCtxAfter = 24;
+        }
+        if ((sysHit || sysCtxAfter > 0) && sysServerErrors.length < 60) {
+          sysServerErrors.push(ln);
+          if (!sysHit && sysCtxAfter > 0) {
+            sysCtxAfter--;
+          }
+        }
+        const hit: boolean = ln.indexOf('FATAL EXCEPTION') >= 0 ||
+          ln.indexOf('Fatal signal') >= 0 ||
+          ln.indexOf('System zygote died') >= 0 ||
+          ln.indexOf('CANNOT LINK') >= 0 ||
+          ln.indexOf('SIGSEGV') >= 0 ||
+          ln.indexOf('SIGABRT') >= 0 ||
+          ln.indexOf('SIGILL') >= 0 ||
+          ln.indexOf('SIGBUS') >= 0 ||
+          ln.indexOf('SIGKILL') >= 0 ||
+          ln.indexOf('Abort message') >= 0 ||
+          ln.indexOf('*** *** ***') >= 0 ||
+          ln.indexOf('F/libc') >= 0 ||
+          ln.indexOf('F/DEBUG') >= 0 ||
+          ln.indexOf('E/AndroidRuntime') >= 0 ||
+          ln.indexOf('E/Zygote') >= 0 ||
+          (ln.indexOf('SystemServer') >= 0 && (ln.indexOf('E/') >= 0 || ln.indexOf('F/') >= 0));
+        if (hit) {
+          ctxAfter = 18;
+        }
+        if (hit || ctxAfter > 0) {
+          if (firstErrors.length < 60) {
+            firstErrors.push(ln);
+          } else {
+            tailErrors.push(ln);
+            if (tailErrors.length > 50) {
+              tailErrors.shift();
+            }
+          }
+          if (!hit && ctxAfter > 0) {
+            ctxAfter--;
+          }
+        }
+      }
+      const sysBlock: string = sysServerErrors.length > 0
+        ? `[SYSTEM_SERVER / WATCHDOG]\n${sysServerErrors.join('\n')}\n\n`
+        : '';
+      const errBlock: string = sysBlock + (firstErrors.length > 0
+        ? (tailErrors.length > 0
+            ? `[FIRST FATAL / ROOT CAUSE]\n${firstErrors.join('\n')}\n\n[RECENT FATAL]\n${tailErrors.join('\n')}`
+            : firstErrors.join('\n'))
+        : '(no fatal lines found in logcat.txt)');
+      const summary: string =
+        `=== SVBox Error Summary (${new Date().toISOString()}) ===\n` +
+        `--- boot.log ---\n${bootTail}\n` +
+        `--- wm_agent.log ---\n${wmTail.length > 0 ? wmTail : '(empty)'}\n` +
+        `--- fault.log ---\n${faultTail}\n` +
+        `--- logcat errors ---\n${errBlock}\n`;
+      const data: pasteboard.PasteData = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, summary);
+      pasteboard.getSystemPasteboard().setDataSync(data);
+      this.onToast(tr('已复制报错摘要到剪贴板', 'Error summary copied to clipboard', this.appLang));
+    } catch (e) {
+      this.onToast(tr(`复制失败: ${String(e)}`, `Copy failed: ${String(e)}`, this.appLang));
+    }
   }
 
   @Builder

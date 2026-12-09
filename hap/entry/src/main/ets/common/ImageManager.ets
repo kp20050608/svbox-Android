@@ -260,12 +260,35 @@ class ImageManagerService {
     }
   }
 
+  private isRedroid64ManagedReady(filesDir: string): boolean {
+    const managedDir: string = `${filesDir}/images/redroid14`;
+    const managedRootfs: string = `${managedDir}/rootfs`;
+    // Note: never check system/bin/linker64 via accessSync — it is an absolute symlink
+    // to /apex/com.android.runtime/bin/linker64 which dangles on the host filesystem.
+    return pathExistsSync(`${managedRootfs}/system/build.prop`) &&
+      pathExistsSync(`${managedRootfs}/system/bin/surfaceflinger`) &&
+      pathExistsSync(`${managedDir}/.ready`);
+  }
+
+  private isRedroid64LegacyReady(filesDir: string): boolean {
+    const legacySandbox: string = `${filesDir}/rootfs14`;
+    return pathExistsSync(`${legacySandbox}/system/build.prop`) &&
+      pathExistsSync(`${legacySandbox}/system/bin/surfaceflinger`);
+  }
+
+  private isRedroid3264ManagedReady(filesDir: string): boolean {
+    const managedDir: string = `${filesDir}/images/redroid14_3264`;
+    const managedRootfs: string = `${managedDir}/rootfs`;
+    return pathExistsSync(`${managedRootfs}/system/build.prop`) &&
+      pathExistsSync(`${managedRootfs}/system/bin/surfaceflinger`) &&
+      pathExistsSync(`${managedRootfs}/system/bin/app_process32`) &&
+      pathExistsSync(`${managedDir}/.ready`);
+  }
+
   public isBaseImageInstalledSync(baseImageId: string, filesDir: string, androidDir: string): boolean {
     if (filesDir.length === 0) return false;
     if (baseImageId === 'redroid14_3264') {
-      const managedRootfs: string = `${filesDir}/images/redroid14_3264/rootfs`;
-      if (pathExistsSync(`${managedRootfs}/system/build.prop`) &&
-          pathExistsSync(`${managedRootfs}/system/bin/app_process32`)) {
+      if (this.isRedroid3264ManagedReady(filesDir)) {
         return true;
       }
       if (androidDir.length > 0 && pathExistsSync(`${androidDir}/rootfs14_3264.tar.gz`)) {
@@ -273,16 +296,11 @@ class ImageManagerService {
       }
       return false;
     }
-    if (baseImageId === 'aosp14_play') {
-      if (pathExistsSync(`${filesDir}/images/aosp14_play/rootfs/system/build.prop`)) {
-        return true;
-      }
-    }
-    // Default redroid14 (64-bit)
-    if (pathExistsSync(`${filesDir}/images/redroid14/rootfs/system/build.prop`)) {
+    // Standard redroid14 (64-bit) — legacy 'aosp14_play' also resolves here.
+    if (this.isRedroid64ManagedReady(filesDir)) {
       return true;
     }
-    if (pathExistsSync(`${filesDir}/rootfs14/system/build.prop`)) {
+    if (this.isRedroid64LegacyReady(filesDir)) {
       return true;
     }
     if (androidDir.length > 0 && pathExistsSync(`${androidDir}/rootfs14.tar`)) {
@@ -294,18 +312,16 @@ class ImageManagerService {
   public async probeItemStatus(itemId: string, filesDir: string, androidDir: string): Promise<ImageItemStatus> {
     if (itemId === 'redroid14') {
       const managedDir: string = `${filesDir}/images/redroid14`;
-      const managedRootfs: string = `${managedDir}/rootfs`;
       const legacySandbox: string = `${filesDir}/rootfs14`;
       const archivePath: string = `${filesDir}/image_cache/redroid14_64only_layer0.tar.gz`;
       let installedPath: string = '';
       let canDelete: boolean = false;
-      if (pathExistsSync(`${managedRootfs}/system/build.prop`) &&
-          pathExistsSync(`${managedDir}/.ready`)) {
+      if (this.isRedroid64ManagedReady(filesDir)) {
         installedPath = managedDir;
         canDelete = true;
-      } else if (pathExistsSync(`${legacySandbox}/system/build.prop`)) {
+      } else if (this.isRedroid64LegacyReady(filesDir)) {
         installedPath = legacySandbox;
-        canDelete = false;
+        canDelete = true;
       }
       const hasArchive: boolean = pathExistsSync(archivePath);
       const installedMb: number = installedPath.length > 0
@@ -327,13 +343,10 @@ class ImageManagerService {
 
     if (itemId === 'redroid14_3264') {
       const managedDir: string = `${filesDir}/images/redroid14_3264`;
-      const managedRootfs: string = `${managedDir}/rootfs`;
       const archivePath: string = `${filesDir}/image_cache/redroid14_3264_layer0.tar.gz`;
       let installedPath: string = '';
       let canDelete: boolean = false;
-      if (pathExistsSync(`${managedRootfs}/system/build.prop`) &&
-          pathExistsSync(`${managedRootfs}/system/bin/app_process32`) &&
-          pathExistsSync(`${managedDir}/.ready`)) {
+      if (this.isRedroid3264ManagedReady(filesDir)) {
         installedPath = managedDir;
         canDelete = true;
       }
@@ -1158,9 +1171,20 @@ class ImageManagerService {
     return await native.deleteManagedPathAsync(status.archivePath);
   }
 
-  public async deleteInstalled(status: ImageItemStatus): Promise<boolean> {
+  public async deleteInstalled(status: ImageItemStatus, filesDir?: string): Promise<boolean> {
     if (!status.canDeleteInstalled || !status.installed || status.installedPath.length === 0) return false;
-    return await native.deleteManagedPathAsync(status.installedPath);
+    const ok: boolean = await native.deleteManagedPathAsync(status.installedPath);
+    if (status.id === 'redroid14' && filesDir && filesDir.length > 0) {
+      const altManaged: string = `${filesDir}/images/redroid14`;
+      const altLegacy: string = `${filesDir}/rootfs14`;
+      if (altManaged !== status.installedPath && pathExistsSync(altManaged)) {
+        await native.deleteManagedPathAsync(altManaged);
+      }
+      if (altLegacy !== status.installedPath && pathExistsSync(altLegacy)) {
+        await native.deleteManagedPathAsync(altLegacy);
+      }
+    }
+    return ok;
   }
 }
 

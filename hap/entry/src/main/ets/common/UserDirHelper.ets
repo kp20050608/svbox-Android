@@ -34,13 +34,19 @@ export function supportsFolderPersist(): boolean {
   }
 }
 
+let cachedBundleName: string = '';
+
 export function getAppBundleName(): string {
+  if (cachedBundleName.length > 0) {
+    return cachedBundleName;
+  }
   try {
     const info: bundleManager.BundleInfo = bundleManager.getBundleInfoForSelfSync(
       bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT
     );
     if (info && info.name && info.name.length > 0) {
-      return info.name;
+      cachedBundleName = info.name;
+      return cachedBundleName;
     }
   } catch (_e) {
   }

@@ -3,6 +3,7 @@
     { "name": "module_desc", "value": "SVBox Emulator Runtime" },
     { "name": "EntryAbility_desc", "value": "SVBox Emulator" },
     { "name": "EntryAbility_label", "value": "SVBox 模拟器" },
+    { "name": "EntryAbility_label_phone_test", "value": "SVBox 手机测试" },
     { "name": "tray_panel_desc", "value": "SVBox Emulator System Tray Panel" },
     { "name": "perm_internet", "value": "Provide network access for Android apps" },
     { "name": "perm_pasteboard", "value": "Sync clipboard text between HarmonyOS and Android apps" },

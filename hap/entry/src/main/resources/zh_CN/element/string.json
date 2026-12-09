@@ -3,6 +3,7 @@
     { "name": "module_desc", "value": "SVBox 模拟器运行时" },
     { "name": "EntryAbility_desc", "value": "SVBox 模拟器" },
     { "name": "EntryAbility_label", "value": "SVBox 模拟器" },
+    { "name": "EntryAbility_label_phone_test", "value": "SVBox 手机测试" },
     { "name": "tray_panel_desc", "value": "SVBox 模拟器系统托盘面板" },
     { "name": "perm_internet", "value": "为 Android 应用提供网络连接" },
     { "name": "perm_pasteboard", "value": "在鸿蒙与 Android 应用之间同步剪贴板与快捷键粘贴" },

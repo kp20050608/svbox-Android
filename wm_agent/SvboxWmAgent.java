@@ -830,6 +830,13 @@ public class SvboxWmAgent {
                 int keyCode = Integer.parseInt(parts[2]);
                 int metaState = Integer.parseInt(parts[3]);
                 return cmdSendKey(slot, keyCode, metaState);
+            } else if ("INJECT_SCROLL".equals(cmd) && parts.length >= 6) {
+                int slot = Integer.parseInt(parts[1]);
+                float nx = Float.parseFloat(parts[2]);
+                float ny = Float.parseFloat(parts[3]);
+                float vscroll = Float.parseFloat(parts[4]);
+                float hscroll = Float.parseFloat(parts[5]);
+                return cmdInjectScroll(slot, nx, ny, vscroll, hscroll);
             } else if ("SET_CLIPBOARD".equals(cmd) && parts.length >= 2) {
                 return cmdSetClipboard(parts[1]);
             } else if ("GET_CLIPBOARD".equals(cmd)) {
@@ -2126,6 +2133,113 @@ public class SvboxWmAgent {
         Object up = keCtor.newInstance(now, now + 15, 1 /* ACTION_UP */, keyCode, 0, metaState, -1, 0, 0, 0x101);
         setDisp.invoke(up, displayId);
         inject.invoke(inputMgr, up, 0 /* ASYNC */);
+    }
+
+    private Method cachedUptimeMs;
+    private Class<?> cachedMotionEventCls;
+    private Class<?> cachedPtrPropsCls;
+    private Class<?> cachedPtrCoordsCls;
+    private Method cachedMotionObtain;
+    private Method cachedMotionRecycle;
+    private Method cachedSetAxisValue;
+    private Method cachedSetDispId;
+    private Method cachedInjectInput;
+
+    private void ensureScrollReflect() throws Exception {
+        if (cachedMotionObtain != null) return;
+        cachedUptimeMs = Class.forName("android.os.SystemClock").getMethod("uptimeMillis");
+        cachedMotionEventCls = Class.forName("android.view.MotionEvent");
+        cachedPtrPropsCls = Class.forName("android.view.MotionEvent$PointerProperties");
+        cachedPtrCoordsCls = Class.forName("android.view.MotionEvent$PointerCoords");
+        Class<?> ieCls = Class.forName("android.view.InputEvent");
+        Object propsArr = java.lang.reflect.Array.newInstance(cachedPtrPropsCls, 0);
+        Object coordsArr = java.lang.reflect.Array.newInstance(cachedPtrCoordsCls, 0);
+        cachedMotionObtain = cachedMotionEventCls.getMethod(
+                "obtain",
+                long.class, long.class, int.class, int.class,
+                propsArr.getClass(), coordsArr.getClass(),
+                int.class, int.class, float.class, float.class,
+                int.class, int.class, int.class, int.class);
+        cachedMotionRecycle = cachedMotionEventCls.getMethod("recycle");
+        cachedSetAxisValue = cachedPtrCoordsCls.getMethod("setAxisValue", int.class, float.class);
+        cachedSetDispId = ieCls.getMethod("setDisplayId", int.class);
+        cachedInjectInput = inputMgr.getClass().getMethod("injectInputEvent", ieCls, int.class);
+    }
+
+    private String cmdInjectScroll(int slot, float nx, float ny, float vscroll, float hscroll) throws Exception {
+        int displayId = resolveDisplayIdForSlot(slot);
+        if (displayId < 0) return "{\"ok\":false,\"error\":\"slot not active\"}";
+        if (inputMgr == null) {
+            refreshServicesOnce();
+            if (inputMgr == null) return "{\"ok\":false,\"error\":\"InputManager not ready\"}";
+        }
+        int dw = 720;
+        int dh = 1280;
+        if (slot <= 0) {
+            try {
+                if (displayMgr != null) {
+                    Object dInfo = displayMgr.getClass().getMethod("getDisplayInfo", int.class)
+                            .invoke(displayMgr, 0);
+                    if (dInfo != null) {
+                        Object lwObj = getFieldObj(dInfo, "logicalWidth");
+                        Object lhObj = getFieldObj(dInfo, "logicalHeight");
+                        int lw = (lwObj instanceof Number) ? ((Number) lwObj).intValue() : 0;
+                        int lh = (lhObj instanceof Number) ? ((Number) lhObj).intValue() : 0;
+                        if (lw > 0 && lh > 0) {
+                            dw = lw;
+                            dh = lh;
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {}
+        } else {
+            synchronized (slotLock) {
+                DisplaySlot ds = slotsByIdx.get(slot);
+                if (ds != null && ds.width > 0 && ds.height > 0) {
+                    dw = ds.width;
+                    dh = ds.height;
+                }
+            }
+        }
+        float cx = Math.max(0.0f, Math.min(1.0f, nx)) * dw;
+        float cy = Math.max(0.0f, Math.min(1.0f, ny)) * dh;
+
+        ensureScrollReflect();
+        long now = ((Long) cachedUptimeMs.invoke(null)).longValue();
+        Object propsArr = java.lang.reflect.Array.newInstance(cachedPtrPropsCls, 1);
+        Object prop = cachedPtrPropsCls.getConstructor().newInstance();
+        cachedPtrPropsCls.getField("id").setInt(prop, 0);
+        cachedPtrPropsCls.getField("toolType").setInt(prop, 3 /* TOOL_TYPE_MOUSE */);
+        java.lang.reflect.Array.set(propsArr, 0, prop);
+
+        Object coordsArr = java.lang.reflect.Array.newInstance(cachedPtrCoordsCls, 1);
+        Object coord = cachedPtrCoordsCls.getConstructor().newInstance();
+        cachedPtrCoordsCls.getField("x").setFloat(coord, cx);
+        cachedPtrCoordsCls.getField("y").setFloat(coord, cy);
+        if (Math.abs(vscroll) > 1e-4f) {
+            cachedSetAxisValue.invoke(coord, 9 /* AXIS_VSCROLL */, vscroll);
+        }
+        if (Math.abs(hscroll) > 1e-4f) {
+            cachedSetAxisValue.invoke(coord, 10 /* AXIS_HSCROLL */, hscroll);
+        }
+        java.lang.reflect.Array.set(coordsArr, 0, coord);
+
+        Object ev = cachedMotionObtain.invoke(
+                null,
+                Long.valueOf(now), Long.valueOf(now),
+                Integer.valueOf(8 /* ACTION_SCROLL */), Integer.valueOf(1),
+                propsArr, coordsArr,
+                Integer.valueOf(0), Integer.valueOf(0),
+                Float.valueOf(1.0f), Float.valueOf(1.0f),
+                Integer.valueOf(0), Integer.valueOf(0),
+                Integer.valueOf(0x2002 /* SOURCE_MOUSE */), Integer.valueOf(0));
+        try {
+            cachedSetDispId.invoke(ev, Integer.valueOf(displayId));
+            cachedInjectInput.invoke(inputMgr, ev, Integer.valueOf(0 /* ASYNC */));
+        } finally {
+            try { cachedMotionRecycle.invoke(ev); } catch (Throwable ignored) {}
+        }
+        return "{\"ok\":true}";
     }
 
     private boolean setAndroidClipboardText(String text) {

@@ -30,6 +30,9 @@ export interface DaemonRuntimeStatus {
   graphicsMemMb: number;
   systemCpu: number;
   appCpu: number;
+  executionTier?: string;
+  executionTierLabel?: string;
+  executionTierDetail?: string;
 }
 
 export function emptyDaemonStatus(instanceId: string): DaemonRuntimeStatus {
@@ -56,6 +59,9 @@ export function emptyDaemonStatus(instanceId: string): DaemonRuntimeStatus {
     graphicsMemMb: 0,
     systemCpu: 0,
     appCpu: 0,
+    executionTier: '',
+    executionTierLabel: '',
+    executionTierDetail: '',
   };
 }
 
@@ -96,8 +102,9 @@ class DaemonClientService {
     }
     this.startingIds.add(inst.id);
     try {
+      const filesDir: string = AppStorage.get<string>('sandboxFilesDir') ?? '/data/storage/el2/base/haps/entry/files';
+      const freshInst: DeviceInstance = instanceManager.getFreshById(filesDir, inst.id) ?? inst;
       try {
-        const filesDir: string = AppStorage.get<string>('sandboxFilesDir') ?? '/data/storage/el2/base/haps/entry/files';
         const gs: GlobalSettings = instanceManager.getGlobalSettings(filesDir);
         if (gs.customMounts && gs.customMounts.length > 0) {
           await activatePersistedFolders(gs.customMounts);
@@ -106,33 +113,34 @@ class DaemonClientService {
       } catch (_me) {
       }
       const cfg: DaemonStartConfig = {
-        instanceId: inst.id,
-        dataSubdir: inst.dataSubdir,
-        dpi: inst.dpi,
-        enableAudio: inst.enableAudio,
-        enableRoot: inst.enableRoot,
-        deviceBrand: inst.deviceBrand,
-        deviceModel: inst.deviceModel,
-        adbPort: inst.adbPort,
-        enableGms: inst.enableGms,
-        gmsMode: inst.gmsMode,
-        baseImageId: inst.baseImageId,
-        useSharedApps: inst.useSharedApps,
-        profile: inst.profile,
+        instanceId: freshInst.id,
+        dataSubdir: freshInst.dataSubdir,
+        dpi: freshInst.dpi,
+        enableAudio: freshInst.enableAudio,
+        enableRoot: freshInst.enableRoot,
+        deviceBrand: freshInst.deviceBrand,
+        deviceModel: freshInst.deviceModel,
+        adbPort: freshInst.adbPort,
+        enableGms: freshInst.enableGms,
+        gmsMode: freshInst.gmsMode,
+        baseImageId: freshInst.baseImageId,
+        useSharedApps: freshInst.useSharedApps,
+        profile: freshInst.profile,
         customCpuset: '',
-        memLimitMb: inst.memLimitMb,
-        diskLimitGb: inst.diskLimitGb,
-        cpuCores: inst.cpuCores,
-        gpuMode: inst.gpuMode,
-        syscallMode: inst.syscallMode || 'adaptive',
-        arm32TranslatorMode: inst.arm32TranslatorMode || 'auto',
-        refreshRate: inst.refreshRate,
+        memLimitMb: freshInst.memLimitMb,
+        diskLimitGb: freshInst.diskLimitGb,
+        cpuCores: freshInst.cpuCores,
+        gpuMode: freshInst.gpuMode,
+        syscallMode: freshInst.syscallMode || 'adaptive',
+        arm32TranslatorMode: freshInst.arm32TranslatorMode || 'auto',
+        executionMode: freshInst.executionMode || 'native',
+        refreshRate: freshInst.refreshRate,
         sandboxTempDir,
         svboxPath,
         androidDir,
         bootMode,
-        width: (overrideW && overrideW > 0) ? overrideW : inst.width,
-        height: (overrideH && overrideH > 0) ? overrideH : inst.height,
+        width: (overrideW && overrideW > 0) ? overrideW : freshInst.width,
+        height: (overrideH && overrideH > 0) ? overrideH : freshInst.height,
       };
       const res: string = await native.daemonStartAsync(cfg);
       hilog.info(0x0000, TAG, 'daemonStartAsync(%{public}s) -> %{public}s', inst.id, res);
@@ -182,6 +190,9 @@ class DaemonClientService {
           graphicsMemMb: parsed.graphicsMemMb ?? 0,
           systemCpu: parsed.systemCpu ?? 0,
           appCpu: parsed.appCpu ?? 0,
+          executionTier: parsed.executionTier ?? '',
+          executionTierLabel: parsed.executionTierLabel ?? '',
+          executionTierDetail: parsed.executionTierDetail ?? '',
         };
       }
     } catch (_e) {

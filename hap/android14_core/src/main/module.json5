@@ -1,0 +1,13 @@
+{
+  "module": {
+    "name": "android14_core",
+    "type": "shared",
+    "description": "$string:shared_desc",
+    "deviceTypes": [
+      "2in1",
+      "tablet"
+    ],
+    "deliveryWithInstall": true,
+    "extractNativeLibs": true
+  }
+}

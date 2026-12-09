@@ -165,7 +165,7 @@ def sign_package(mat: dict, in_file: str, out_file: str, is_hap: bool):
         out_file,
     ]
     if is_hap:
-        cmd += ["-signCode", "1", "-compatibleVersion", "26"]
+        cmd += ["-signCode", "1", "-compatibleVersion", "23"]
     else:
         cmd += ["-signCode", "0"]
     print(f"==> Signing {os.path.basename(in_file)} -> {os.path.basename(out_file)}")

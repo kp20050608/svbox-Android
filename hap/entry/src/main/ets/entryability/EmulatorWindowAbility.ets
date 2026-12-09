@@ -184,18 +184,18 @@ export default class EmulatorWindowAbility extends UIAbility {
     const isLand: boolean = dispW > dispH;
     let targetW: number | undefined = undefined;
     if (resizeNow) {
-      let maxH: number = 1100;
-      let maxW: number = 1920;
+      let maxH: number = 960;
+      let maxW: number = 1600;
       try {
         const defDisp: display.Display = display.getDefaultDisplaySync();
-        if (defDisp.height > 400) maxH = Math.floor(defDisp.height * 0.80);
-        if (defDisp.width > 600) maxW = Math.floor(defDisp.width * 0.82);
+        if (defDisp.height > 400) maxH = Math.floor(defDisp.height * 0.72);
+        if (defDisp.width > 600) maxW = Math.floor(defDisp.width * 0.78);
       } catch (_e) {
       }
       const aspect: number = Math.max(1, dispW) / Math.max(1, dispH);
-      let w: number = isLand ? Math.min(1380, maxW) : Math.min(680, maxW);
+      let w: number = isLand ? Math.min(1200, maxW) : Math.min(540, maxW);
       if (w / aspect + 90 > maxH) {
-        w = Math.max(360, Math.floor((maxH - 90) * aspect));
+        w = Math.max(320, Math.floor((maxH - 90) * aspect));
       }
       targetW = w;
     }

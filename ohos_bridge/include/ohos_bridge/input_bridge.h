@@ -7,6 +7,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -53,9 +54,15 @@ public:
     // Mouse: action 1=press, 2=release, 3=move, 4=cancel; button 1=left, 2=right, 4=middle
     void InjectMouse(int action, int button, float x, float y);
     void InjectMouseForDisplay(int displaySlot, int action, int button, float x, float y);
-    // Scroll wheel: deltaY > 0 scrolls down (swipe up), < 0 scrolls up
+    // Scroll wheel & trackpad axis (vertical/horizontal scroll + two-finger pinch zoom)
+    using ScrollInjectFn = std::function<void(int displaySlot, float nx, float ny, float vscroll, float hscroll)>;
+    void SetScrollInjectCallback(ScrollInjectFn fn);
     void InjectScroll(float x, float y, float deltaY);
     void InjectScrollForDisplay(int displaySlot, float x, float y, float deltaY);
+    // axisAction: 0=none, 1=begin, 2=update, 3=end, 4=cancel; sourceType: 1=mouse, 2=touchscreen, 3=touchpad
+    void InjectAxisForDisplay(int displaySlot, float x, float y,
+                              float deltaX, float deltaY, float pinchScale,
+                              int axisAction, int sourceType);
     // HarmonyOS OH_NativeXComponent_KeyCode -> Linux KEY_*
     void InjectOhosKey(int32_t ohosKeyCode, bool down);
     // Release any Linux keys currently marked pressed in virtual evdev (prevents stuck keys on blur/stop)
@@ -210,4 +217,16 @@ private:
     static constexpr size_t kMaxLinuxKeyCode = 768;
     std::mutex kbdStateMu_;
     bool evdevKeyDown_[kMaxLinuxKeyCode] = {};
+
+    std::mutex scrollCbMu_;
+    ScrollInjectFn scrollInjectFn_;
+
+    struct PinchState {
+        bool active = false;
+        float cx = 0.0f;
+        float cy = 0.0f;
+        float baseRadius = 80.0f;
+    };
+    std::mutex pinchMu_;
+    PinchState pinchState_[kMaxSecondaryDisplays + 1];
 };

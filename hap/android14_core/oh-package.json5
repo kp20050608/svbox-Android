@@ -1,0 +1,10 @@
+{
+  "name": "android14_core",
+  "version": "1.0.0",
+  "description": "SVBox Signed Native Android 14 Runtime Binary HSP",
+  "main": "Index.ets",
+  "author": "svbox",
+  "license": "MIT",
+  "packageType": "InterfaceHar",
+  "dependencies": {}
+}

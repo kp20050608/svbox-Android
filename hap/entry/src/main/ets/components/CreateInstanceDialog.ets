@@ -303,6 +303,7 @@ export struct CreateInstanceSheet {
   onConfirm: (opts: CreateInstanceOptions) => void = (): void => {};
   onCancel: () => void = (): void => {};
   onToast: (msg: string) => void = (): void => {};
+  onFirmwareChanged: () => void = (): void => {};
 
   @StorageProp('appLang') appLang: string = getAppLang();
 
@@ -395,9 +396,10 @@ export struct CreateInstanceSheet {
 
     this.activeDownloadId = '';
     await this.refreshImageStatuses();
+    this.onFirmwareChanged();
 
     if (res === 'OK') {
-      if (itemId === 'redroid14' || itemId === 'redroid14_3264' || itemId === 'aosp14_play') {
+      if (itemId === 'redroid14' || itemId === 'redroid14_3264') {
         this.baseImageId = itemId;
       } else if (itemId === 'gms_full') {
         this.gmsMode = 'full';
@@ -435,8 +437,9 @@ export struct CreateInstanceSheet {
       return;
     }
     const st: ImageItemStatus = this.getStatusForItem(itemId);
-    const ok: boolean = await imageManager.deleteInstalled(st);
+    const ok: boolean = await imageManager.deleteInstalled(st, this.filesDir);
     await this.refreshImageStatuses();
+    this.onFirmwareChanged();
     if (ok) {
       if ((itemId === 'aosp14_play' || itemId === 'redroid14_3264') && this.baseImageId === itemId) {
         this.baseImageId = 'redroid14';
@@ -773,32 +776,6 @@ export struct CreateInstanceSheet {
               onCancel: () => { this.cancelImageDownload(); },
               onDeleteArchive: () => { this.handleDeleteArchive('redroid14_3264'); },
               onDeleteInstalled: () => { this.handleDeleteInstalled('redroid14_3264'); },
-            })
-
-            ImageDownloadCard({
-              title: tr('Android 14 Google Play 版', 'Android 14 Google Play Edition', this.appLang),
-              desc: tr('内置官方 Google Play 商店环境（适配中，若未就绪将自动使用标准版启动）', 'Built-in Google Play Store environment (in preview; falls back to Standard edition if unavailable)', this.appLang),
-              archTag: tr('64 位', '64-bit', this.appLang),
-              supports32Bit: false,
-              gmsTag: tr('含 Play', 'With Play', this.appLang),
-              estSizeLabel: tr('约 1.44 GB', '~1.44 GB', this.appLang),
-              selected: this.baseImageId === 'aosp14_play',
-              installed: this.statusAospPlay.installed,
-              canDeleteInstalled: this.statusAospPlay.canDeleteInstalled,
-              installedMb: this.statusAospPlay.installedMb,
-              hasArchive: this.statusAospPlay.hasArchive,
-              archiveMb: this.statusAospPlay.archiveMb,
-              isDownloading: this.activeDownloadId === 'aosp14_play',
-              isAnyDownloading: this.activeDownloadId.length > 0,
-              downloadPercent: this.downloadPercent,
-              downloadDetail: this.downloadDetail,
-              downloadReceivedMb: this.downloadReceivedMb,
-              downloadTotalMb: this.downloadTotalMb,
-              onSelect: () => { this.animateSelection(() => { this.baseImageId = 'aosp14_play'; }); },
-              onDownload: () => { this.startImageDownload('aosp14_play'); },
-              onCancel: () => { this.cancelImageDownload(); },
-              onDeleteArchive: () => { this.handleDeleteArchive('aosp14_play'); },
-              onDeleteInstalled: () => { this.handleDeleteInstalled('aosp14_play'); },
             })
 
             Text(tr('Google 服务扩展包（默认关闭 · 可按需启用）', 'Google Services Add-on (Off by Default)', this.appLang))

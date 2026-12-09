@@ -1810,12 +1810,132 @@ static HostConnection* createOrGetHostConnection() {
 static HostConnection* createOrGetHostConnection() {
     pthread_mutex_lock(&s_gralloc_init_lock);
     if (!sHostCon) {
-        sHostCon = HostConnection::createUnique().release();
+        HostConnection* con = HostConnection::createUnique().release();
+        if (con) {
+            // Initialize m_rcEnc (extensions, checksum, featureInfo, processPipe)
+            // before publishing sHostCon so concurrent gralloc callers never race
+            // inside HostConnection::rcEncoder() / QemuPipeStream::allocBuffer().
+            con->lock();
+            (void)con->rcEncoder();
+            con->unlock();
+        }
+        sHostCon = con;
     }
     HostConnection* res = sHostCon;
     pthread_mutex_unlock(&s_gralloc_init_lock);
     return res;
 }""",
+    )
+    patch_file(
+        "system/gralloc/gralloc_old.cpp",
+        """        delete d;
+
+        if (sHostCon) {
+            delete sHostCon;
+            sHostCon = nullptr;
+        }
+    }""",
+        """        delete d;
+        // Keep the process-global sHostCon alive for gralloc_module_t calls
+        // (register/unregister/lock/unlock) on other threads, matching gralloc_30.
+    }""",
+    )
+    patch_file(
+        "system/OpenglSystemCommon/HostConnection.cpp",
+        """ExtendedRCEncoderContext *HostConnection::rcEncoder()
+{
+    if (!m_rcEnc) {
+        m_rcEnc = std::make_unique<ExtendedRCEncoderContext>(m_stream,
+                                                             checksumHelper());
+
+        ExtendedRCEncoderContext* rcEnc = m_rcEnc.get();""",
+        """ExtendedRCEncoderContext *HostConnection::rcEncoder()
+{
+    if (!m_rcEnc) {
+        auto rcEncOwned = std::make_unique<ExtendedRCEncoderContext>(m_stream,
+                                                                     checksumHelper());
+
+        ExtendedRCEncoderContext* rcEnc = rcEncOwned.get();""",
+    )
+    patch_file(
+        "system/OpenglSystemCommon/HostConnection.cpp",
+        """        if (m_processPipe) {
+            auto fd = (m_connectionType == HOST_CONNECTION_VIRTIO_GPU_ADDRESS_SPACE) ? m_rendernodeFd : -1;
+            m_processPipe->processPipeInit(fd, m_connectionType, rcEnc);
+        }
+    }
+    return m_rcEnc.get();""",
+        """        if (m_processPipe) {
+            auto fd = (m_connectionType == HOST_CONNECTION_VIRTIO_GPU_ADDRESS_SPACE) ? m_rendernodeFd : -1;
+            m_processPipe->processPipeInit(fd, m_connectionType, rcEnc);
+        }
+        m_rcEnc = std::move(rcEncOwned);
+    }
+    return m_rcEnc.get();""",
+    )
+    patch_file(
+        "system/OpenglSystemCommon/HostConnection.cpp",
+        """GLint HostConnection::queryVersion(ExtendedRCEncoderContext* rcEnc) {
+    GLint version = m_rcEnc->rcGetRendererVersion(m_rcEnc.get());
+    return version;
+}""",
+        """GLint HostConnection::queryVersion(ExtendedRCEncoderContext* rcEnc) {
+    GLint version = rcEnc->rcGetRendererVersion(rcEnc);
+    return version;
+}""",
+    )
+    patch_file(
+        "system/OpenglSystemCommon/QemuPipeStream.cpp",
+        """QemuPipeStream::QemuPipeStream(size_t bufSize) :
+    IOStream(bufSize),
+    m_sock((QEMU_PIPE_HANDLE)(-1)),
+    m_bufsize(bufSize),
+    m_buf(NULL),
+    m_read(0),
+    m_readLeft(0)
+{
+}
+
+QemuPipeStream::QemuPipeStream(QEMU_PIPE_HANDLE sock, size_t bufSize) :
+    IOStream(bufSize),
+    m_sock(sock),
+    m_bufsize(bufSize),
+    m_buf(NULL),
+    m_read(0),
+    m_readLeft(0)
+{
+}""",
+        """QemuPipeStream::QemuPipeStream(size_t bufSize) :
+    IOStream(bufSize),
+    m_sock((QEMU_PIPE_HANDLE)(-1)),
+    m_bufsize(bufSize + kReadSize),
+    m_buf(NULL),
+    m_read(0),
+    m_readLeft(0)
+{
+}
+
+QemuPipeStream::QemuPipeStream(QEMU_PIPE_HANDLE sock, size_t bufSize) :
+    IOStream(bufSize),
+    m_sock(sock),
+    m_bufsize(bufSize + kReadSize),
+    m_buf(NULL),
+    m_read(0),
+    m_readLeft(0)
+{
+}""",
+    )
+    patch_file(
+        "system/OpenglSystemCommon/QemuPipeStream.cpp",
+        """    if (!m_buf) {
+        m_buf = (unsigned char *)malloc(allocSize);
+    }""",
+        """    if (!m_buf) {
+        m_buf = (unsigned char *)malloc(allocSize);
+        if (m_buf != NULL) {
+            m_bufsize = allocSize;
+        }
+    }""",
     )
     patch_file(
         "system/gralloc/gralloc_old.cpp",

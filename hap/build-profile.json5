@@ -5,7 +5,33 @@
       {
         "name": "default",
         "targetSdkVersion": "26.0.0",
-        "compatibleSdkVersion": "26.0.0",
+        "compatibleSdkVersion": "6.1.0(23)",
+        "runtimeOS": "HarmonyOS",
+        "buildOption": {
+          "strictMode": {
+            "caseSensitiveCheck": true,
+            "useNormalizedOHMUrl": true
+          }
+        }
+      },
+      {
+        "name": "phone",
+        "targetSdkVersion": "26.0.0",
+        "compatibleSdkVersion": "6.1.0(23)",
+        "runtimeOS": "HarmonyOS",
+        "buildOption": {
+          "strictMode": {
+            "caseSensitiveCheck": true,
+            "useNormalizedOHMUrl": true
+          }
+        }
+      },
+      {
+        "name": "phoneLocal",
+        "bundleName": "org.svbox.android.phonetest",
+        "label": "$string:app_name_phone_test",
+        "targetSdkVersion": "26.0.0",
+        "compatibleSdkVersion": "6.1.0(23)",
         "runtimeOS": "HarmonyOS",
         "buildOption": {
           "strictMode": {
@@ -28,6 +54,24 @@
         {
           "name": "default",
           "applyToProducts": ["default"]
+        },
+        {
+          "name": "phone",
+          "applyToProducts": ["phone", "phoneLocal"]
+        }
+      ]
+    },
+    {
+      "name": "android14_core",
+      "srcPath": "./android14_core",
+      "targets": [
+        {
+          "name": "default",
+          "applyToProducts": ["default"]
+        },
+        {
+          "name": "phone",
+          "applyToProducts": ["phone", "phoneLocal"]
         }
       ]
     }

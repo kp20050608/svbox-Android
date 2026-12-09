@@ -3,6 +3,7 @@ import { productViewManager } from '@kit.AppGalleryKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { AndroidAppItem, computeShortcutId } from './AppWindowPrefs';
+import { getAppBundleName } from './UserDirHelper';
 import { tr } from './I18n';
 
 const TAG: string = 'SvboxShortcut';
@@ -40,7 +41,7 @@ export async function pinAndroidAppToDesktop(
   const shortcutId: string = computeShortcutId(app.packageName);
   const label: string = (app.label && app.label.length > 0) ? app.label.substring(0, 250) : app.packageName;
   const want: Want = {
-    bundleName: 'org.svbox.android',
+    bundleName: getAppBundleName(),
     moduleName: 'entry',
     abilityName: 'AppWindowAbility',
     parameters: {

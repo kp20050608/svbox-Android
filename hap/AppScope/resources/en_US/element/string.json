@@ -3,6 +3,10 @@
     {
       "name": "app_name",
       "value": "SVBox Emulator"
+    },
+    {
+      "name": "app_name_phone_test",
+      "value": "SVBox Phone Test"
     }
   ]
 }

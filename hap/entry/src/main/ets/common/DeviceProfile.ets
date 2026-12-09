@@ -220,6 +220,20 @@ export function formatPerfTierLabel(_tier: string, lang?: string): string {
   return tr('本机预估性能', 'Estimated Host Performance', lang);
 }
 
+export function formatExecutionTierBadge(cap: HostCapabilityInfo | null | undefined, lang?: string): string {
+  const tier: string = cap?.executionTier ?? '';
+  if (tier === 'hybrid_jit') {
+    return tr('混合 JIT · FORT', 'Hybrid JIT · FORT', lang);
+  }
+  if (tier === 'tier1s_signed_hsp') {
+    return tr('原生运行 · 无 JIT', 'Native · Zero-JIT', lang);
+  }
+  if (tier === 'tier1_native') {
+    return tr('原生运行 · 1.0×', 'Native · 1.0x', lang);
+  }
+  return '';
+}
+
 /**
  * Maximum concurrent running containers allowed for the current form factor
  * and probed host RAM.

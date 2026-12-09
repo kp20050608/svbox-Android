@@ -31,6 +31,9 @@ hap/entry/.cxx/
 hap/entry/build/
 hap/entry/oh_modules/
 hap/entry/libs/
+hap/android14_core/build/
+hap/android14_core/oh_modules/
+hap/android14_core/libs/
 hap/hnp/
 hap/build/
 hap/*.hap
@@ -72,3 +75,6 @@ hap/entry/libs/arm64-v8a/libsvbox_binderd.so
 hap/entry/libs/arm64-v8a/libsvbox_propd.so
 hap/entry/src/main/resources/rawfile/svbox_guest.tar.gz
 hap/entry/src/main/resources/rawfile/svbox_guest.ver
+hap/entry/src/main/resources/rawfile/signed_elf_manifest.tsv
+hap/android14_core/src/main/resources/rawfile/signed_elf_manifest.tsv
+third_party_signed_libs/

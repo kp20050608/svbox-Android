@@ -1,4 +1,5 @@
 import { common, Want } from '@kit.AbilityKit';
+import { getAppBundleName } from '../common/UserDirHelper';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import native from 'libentry.so';
 import {
@@ -38,6 +39,7 @@ struct AppsPage {
   @StorageLink('refreshRate') refreshRate: number = 120;
 
   @State private wmAgentReady: boolean = false;
+  @State private bootCompleted: boolean = false;
   @State private running: boolean = false;
   @State private iconsDir: string = '';
   @State private loadingApps: boolean = false;
@@ -86,13 +88,17 @@ struct AppsPage {
     this.pollTimer = setInterval(() => {
       try {
         const st = native.getStatus(false);
+        const wasReady: boolean = this.wmAgentReady;
         this.running = st.running;
         this.wmAgentReady = st.wmAgentReady;
+        if (!st.running) {
+          this.bootCompleted = false;
+        }
         if (this.iconsDir.length === 0) {
           this.iconsDir = native.getIconsDir();
         }
-        if (this.wmAgentReady && this.appList.length === 0 && !this.loadingApps) {
-          this.refreshApps(false);
+        if (this.wmAgentReady && (!wasReady || !this.bootCompleted || this.appList.length === 0) && !this.loadingApps) {
+          this.refreshApps(!wasReady);
         }
       } catch (_e) {
       }
@@ -114,9 +120,11 @@ struct AppsPage {
       const raw: string = await native.wmRpcAsync(forceExtractIcons ? 'LIST_APPS 1' : 'LIST_APPS 0');
       const rep: ListAppsReply = JSON.parse(raw) as ListAppsReply;
       if (rep.ok && rep.apps) {
-        if (rep.apps.length <= 1 && this.appList.length > 2 && rep.bootCompleted === false) {
+        if (rep.bootCompleted === false && rep.apps.length <= 2) {
+          this.bootCompleted = false;
           return;
         }
+        this.bootCompleted = true;
         this.appList = rep.apps;
         AppStorage.setOrCreate<AndroidAppItem[]>('androidApps', rep.apps);
       }
@@ -211,10 +219,16 @@ struct AppsPage {
   }
 
   private async openAndroidAppWindow(app: AndroidAppItem): Promise<void> {
+    if (!this.running || !this.wmAgentReady || !this.bootCompleted) {
+      this.showToast(this.running
+        ? 'Android 正在启动中，请等待系统就绪后再打开应用'
+        : '请先启动 Android 设备后再打开应用');
+      return;
+    }
     try {
       const ctx: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
       const want: Want = {
-        bundleName: 'org.svbox.android',
+        bundleName: getAppBundleName(),
         abilityName: 'AppWindowAbility',
         parameters: {
           'androidPkg': app.packageName,

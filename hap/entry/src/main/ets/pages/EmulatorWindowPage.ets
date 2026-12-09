@@ -33,11 +33,12 @@ import {
   KeymapHintLayer,
   MacroAutomationOverlay
 } from '../components/KeymapOverlay';
+import { BenchmarkSheet } from '../components/BenchmarkDialog';
 import { getSlotWindow, snapWindowToStageAspect, WindowSnapResult } from '../common/WindowHelper';
 import { daemonClient, DaemonRuntimeStatus, daemonXComponentId } from '../common/DaemonClient';
 import { DeviceInstance, instanceManager } from '../model/InstanceModel';
 import { getAppLang, localizeRuntimeStatus, tr } from '../common/I18n';
-import { importMultipleFilesToDir, pickPhotosToDir } from '../common/UserDirHelper';
+import { getAppBundleName, importMultipleFilesToDir, pickPhotosToDir } from '../common/UserDirHelper';
 
 const TAG: string = 'SvboxEmuPage';
 
@@ -106,6 +107,12 @@ struct EmulatorWindowPage {
   @State private keymapProfile: KeymapProfile = { pkg: '__emulator__', enabled: false, showHints: true, items: [] };
   @State private showKeymapEditor: boolean = false;
   @State private showMacroPanel: boolean = false;
+  @State private showBenchmarkSheet: boolean = false;
+  @State private floatBallExpanded: boolean = false;
+  @State private floatBallRight: boolean = true;
+  @State private floatBallYRatio: number = 0.72;
+  @State private floatBallDragDx: number = 0;
+  @State private floatBallDragDy: number = 0;
 
   private pollTimer: number = -1;
   private snapDebounceTimer: number = -1;
@@ -193,6 +200,141 @@ struct EmulatorWindowPage {
     if (isPcDevice()) return true;
     return this.emuWinStatus === window.WindowStatusType.FLOATING ||
       this.emuWinStatus === window.WindowStatusType.MAXIMIZE;
+  }
+
+  private isPhoneFloatingMode(): boolean {
+    return getDeviceFormFactor() === 'phone' && !this.emuEmbedded;
+  }
+
+  private floatBallLeftPx(): number {
+    const margin: number = 10;
+    const ballSz: number = 42;
+    const base: number = this.floatBallRight
+      ? Math.max(margin, this.stageW - ballSz - margin)
+      : margin;
+    return Math.max(margin, Math.min(Math.max(margin, this.stageW - ballSz - margin), base + this.floatBallDragDx));
+  }
+
+  private floatBallTopPx(): number {
+    const minY: number = Math.max(24, this.safeTopVp + 16);
+    const maxY: number = Math.max(minY + 40, this.stageH - 88);
+    const base: number = minY + (maxY - minY) * this.floatBallYRatio;
+    return Math.max(minY, Math.min(maxY, base + this.floatBallDragDy));
+  }
+
+  @Builder
+  private benchmarkSheetBuilder() {
+    BenchmarkSheet({
+      instance: instanceManager.getById(this.getFilesDir(), this.targetId()),
+      compactLayout: true,
+      onClose: (): void => { this.showBenchmarkSheet = false; },
+      onToast: (msg: string): void => { this.showToast(msg); }
+    })
+  }
+
+  @Builder
+  private phoneFloatingBallOverlay() {
+    if (this.floatBallExpanded) {
+      Column({ space: Spacing.SM }) {
+        Row({ space: Spacing.SM }) {
+          Button({ type: ButtonType.Circle }) {
+            SymbolGlyph($r('sys.symbol.chevron_left')).fontSize(IconSize.SM).fontColor(['#FFFFFF'])
+          }
+          .width(38).height(38).backgroundColor('#33FFFFFF')
+          .onClick(() => { native.daemonSendNavKey(this.targetId(), 'back', 0); this.floatBallExpanded = false; })
+
+          Button({ type: ButtonType.Circle }) {
+            SymbolGlyph($r('sys.symbol.house')).fontSize(IconSize.SM).fontColor(['#FFFFFF'])
+          }
+          .width(38).height(38).backgroundColor('#33FFFFFF')
+          .onClick(() => { native.daemonSendNavKey(this.targetId(), 'home', 0); this.floatBallExpanded = false; })
+
+          Button({ type: ButtonType.Circle }) {
+            SymbolGlyph($r('sys.symbol.rectangle_on_rectangle')).fontSize(IconSize.SM).fontColor(['#FFFFFF'])
+          }
+          .width(38).height(38).backgroundColor('#33FFFFFF')
+          .onClick(() => { native.daemonSendNavKey(this.targetId(), 'recents', 0); this.floatBallExpanded = false; })
+
+          Button({ type: ButtonType.Circle }) {
+            SymbolGlyph($r('sys.symbol.xmark')).fontSize(IconSize.XS).fontColor(['#FFFFFF'])
+          }
+          .width(34).height(34).backgroundColor('#4DE84026')
+          .onClick(() => { this.floatBallExpanded = false; })
+        }
+
+        Row({ space: Spacing.SM }) {
+          Button({ type: ButtonType.Circle }) {
+            SymbolGlyph($r('sys.symbol.screen_rotation')).fontSize(IconSize.SM).fontColor(['#FFFFFF'])
+          }
+          .width(38).height(38).backgroundColor('#33FFFFFF')
+          .onClick(() => { this.handleToggleRotation(); this.floatBallExpanded = false; })
+
+          Button({ type: ButtonType.Circle }) {
+            SymbolGlyph($r('sys.symbol.keyboard')).fontSize(IconSize.SM).fontColor(['#FFFFFF'])
+          }
+          .width(38).height(38).backgroundColor('#33FFFFFF')
+          .onClick(() => { this.handleToggleHostIme(); this.floatBallExpanded = false; })
+
+          Button({ type: ButtonType.Circle }) {
+            SymbolGlyph($r('sys.symbol.bolt_fill')).fontSize(IconSize.SM).fontColor(['#FFD666'])
+          }
+          .width(38).height(38).backgroundColor('#33FFFFFF')
+          .onClick(() => { this.floatBallExpanded = false; this.showBenchmarkSheet = true; })
+
+          Button({ type: ButtonType.Circle }) {
+            SymbolGlyph($r('sys.symbol.power')).fontSize(IconSize.SM).fontColor(['#FF857A'])
+          }
+          .width(38).height(38).backgroundColor('#33FFFFFF')
+          .onClick(() => { this.floatBallExpanded = false; this.closeWindowKeepDaemon(); })
+        }
+      }
+      .padding(Spacing.MD)
+      .borderRadius(Radius.CARD)
+      .backgroundColor('#D9161A24')
+      .border({ width: 0.8, color: '#40FFFFFF' })
+      .shadow(ShadowStyle.OUTER_DEFAULT_MD)
+      .position({
+        x: this.floatBallRight ? Math.max(10, this.stageW - 208) : 10,
+        y: Math.max(this.safeTopVp + 16, Math.min(this.stageH - 130, this.floatBallTopPx() - 28))
+      })
+      .transition(Motion.pillPopTransition())
+    } else {
+      Stack({ alignContent: Alignment.Center }) {
+        Column()
+          .width(42)
+          .height(42)
+          .borderRadius(21)
+          .backgroundColor('#B3181C26')
+          .border({ width: 1, color: '#55FFFFFF' })
+          .shadow(ShadowStyle.OUTER_DEFAULT_SM)
+        SymbolGlyph($r('sys.symbol.slider_horizontal_2'))
+          .fontSize(IconSize.SM)
+          .fontColor(['#FFFFFF'])
+      }
+      .width(42)
+      .height(42)
+      .position({ x: this.floatBallLeftPx(), y: this.floatBallTopPx() })
+      .onClick(() => {
+        this.floatBallExpanded = true;
+      })
+      .gesture(
+        PanGesture({ distance: 4 })
+          .onActionUpdate((ev: GestureEvent) => {
+            this.floatBallDragDx = ev.offsetX;
+            this.floatBallDragDy = ev.offsetY;
+          })
+          .onActionEnd(() => {
+            const finalX: number = this.floatBallLeftPx() + 21;
+            const finalY: number = this.floatBallTopPx();
+            const minY: number = Math.max(24, this.safeTopVp + 16);
+            const maxY: number = Math.max(minY + 40, this.stageH - 88);
+            this.floatBallRight = finalX >= this.stageW * 0.5;
+            this.floatBallYRatio = Math.max(0, Math.min(1, (finalY - minY) / Math.max(1, maxY - minY)));
+            this.floatBallDragDx = 0;
+            this.floatBallDragDy = 0;
+          })
+      )
+    }
   }
 
   private showTabletSwitcherBar(): boolean {
@@ -300,7 +442,7 @@ struct EmulatorWindowPage {
     const vw: number = this.visualW();
     const vh: number = this.visualH();
     const isLand: boolean = vw > vh;
-    const explicitW: number | undefined = resizeWindow ? (isLand ? 1480 : 760) : undefined;
+    const explicitW: number | undefined = resizeWindow ? (isLand ? 1200 : 540) : undefined;
     try {
       this.ignoreSnapUntilMs = Date.now() + 320;
       const res: WindowSnapResult = await snapWindowToStageAspect(
@@ -538,7 +680,7 @@ struct EmulatorWindowPage {
     try {
       const ctx: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
       const want: Want = {
-        bundleName: 'org.svbox.android',
+        bundleName: getAppBundleName(),
         abilityName: 'EntryAbility',
         parameters: { 'openNav': 'wall' },
       };
@@ -601,7 +743,7 @@ struct EmulatorWindowPage {
         }
         const ctx: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
         const want: Want = {
-          bundleName: 'org.svbox.android',
+          bundleName: getAppBundleName(),
           abilityName: 'AppWindowAbility',
           parameters: {
             'instanceId': id,
@@ -682,6 +824,9 @@ struct EmulatorWindowPage {
             this.showMacroPanel = !this.showMacroPanel;
           })
       }
+      MenuItem({ content: tr('性能基准测试...', 'Performance Benchmark...', this.appLang) })
+        .enabled(this.wmAgentReady)
+        .onClick(() => { this.showBenchmarkSheet = true; })
       MenuItem({ content: tr('导入文件到设备...', 'Import Files to Device...', this.appLang) })
         .onClick(() => { this.handleImportFiles(); })
       MenuItem({ content: tr('导入相册图片/视频...', 'Import Photos / Videos...', this.appLang) })
@@ -846,7 +991,7 @@ struct EmulatorWindowPage {
     try {
       const ctx: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
       const want: Want = {
-        bundleName: 'org.svbox.android',
+        bundleName: getAppBundleName(),
         abilityName: 'EntryAbility',
       };
       ctx.startAbility(want).catch(() => {});
@@ -859,7 +1004,7 @@ struct EmulatorWindowPage {
     try {
       const ctx: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
       const want: Want = {
-        bundleName: 'org.svbox.android',
+        bundleName: getAppBundleName(),
         abilityName: 'EmulatorWindowAbility',
         parameters: {
           'instanceId': peer.instanceId,
@@ -979,8 +1124,8 @@ struct EmulatorWindowPage {
         .alignItems(VerticalAlign.Center)
       }
 
-      // Responsive Top Toolbar (hidden when immersiveFullscreen is active)
-      if (!this.immersiveFullscreen) {
+      // Responsive Top Toolbar (hidden when immersiveFullscreen or phone floating ball mode is active)
+      if (!this.immersiveFullscreen && !this.isPhoneFloatingMode()) {
       Row({ space: Spacing.XS }) {
         Row({ space: Spacing.SM }) {
           if (this.showIconInBar()) {
@@ -1173,6 +1318,10 @@ struct EmulatorWindowPage {
           .transition(Motion.pillPopTransition())
         }
 
+        if (this.isPhoneFloatingMode()) {
+          this.phoneFloatingBallOverlay()
+        }
+
         if (this.immersiveFullscreen) {
           Button({ type: ButtonType.Capsule }) {
             Row({ space: Spacing.XS }) {
@@ -1210,6 +1359,13 @@ struct EmulatorWindowPage {
     .width('100%')
     .height('100%')
     .backgroundColor('#0D0F14')
+    .bindSheet($$this.showBenchmarkSheet, this.benchmarkSheetBuilder(), {
+      height: SheetSize.LARGE,
+      dragBar: true,
+      showClose: false,
+      backgroundColor: $r('sys.color.background_secondary'),
+      onDisappear: (): void => { this.showBenchmarkSheet = false; }
+    })
     .onKeyPreIme((ev: KeyEvent): boolean => this.ctrlVTracker.handleKeyEvent(ev, 0, this.targetId()))
   }
 }

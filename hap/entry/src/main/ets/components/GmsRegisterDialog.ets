@@ -11,6 +11,7 @@ import {
   Spacing
 } from '../common/DesignTokens';
 import { getAppLang, tr } from '../common/I18n';
+import { imageManager } from '../common/ImageManager';
 import { DeviceInstance } from '../model/InstanceModel';
 
 const GMS_UNCERTIFIED_URL: string = 'https://www.google.com/android/uncertified/';
@@ -32,12 +33,15 @@ export struct GmsRegisterSheet {
 
   @StorageProp('appLang') appLang: string = getAppLang();
   @State private gsfAndroidId: string = '';
+  @State private gmsInstalled: boolean = true;
   @State private currentUrl: string = GMS_UNCERTIFIED_URL;
   @State private pageLoading: boolean = true;
   @State private prefilledOnce: boolean = false;
   @State private refreshing: boolean = false;
+  @State private checkingIn: boolean = false;
 
   aboutToAppear(): void {
+    this.probeGmsInstalled();
     this.loadGsfId();
     if (this.gsfAndroidId.length === 0) {
       this.pollTimer = setInterval(() => {
@@ -47,6 +51,42 @@ export struct GmsRegisterSheet {
           this.prefillGsfIdInWeb(false);
         }
       }, 2000);
+    }
+  }
+
+  private async probeGmsInstalled(): Promise<void> {
+    if (this.filesDir.length === 0) return;
+    try {
+      const st = await imageManager.probeItemStatus('gms_full', this.filesDir, '');
+      this.gmsInstalled = st.installed;
+    } catch (_e) {
+    }
+  }
+
+  private async triggerCheckinAndRefresh(): Promise<void> {
+    if (this.checkingIn) return;
+    this.checkingIn = true;
+    try {
+      this.loadGsfId();
+      if (this.gsfAndroidId.length > 0) {
+        this.prefillGsfIdInWeb(false);
+        this.onToast(tr(`已检测到 GSF ID：${this.gsfAndroidId}`, `Detected GSF ID: ${this.gsfAndroidId}`, this.appLang));
+        return;
+      }
+      if (this.isInstanceRunning && this.instance && this.instance.id.length > 0) {
+        const tempDir: string = AppStorage.get<string>('sandboxTempDir') ?? '/data/storage/el2/base/haps/entry/temp';
+        await native.daemonRunGuestCmdAsync(
+          this.instance.id,
+          'am broadcast -a android.server.checkin.CHECKIN >/dev/null 2>&1 || true; am startservice -n com.google.android.gsf/.checkin.CheckinService >/dev/null 2>&1 || true',
+          `${tempDir}/gsf_checkin_${Date.now()}.txt`
+        );
+        this.onToast(tr('已触发 Google 服务签入，请稍候 5~10 秒自动刷新 ID', 'Triggered Google checkin; ID will refresh in ~5-10s', this.appLang));
+      } else {
+        this.onToast(tr('请先启用完整 GMS 并启动设备联网，约 10 秒后即可生成 GSF ID', 'Enable Full GMS and start the device online to generate a GSF ID', this.appLang));
+      }
+    } catch (_e) {
+    } finally {
+      this.checkingIn = false;
     }
   }
 
@@ -234,6 +274,16 @@ export struct GmsRegisterSheet {
       alignItems: ItemAlign.Center,
       space: { main: { value: Spacing.SM, unit: LengthUnit.VP }, cross: { value: Spacing.XS, unit: LengthUnit.VP } }
     }) {
+      Button(this.checkingIn ? tr('检测中...', 'Checking...', this.appLang) : tr('刷新 ID', 'Refresh ID', this.appLang), { type: ButtonType.Normal })
+        .fontSize(FontSize.CAPTION)
+        .fontColor($r('sys.color.font_emphasize'))
+        .backgroundColor($r('sys.color.comp_emphasize_tertiary'))
+        .borderRadius(Radius.SM)
+        .height(30)
+        .padding({ left: Spacing.MD, right: Spacing.MD })
+        .enabled(!this.checkingIn)
+        .onClick(() => { this.triggerCheckinAndRefresh(); })
+
       Button(tr('填入 ID', 'Fill ID', this.appLang), { type: ButtonType.Normal })
         .fontSize(FontSize.CAPTION)
         .fontColor($r('sys.color.font_primary'))
@@ -371,22 +421,60 @@ export struct GmsRegisterSheet {
       .border({ width: { bottom: 0.6 }, color: $r('sys.color.comp_divider') })
       .alignItems(HorizontalAlign.Start)
 
-      // Concise 3-step banner
-      Row({ space: Spacing.SM }) {
-        Text(tr(
-          '① 在下方登录 Google 账号  →  ② 跳转认证页后会自动填入 GSF ID，请勾选人机验证并点「注册」  →  ③ 点击右下角刷新重启',
-          '1. Sign in to Google below  →  2. GSF ID fills automatically; verify & click "Register"  →  3. Click Refresh & Restart',
-          this.appLang
-        ))
-          .fontSize(FontSize.CAPTION)
-          .fontColor($r('sys.color.font_secondary'))
-          .layoutWeight(1)
-        if (this.pageLoading) {
-          LoadingProgress()
-            .width(16)
-            .height(16)
-            .color($r('sys.color.brand'))
+      // Live 4-item GMS/GSF diagnostic status strip + concise 3-step guide
+      Column({ space: Spacing.XS }) {
+        Flex({
+          wrap: FlexWrap.Wrap,
+          alignItems: ItemAlign.Center,
+          space: { main: { value: Spacing.SM, unit: LengthUnit.VP }, cross: { value: Spacing.XS, unit: LengthUnit.VP } }
+        }) {
+          Text(this.gmsInstalled
+            ? tr('✓ GMS 扩展包已安装', '✓ GMS Installed', this.appLang)
+            : tr('✕ GMS 扩展包未下载（请前往固件管理下载）', '✕ GMS Not Installed', this.appLang))
+            .fontSize(FontSize.MICRO)
+            .fontColor(this.gmsInstalled ? $r('sys.color.confirm') : $r('sys.color.warning'))
+            .padding({ left: 8, right: 8, top: 2, bottom: 2 })
+            .borderRadius(Radius.BADGE)
+            .backgroundColor(this.gmsInstalled ? '#1F64BB5C' : '#1FE84026')
+
+          Text(this.isInstanceRunning
+            ? tr('✓ 设备运行中', '✓ Device Running', this.appLang)
+            : tr('○ 设备未启动', '○ Device Stopped', this.appLang))
+            .fontSize(FontSize.MICRO)
+            .fontColor(this.isInstanceRunning ? $r('sys.color.confirm') : $r('sys.color.font_secondary'))
+            .padding({ left: 8, right: 8, top: 2, bottom: 2 })
+            .borderRadius(Radius.BADGE)
+            .backgroundColor(this.isInstanceRunning ? '#1F64BB5C' : $r('sys.color.comp_background_tertiary'))
+
+          Text(this.gsfAndroidId.length > 0
+            ? tr(`✓ GSF ID 已就绪 (${this.gsfAndroidId})`, `✓ GSF ID Ready (${this.gsfAndroidId})`, this.appLang)
+            : tr('○ 等待生成 GSF ID（需设备可访问 Google）', '○ Waiting for GSF ID (needs Google network)', this.appLang))
+            .fontSize(FontSize.MICRO)
+            .fontColor(this.gsfAndroidId.length > 0 ? $r('sys.color.font_emphasize') : $r('sys.color.alert'))
+            .padding({ left: 8, right: 8, top: 2, bottom: 2 })
+            .borderRadius(Radius.BADGE)
+            .backgroundColor(this.gsfAndroidId.length > 0 ? $r('sys.color.comp_emphasize_tertiary') : '#1FED6F21')
         }
+        .width('100%')
+
+        Row({ space: Spacing.SM }) {
+          Text(tr(
+            '① 在下方登录 Google 账号  →  ② 跳转认证页后会自动填入 GSF ID，请勾选人机验证并点「注册」  →  ③ 点击右下角刷新重启',
+            '1. Sign in to Google below  →  2. GSF ID fills automatically; verify & click "Register"  →  3. Click Refresh & Restart',
+            this.appLang
+          ))
+            .fontSize(FontSize.CAPTION)
+            .fontColor($r('sys.color.font_secondary'))
+            .layoutWeight(1)
+          if (this.pageLoading) {
+            LoadingProgress()
+              .width(16)
+              .height(16)
+              .color($r('sys.color.brand'))
+          }
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
       }
       .width('100%')
       .padding({
@@ -397,7 +485,7 @@ export struct GmsRegisterSheet {
       })
       .backgroundColor($r('sys.color.comp_background_secondary'))
       .border({ width: { bottom: 0.5 }, color: $r('sys.color.comp_divider') })
-      .alignItems(VerticalAlign.Center)
+      .alignItems(HorizontalAlign.Start)
 
       // Embedded visible Google official registration page
       Web({ src: GMS_UNCERTIFIED_URL, controller: this.webCtrl })

@@ -1,4 +1,5 @@
 import { common, Want } from '@kit.AbilityKit';
+import { getAppBundleName } from '../common/UserDirHelper';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { window } from '@kit.ArkUI';
 import native, { DisplayStats, RuntimeStatus } from 'libentry.so';
@@ -117,6 +118,7 @@ struct AppWindowPage {
 
   private bootPollTimer: number = -1;
   private resizeDebounceTimer: number = -1;
+  private lastAdaptiveResizeKickMs: number = 0;
   private compatSnapTimer: number = -1;
   private compatSnapInFlight: boolean = false;
   private compatIgnoreSnapUntilMs: number = 0;
@@ -157,7 +159,21 @@ struct AppWindowPage {
   private computeAdaptiveTargetSize(): number[] {
     let physW: number = 860;
     let physH: number = 1300;
-    if (this.stageVpW > 100 && this.stageVpH > 100) {
+    // On PC, windowSizeChange updates winPxW/winPxH synchronously before ArkUI's onAreaChange
+    // delivers the new stageVpW/stageVpH. Prefer winPxW/winPxH directly on PC so maximize,
+    // restore, and live drag resizes never read a stale stageVpW/stageVpH.
+    if (isPcDevice() && this.winPxW > 200 && this.winPxH > 260) {
+      let topBarPx: number = 0;
+      if (this.needsPcFallbackTopBar()) {
+        try {
+          topBarPx = Math.round(this.getUIContext().vp2px(38));
+        } catch (_e) {
+          topBarPx = 76;
+        }
+      }
+      physW = this.winPxW;
+      physH = Math.max(260, this.winPxH - topBarPx);
+    } else if (this.stageVpW > 100 && this.stageVpH > 100) {
       try {
         const uiCtx = this.getUIContext();
         physW = Math.round(uiCtx.vp2px(this.stageVpW));
@@ -406,6 +422,9 @@ struct AppWindowPage {
 
   private onHostInsetsChanged(): void {
     this.syncHostInsetsToAndroid(false);
+    if (this.winMode === 'adaptive') {
+      this.scheduleAdaptiveResize();
+    }
   }
 
   aboutToAppear(): void {
@@ -496,7 +515,7 @@ struct AppWindowPage {
     try {
       const ctx: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
       const want: Want = {
-        bundleName: 'org.svbox.android',
+        bundleName: getAppBundleName(),
         abilityName: 'AppWindowAbility',
         parameters: {
           'instanceId': this.instanceId,
@@ -812,6 +831,14 @@ struct AppWindowPage {
       this.ready = true;
       this.launchError = false;
       this.bannerText = '';
+      // If the host window was resized/maximized while CREATE_DISPLAY/WAIT_FRAME was in flight,
+      // apply the latest adaptive target size immediately instead of leaving the initial size stuck.
+      if (this.winMode === 'adaptive') {
+        const latestSz: number[] = this.computeAdaptiveTargetSize();
+        if (Math.abs(latestSz[0] - this.lastAppliedW) >= 4 || Math.abs(latestSz[1] - this.lastAppliedH) >= 4) {
+          this.queueAdaptiveResize(latestSz[0], latestSz[1]);
+        }
+      }
       try {
         this.getUIContext().animateTo({
           duration: 160,
@@ -872,7 +899,14 @@ struct AppWindowPage {
         })
         .catch(() => {});
     } else {
-      native.daemonWmRpcAsync(this.instanceId, `FOCUS_DISPLAY ${this.displaySlot}`).catch(() => {});
+      // Use LAUNCH_APP instead of bare FOCUS_DISPLAY: if the app's task is still alive on
+      // displaySlot, SvboxWmAgent reuses & focuses it immediately; if the app exited/crashed
+      // while the HarmonyOS window stayed open, LAUNCH_APP cleanly revives it.
+      const compArg: string = this.androidComp.length > 0 ? ` ${this.androidComp}` : '';
+      native.daemonWmRpcAsync(this.instanceId, `LAUNCH_APP ${this.displaySlot} ${this.androidPkg}${compArg}`)
+        .catch(() => {
+          native.daemonWmRpcAsync(this.instanceId, `FOCUS_DISPLAY ${this.displaySlot}`).catch(() => {});
+        });
     }
   }
 
@@ -932,12 +966,23 @@ struct AppWindowPage {
     if (!this.ready || this.winMode !== 'adaptive' || !this.stageReady) return;
     if (this.resizeDebounceTimer !== -1) {
       clearTimeout(this.resizeDebounceTimer);
+      this.resizeDebounceTimer = -1;
+    }
+    // Leading throttle (35ms) + trailing flush (45ms):
+    // Maximize/restore and the start of a window drag fire RESIZE_DISPLAY immediately instead of
+    // swallowing all intermediate drag events behind a pure trailing debounce, while the short
+    // trailing timer guarantees the final resting geometry is always synced.
+    const now: number = Date.now();
+    if (!this.resizeInFlight && (now - this.lastAdaptiveResizeKickMs) >= 35) {
+      this.lastAdaptiveResizeKickMs = now;
+      const szNow: number[] = this.computeAdaptiveTargetSize();
+      this.queueAdaptiveResize(szNow[0], szNow[1]);
     }
     this.resizeDebounceTimer = setTimeout(() => {
       this.resizeDebounceTimer = -1;
       const sz: number[] = this.computeAdaptiveTargetSize();
       this.queueAdaptiveResize(sz[0], sz[1]);
-    }, 80);
+    }, 45);
   }
 
   private queueAdaptiveResize(targetW: number, targetH: number): void {

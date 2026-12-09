@@ -1,7 +1,7 @@
 import { common, ConfigurationConstant } from '@kit.AbilityKit';
 import { image } from '@kit.ImageKit';
 import { fileIo } from '@kit.CoreFileKit';
-import { window } from '@kit.ArkUI';
+import { display, window } from '@kit.ArkUI';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { quickBarManager } from '@kit.DeskTopExtensionKit';
 
@@ -223,6 +223,23 @@ export async function snapWindowToStageAspect(
   } catch (_e) {
   }
 
+  let dispW: number = 0;
+  let dispH: number = 0;
+  try {
+    const defDisp: display.Display = display.getDefaultDisplaySync();
+    dispW = defDisp.width;
+    dispH = defDisp.height;
+    if (dispH > 400) {
+      const capH: number = Math.floor(dispH * (explicitTargetW !== undefined ? 0.72 : 0.88));
+      maxH = maxH > 0 ? Math.min(maxH, capH) : capH;
+    }
+    if (dispW > 600) {
+      const capW: number = Math.floor(dispW * (explicitTargetW !== undefined ? 0.78 : 0.92));
+      maxW = maxW > 0 ? Math.min(maxW, capW) : capW;
+    }
+  } catch (_e) {
+  }
+
   const aspect: number = Math.max(1, guestW) / Math.max(1, guestH);
   const baseW: number = (explicitTargetW !== undefined && explicitTargetW > 0) ? explicitTargetW : curW;
   let targetW: number = Math.max(minW, Math.round(baseW));
@@ -261,6 +278,28 @@ export async function snapWindowToStageAspect(
   if (needResize) {
     try {
       await win.resize(targetW, targetH);
+      if (explicitTargetW !== undefined && dispW > 600 && dispH > 400) {
+        try {
+          const afterProps: window.WindowProperties = win.getWindowProperties();
+          let nx: number = afterProps.windowRect.left;
+          let ny: number = afterProps.windowRect.top;
+          const marginBottom: number = Math.max(72, Math.floor(dispH * 0.08));
+          const marginRight: number = 24;
+          let needMove: boolean = false;
+          if (ny + targetH > dispH - marginBottom) {
+            ny = Math.max(40, Math.floor((dispH - marginBottom - targetH) / 2));
+            needMove = true;
+          }
+          if (nx + targetW > dispW - marginRight) {
+            nx = Math.max(24, dispW - marginRight - targetW);
+            needMove = true;
+          }
+          if (needMove) {
+            await win.moveWindowTo(nx, ny);
+          }
+        } catch (_e2) {
+        }
+      }
       return { width: targetW, height: targetH, resized: true };
     } catch (_e) {
     }

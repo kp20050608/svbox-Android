@@ -3,6 +3,10 @@
     {
       "name": "app_name",
       "value": "SVBox 模拟器"
+    },
+    {
+      "name": "app_name_phone_test",
+      "value": "SVBox 手机测试"
     }
   ]
 }

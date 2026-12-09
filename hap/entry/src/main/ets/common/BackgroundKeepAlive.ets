@@ -2,6 +2,7 @@ import { common, wantAgent } from '@kit.AbilityKit';
 import { backgroundTaskManager } from '@kit.BackgroundTasksKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { isPcDevice } from './DeviceProfile';
+import { getAppBundleName } from './UserDirHelper';
 
 const TAG: string = 'SvboxBgKeepAlive';
 
@@ -16,7 +17,7 @@ class BackgroundKeepAliveService {
       try {
         const wantInfo: wantAgent.WantAgentInfo = {
           wants: [{
-            bundleName: 'org.svbox.android',
+            bundleName: getAppBundleName(),
             abilityName: 'EntryAbility',
           }],
           actionType: wantAgent.OperationType.START_ABILITY,

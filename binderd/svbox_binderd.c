@@ -21,6 +21,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "vdev_proto.h"
@@ -1973,7 +1974,46 @@ static void handle_conn_event(struct conn_entry *ce)
         close(in_fds[i]);
 }
 
+static void reap_dead_procs(void)
+{
+    for (int k = 0; k < MAX_CONNS; k++) {
+        struct conn_entry *ce = &g_conns[k];
+        if (!ce->used || ce->kind != CONN_NOTIFY)
+            continue;
+        struct bproc *p = find_proc(ce->owner_id);
+        if (!p || !p->used || p->pid <= 1)
+            continue;
+        /* If the binder owner PID is already dead (ESRCH) even though a forked
+         * orphan child (e.g. `ip neigh`) inherited its notify FD, tear down the
+         * proc immediately so BR_DEAD_BINDER fires without wedging ActivityManager. */
+        if (kill((pid_t)p->pid, 0) < 0 && errno == ESRCH) {
+            uint32_t dead_proc_id = p->proc_id;
+            DLOG("reap_dead_procs: owner pid=%u (proc=%u) is ESRCH despite open notify fd; forcing drop_conn",
+                 p->pid, dead_proc_id);
+            for (int j = 0; j < MAX_CONNS; j++) {
+                if (g_conns[j].used && g_conns[j].kind == CONN_THREAD) {
+                    struct bthread *bt = find_thread(g_conns[j].owner_id);
+                    if (bt && bt->used && bt->proc_id == dead_proc_id)
+                        drop_conn(&g_conns[j]);
+                }
+            }
+            drop_conn(ce);
+        }
+    }
+}
+
+static uint64_t monotonic_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
+}
+
+#ifdef SVBOX_DAEMON_LIB
+int svbox_binderd_main(int argc, char **argv)
+#else
 int main(int argc, char **argv)
+#endif
 {
     const char *sock_path = NULL;
     for (int i = 1; i < argc; i++) {
@@ -2032,8 +2072,9 @@ int main(int argc, char **argv)
 
     DLOG("listening on %s", sock_path);
     struct epoll_event events[256];
+    uint64_t last_reap_ms = monotonic_ms();
     for (;;) {
-        int n = epoll_wait(g_epfd, events, 256, -1);
+        int n = epoll_wait(g_epfd, events, 256, 200);
         if (n < 0) {
             if (errno == EINTR)
                 continue;
@@ -2065,6 +2106,11 @@ int main(int argc, char **argv)
             } else {
                 handle_conn_event((struct conn_entry *)events[i].data.ptr);
             }
+        }
+        uint64_t now_ms = monotonic_ms();
+        if (now_ms - last_reap_ms >= 200ULL) {
+            last_reap_ms = now_ms;
+            reap_dead_procs();
         }
     }
     return 0;

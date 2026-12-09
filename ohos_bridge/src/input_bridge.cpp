@@ -1095,20 +1095,131 @@ void InputBridge::InjectMouseForDisplay(int displaySlot, int action, int button,
     }
 }
 
+void InputBridge::SetScrollInjectCallback(ScrollInjectFn fn) {
+    std::lock_guard<std::mutex> lk(scrollCbMu_);
+    scrollInjectFn_ = std::move(fn);
+}
+
 void InputBridge::InjectScroll(float x, float y, float deltaY) {
     InjectScrollForDisplay(0, x, y, deltaY);
 }
 
 void InputBridge::InjectScrollForDisplay(int displaySlot, float x, float y, float deltaY) {
-    if (!running_.load() || std::fabs(deltaY) < 0.01f) return;
+    InjectAxisForDisplay(displaySlot, x, y, 0.0f, deltaY, 0.0f, 0, 1);
+}
+
+void InputBridge::InjectAxisForDisplay(int displaySlot, float x, float y,
+                                       float deltaX, float deltaY, float pinchScale,
+                                       int axisAction, int sourceType) {
+    if (!running_.load()) return;
     if (displaySlot < 0 || displaySlot > kMaxSecondaryDisplays) return;
+
+    int32_t sw = (displaySlot == 0) ? surfaceW_.load() : secondaryTouchState_[displaySlot - 1].surfaceW.load();
+    int32_t sh = (displaySlot == 0) ? surfaceH_.load() : secondaryTouchState_[displaySlot - 1].surfaceH.load();
+    if (sw <= 0) sw = displayW_.load();
+    if (sh <= 0) sh = displayH_.load();
+    if (sw <= 0) sw = 720;
+    if (sh <= 0) sh = 1280;
+
+    // 1. Trackpad two-finger pinch zoom -> native 2-finger multi-touch pinch on displaySlot
+    constexpr int32_t kPinchFingerA = 9002;
+    constexpr int32_t kPinchFingerB = 9003;
+    bool hasPinchScale = (pinchScale > 0.01f && std::fabs(pinchScale - 1.0f) > 0.002f);
+    {
+        std::lock_guard<std::mutex> lk(pinchMu_);
+        PinchState& ps = pinchState_[displaySlot];
+        bool isPinchEvent = ps.active || (hasPinchScale && std::fabs(deltaX) < 0.01f && std::fabs(deltaY) < 0.01f);
+        if (isPinchEvent) {
+            float minSpan = static_cast<float>(std::min(sw, sh));
+            if (axisAction == 3 || axisAction == 4 || (ps.active && pinchScale <= 0.01f)) {
+                if (ps.active) {
+                    float r = std::clamp(ps.baseRadius, 24.0f, minSpan * 0.45f);
+                    TouchPointInput pts[2] = {
+                        { kPinchFingerA, 2, std::clamp(ps.cx - r, 2.0f, static_cast<float>(sw - 2)), ps.cy },
+                        { kPinchFingerB, 2, std::clamp(ps.cx + r, 2.0f, static_cast<float>(sw - 2)), ps.cy },
+                    };
+                    ps.active = false;
+                    InjectTouchFrameForDisplay(displaySlot, pts, 2, 0);
+                }
+                return;
+            }
+            if (!ps.active) {
+                ps.active = true;
+                ps.cx = std::clamp(x, minSpan * 0.15f, static_cast<float>(sw) - minSpan * 0.15f);
+                ps.cy = std::clamp(y, minSpan * 0.15f, static_cast<float>(sh) - minSpan * 0.15f);
+                ps.baseRadius = std::clamp(minSpan * 0.16f, 48.0f, 180.0f);
+                TouchPointInput pts[2] = {
+                    { kPinchFingerA, 0, ps.cx - ps.baseRadius, ps.cy },
+                    { kPinchFingerB, 0, ps.cx + ps.baseRadius, ps.cy },
+                };
+                InjectTouchFrameForDisplay(displaySlot, pts, 2, 0);
+                return;
+            }
+            float effScale = (pinchScale > 0.05f) ? std::clamp(pinchScale, 0.25f, 4.0f) : 1.0f;
+            float r = std::clamp(ps.baseRadius * effScale, 16.0f, minSpan * 0.46f);
+            TouchPointInput pts[2] = {
+                { kPinchFingerA, 1, std::clamp(ps.cx - r, 2.0f, static_cast<float>(sw - 2)), ps.cy },
+                { kPinchFingerB, 1, std::clamp(ps.cx + r, 2.0f, static_cast<float>(sw - 2)), ps.cy },
+            };
+            InjectTouchFrameForDisplay(displaySlot, pts, 2, 0);
+            return;
+        }
+    }
+
+    // 2. Mouse wheel & trackpad two-finger vertical/horizontal scroll
+    if (std::fabs(deltaX) < 0.001f && std::fabs(deltaY) < 0.001f) return;
+
+    // Normalize surface pointer position -> [0..1] in Android display coordinates
+    float nx = std::clamp(x / static_cast<float>(sw), 0.0f, 1.0f);
+    float ny = std::clamp(y / static_cast<float>(sh), 0.0f, 1.0f);
+    if (displaySlot == 0) {
+        int rot = display0Rotation_.load();
+        if (rot == 1) {
+            float tx = nx;
+            nx = 1.0f - ny;
+            ny = tx;
+        } else if (rot == 2) {
+            nx = 1.0f - nx;
+            ny = 1.0f - ny;
+        } else if (rot == 3) {
+            float tx = nx;
+            nx = ny;
+            ny = 1.0f - tx;
+        }
+    }
+
+    // HarmonyOS NDK axis convention:
+    //   Mouse wheel (sourceType == 1 or discrete axisAction == 0): degrees (~15 per detent), + = scroll down
+    //   Trackpad 2-finger swipe (axisAction == BEGIN/UPDATE/END): px delta, +Y = swipe up (scroll down), +X = swipe right
+    // Android MotionEvent.ACTION_SCROLL convention:
+    //   AXIS_VSCROLL: + = scroll up, - = scroll down (~1.0 per wheel detent)
+    //   AXIS_HSCROLL: + = scroll right, - = scroll left
+    bool isTrackpad = (axisAction == 1 || axisAction == 2 || axisAction == 3) && (sourceType != 1);
+    float divisor = isTrackpad ? 42.0f : 15.0f;
+    float vscroll = std::clamp(-deltaY / divisor, -12.0f, 12.0f);
+    float hscroll = std::clamp(deltaX / divisor, -12.0f, 12.0f);
+    if (std::fabs(vscroll) < 0.01f && std::fabs(hscroll) < 0.01f) return;
+
+    ScrollInjectFn cb;
+    {
+        std::lock_guard<std::mutex> lk(scrollCbMu_);
+        cb = scrollInjectFn_;
+    }
+    if (cb) {
+        cb(displaySlot, nx, ny, vscroll, hscroll);
+        return;
+    }
+
+    // Fallback when WM agent is not yet online: smooth synthetic touch swipe
     constexpr int32_t kScrollFinger = 9001;
-    float step = std::clamp(deltaY * 18.0f, -180.0f, 180.0f);
+    float stepY = std::clamp(-vscroll * 48.0f, -180.0f, 180.0f);
+    float stepX = std::clamp(hscroll * 48.0f, -180.0f, 180.0f);
     InjectTouchForDisplay(displaySlot, kScrollFinger, 0, x, y);
     for (int i = 1; i <= 4; ++i) {
-        InjectTouchForDisplay(displaySlot, kScrollFinger, 1, x, y - step * (static_cast<float>(i) / 4.0f));
+        float t = static_cast<float>(i) / 4.0f;
+        InjectTouchForDisplay(displaySlot, kScrollFinger, 1, x - stepX * t, y - stepY * t);
     }
-    InjectTouchForDisplay(displaySlot, kScrollFinger, 2, x, y - step);
+    InjectTouchForDisplay(displaySlot, kScrollFinger, 2, x - stepX, y - stepY);
 }
 
 void InputBridge::InjectLinuxKey(uint16_t linuxKey, bool down) {

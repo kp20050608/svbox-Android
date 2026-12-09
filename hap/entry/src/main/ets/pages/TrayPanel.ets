@@ -2,6 +2,7 @@ import { common, contextConstant, StartOptions, Want } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { FontSize, Radius, Spacing } from '../common/DesignTokens';
 import { tr } from '../common/I18n';
+import { getAppBundleName } from '../common/UserDirHelper';
 import { TRAY_STALE_MS, TrayBridge, TrayDeviceItem, TrayQuickAppItem, TraySnapshot } from '../common/TrayBridge';
 
 @Entry({ useSharedStorage: true })
@@ -73,7 +74,7 @@ struct TrayPanel {
       try {
         const ctx: common.UIExtensionContext = this.getUIContext().getHostContext() as common.UIExtensionContext;
         const want: Want = {
-          bundleName: 'org.svbox.android',
+          bundleName: getAppBundleName(),
           moduleName: 'entry',
           abilityName: 'EntryAbility',
           parameters: { 'fromTray': true },

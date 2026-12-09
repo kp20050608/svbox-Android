@@ -2,6 +2,7 @@ import { common, wantAgent } from '@kit.AbilityKit';
 import { notificationManager } from '@kit.NotificationKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { tr } from './I18n';
+import { getAppBundleName } from './UserDirHelper';
 
 const TAG: string = 'SvboxNotifBridge';
 
@@ -50,7 +51,7 @@ class NotificationBridgeService {
       const nid: number = this.allocId(key.length > 0 ? key : `${pkg}_${Date.now()}`);
       const wantInfo: wantAgent.WantAgentInfo = {
         wants: [{
-          bundleName: 'org.svbox.android',
+          bundleName: getAppBundleName(),
           abilityName: 'AppWindowAbility',
           parameters: {
             'instanceId': fusionInstanceId.length > 0 ? fusionInstanceId : 'inst_0',
