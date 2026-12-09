@@ -1264,6 +1264,213 @@ Step 6 严格遵循“**通用虚拟网络与 TUN 协议栈归属 `svbox` 核心
       - 第 1 轮回归：`+0.4s` 自动完成 `60Hz → 120Hz` 无缝脉冲，首窗口即恢复 **`59.6 → 59.6 → 60.2 FPS`**；
       - 第 2 轮回归：`+0.5s` 自动完成 `60Hz → 120Hz` 无缝脉冲，首窗口即恢复 **`57.9 → 59.7 → 59.7 FPS`**；
       - 全程零 `<HM_GPU> # Wait fence all time out`，零 `[E/SwappyVk] Failed to wait for fence 2`，且临时 `SWAPPY_DIAG` 探针已完全回滚并核验二进制无残留。
+- **2026-12-06 完成 M1–M3 混合 JIT（FORT）+ M4 上半截两模式 UI 收口，并根治《炉石传说》「卡 Logo」与 0-WCM 手机版实机回归**：
+  - **M1–M4 上半截落地要点**：
+    - `svbox`（通用 POSIX，`SVBOX_PURITY_OK`）：实现 `--ro-exec-policy compat|strict|hybrid`、`--exec-deny-log`、`--hybrid-bridge`、`--hybrid-rpc-sock`（`PAYLOAD_ABI_VERSION=34`）、L1 `#sha256:` / L2-A `#soname:` `openat()` 签名直通及 `vfs_procfs.c` `/proc/self/fd` 原始虚拟路径保留（解决 Android 14 `vndk` / `classloader-namespace` 命名空间校验）。
+    - `svbox-Android`：落地 25 KB 零-libc `libsvbox_hybrid_bridge.so`、独立子进程 `HybridJitServer`（`OH_JSVM` FORT 探针 + 256 MiB 稀疏 `mem0` 零拷贝 `memfd` 共享窗 + L2-B 7 导出源码 `.wasm` + L3 ARM64→Wasm32 DBT + `WasmDiskCache`）、`stage-signed-hsp.py` 扩展至 `3,772` 条映射（运行时补 `vndk.v34` 达 `3,893` 条），以及两模式 UI 收敛（`原生运行` / `混合 JIT（FORT）`，无 FORT/坚盾自动锁定纯原生无 JIT + `exec_deny.log` Toast）。
+  - **《炉石传说》（`com.blizzard.wtcg.hearthstone` v37.2.0.258741）「卡 Logo」双根因一箭双雕定位与修复**：
+    - **根因（PC 采样探针 + `llvm-objdump` 反汇编 `libil2cpp.so` `0x9f78000` 网易保护壳实证）**：
+      1. 网易保护壳在 `.init_array`（`0x9f78174`）对只读文件映射的 ELF 头段（`LOAD 0`, `34 MB`）调用 `mprotect(elf_base, 0x21f9000, RWX)` 原地解密 `8.5 MB` 数据段；
+      2. 在鸿蒙签名应用沙箱内，直接对未签名私有文件 VMA 调用内核 `mprotect(..., PROT_EXEC)` 会触发 `code_protect/BSS` 上报并**阻塞整整 `30.6 秒`**（`30,642 ms`），随后返回 **`-EPERM (-1)`**（而非 `-EACCES (-13)`）；
+      3. 旧版 `svbox/src/payload/logic/dispatch.c` 既先直调内核导致超时 30.6s 触发 Android 20s `PROC_START_TIMEOUT` ANR，又仅在 `ret == -EACCES` 时回退 `mprotect_private_exec_copy()`，导致 `libil2cpp.so` 与 `libunity.so` 均未解密即继续运行，随即在 `native on_create called end` 后立即 `SIGSEGV (fault addr 0x0)` 闪退卡 Logo。
+    - **通用修复**：在 `dispatch.c` 引入轻量 `file_priv_vma` 区间表追踪非执行私有文件映射；遇到 `mprotect(..., PROT_EXEC)` 命中重叠时直接走只拷贝文件子 VMA 的 `mprotect_private_exec_copy()`（跳过内核 30.6s 阻塞，匿名 JIT 热路径零额外 syscall），并将兜底错误码扩展至 `-EACCES | -EPERM | -EINVAL`。
+  - **0-WCM 手机版（`org.svbox.android.phonetest`）实机踩平的 3 个关键坑**：
+    1. `ro_exec_policy == 1/2` 下对 `mprotect(RX)` 未先放行已签名只读代码段，导致 `BoringSSL` (`libcrypto.so`) 报 `mprotect: Permission denied` 甚至在 `hybrid` 模式剥离自身 `.text` 执行权触发 `SEGV_ACCERR` → 修复为非写 `mprotect(RX)` 先直通已签名段；
+    2. `hybrid` 模式下已降级的匿名 JIT 缓冲区再次请求 `mprotect(RWX)`（如 `ScopedCodeCacheWrite` `Cache +W`）返回 `-EACCES` 引发 `app_process64` `CHECK()` 中止 → 命中 `hybrid_exec_find()` 时授予 `PROT_READ|PROT_WRITE` 写入窗口；
+    3. `ro_file_map` 缺少 `/apex/com.android.vndk.v34/*` 显式项且 `vfs_procfs.c` 在 L1/L2-A 替换 FD 上丢弃原始打开路径，导致 `surfaceflinger` 加载 `libEGL_emulation.so` 报 `libcutils.so not accessible for namespace vndk` → 同步在 `vfs_procfs.c` 允许 `ro_file_map_reverse()` 校验保留原 `vfd` 路径并在 `android_runtime.cpp` 补全 `vndk.v34` 别名。
+  - **性能与真机回归实测汇总（`HAD-W32`, API 26）**：
+    - `mprotect(file 4K/34M, RWX)`：`30,642 ms (-EPERM)` / `30,423 ms (-EPERM)` → **`0 ms (OK)` / `46 ms (OK)`**（`661×` 提速）；
+    - 《炉石传说》`dlopen("libil2cpp.so")`：`30,679 ms`（未解密崩溃） → **`168 ms`**（**`182.6×` 提速**），`dlopen("libunity.so")` **`197 ms`**，实机 `Fully drawn +3s376ms` 流畅进入 3D 旅馆大门与协议弹窗，TACT 资源下载达 **`44–64 MB/s`** 零崩溃；
+    - 哔哩哔哩（`tv.danmaku.bili`）：冷启动 **`1,726 ms`**，首页滑动、进详情页与弹幕视频播放（`VIDEO_ANIMATING_OK`）全程零崩溃，`dlopen("libijkffmpeg.so")` **`12 ms`**；
+    - `svbox_bench_guest` 同源算力对比：PC Tier 1 (`CPU 1794.8 MB/s`, `ALU 69.38 ms`, `MEM 20.99 GB/s`) vs Phone Tier 1S 0-ACL 纯原生 (`CPU 1806.2 MB/s`, `ALU 70.97 ms`, `MEM 20.66 GB/s`) vs Phone `0-WCM + FORT hybrid_jit` (`CPU 1802.2 MB/s`, `ALU 69.41 ms`, `MEM 21.40 GB/s`, `wcache=HIT` 6 ms 加载) —— **三者 100% 持平真 1.0× 原生性能**。
+- **2026-12-07 彻底解决 0-WCM + FORT `hybrid_jit`（PC 模拟手机 `org.svbox.android.phonetest`）下第三方应用卡 Logo / 中途闪退（哔哩哔哩 +《炉石传说》全通过）**：
+  - **六层串联根因与通用 POSIX 修复（Layer 1 `svbox` 保持 0 Android/HarmonyOS 引用）**：
+    1. **解释器性能与指令解码热点（`libandroidmainruns.so` 34.5 MiB 壳解密超时 ANR）**：将 `libsvbox_hybrid_bridge.so` 编译选项升级为 `-O3` 并将 `stepArm64Insn()` 线性 `if` 链重构为 ARMv8-A 顶层 16 路 `switch ((raw >> 25) & 0xFu)` 跳转表，解释吞吐翻倍至 ~150 MIPS，`libandroidmainruns.so` 在 **8 秒** 内完整解密 34.5 MiB `libil2cpp.so`（1.18B 条指令）且零 ANR。
+    2. **16–32 KiB `sigaltstack` 栈溢出风险**：将 `scanUnsignedElfSymbols()` 中 9,728 字节的 ELF 解析栈数组移至静态 BSS（栈帧 `9,728 B → 288 B`），拆分 `dispatchL2bFromCpu`/`dispatchL3FromCpu`（`handleFault()` 栈帧 `2,816 B → 1,344 B`），并在 `entry.S` 新增 `payload_call_on_stack()` 将 `hybrid_exec_handle_sigsegv()` 切换至独立 64 KiB `payload_stack` 运行，彻底消除嵌套系统调用（`walk`/`binder_ioctl`）击穿 `sigaltstack` 的隐患。
+    3. **未剥离 `SA_RESETHAND` 与跨 `fork()` 继承故障计数**：`wrapped_fault_sigaction()` 与 `hybrid_exec_ensure_sigsegv()` 对 `SIGSEGV` 清除 `SA_RESETHAND`（改由软件模拟复位）并按 PID 复位 `g_fault_total_logged`，避免 `zygote64` 子进程静默丢弃故障日志或误重置 `SIG_DFL`。
+    4. **Boehm GC `rt_sigsuspend` 屏蔽 `SIGSEGV` 导致 29 秒无痕闪退（`0x8b`）**：`libil2cpp.so` 的 Boehm GC 在 `GC_suspend_handler` 内调用 `rt_sigsuspend(0xffffff00ff7fbfd9)` 时屏蔽了 `SIGSEGV`；随后 `SIGXCPU` 唤醒并跳入未签名 `GC_restart_handler` 时因 `SIGSEGV` 被屏蔽被内核直接 `force_sig_fault` 击毙。将 `133 (rt_sigsuspend)` 从 `backstop.c` `cold_allowed[]` 移除并接入 `slow_syscalls.inc` 与 `integrity.c`，统一放行 `SIGSYS`/`SIGSEGV` 后立刻突破 29 秒死线。
+    5. **桥接数据缺页上下文翻译（`HYBRID_OP_TRANSLATE_FAULT`）**：在 `svbox_hybrid_bridge.cpp` 维护线程链式 `ActiveCpuFrame`；当解释访存触发真实数据 `SIGSEGV`（`SEGV_MAPERR`）时将其 `ucontext` 从宿主机桥接寄存器精准回译为真实 Guest `Arm64CpuState` 并释放 `payload_stack`，直接定位出第 3 次 GC（~55s）时的根因。
+    6. **压轴根因：Boehm GC `SIGPWR` 命中 `sigaltstack` 信号派发窗口导致 `GC_mark_from` 扫描 1.89 GiB 未映射地址（`SEGV_MAPERR`）**：
+       - 现象：`libil2cpp.so` 在工作线程高频调用 Bionic `bsearch(..., cmp_func)`，每次回调未签名比较函数都会触发带 `SA_ONSTACK` 的 `SIGSEGV`；鸿蒙内核经 `[shmm]` 在 `[anon:thread signal stack]`（32 KiB）上派发/返回 `SIGSEGV` 时，`SIGPWR` 恰好命中该窗口并直接在 `sigaltstack` 上执行 `GC_suspend_handler`，导致 Boehm GC 将线程 `stop_info.stack_ptr` 记在 `sigaltstack` 上并试图从 `sigaltstack` 一路扫至 `1.89 GiB` 之上的 `[anon:stack_and_tls]` 栈顶，瞬间 `SEGV_MAPERR`。
+       - **100% 通用 POSIX 根治方案**：
+         - `integrity.c`：在 `hybrid_exec_active()` 下为 `SIGSEGV` 的 `sa_mask` 原子屏蔽全部异步信号（保留同步故障信号），同时保留 `SA_ONSTACK` 防止内核 `rt_sigframe` 覆盖解释执行的 Guest 栈增长；
+         - `svbox_hybrid_bridge.cpp`：引入 `AsyncSigGuard`，仅在安全切上 `payload_stack` 且达到长路径条件（`steps == 256`、`SVC #0` 系统调用、L2-B 派发）时懒恢复 `uc_sigmask`（对 `bsearch` 4 指令比较回调维持 **0 次额外 `rt_sigprocmask`**），并在返回 `rt_sigreturn` 前原子重新屏蔽异步信号并回写 `uc_sigmask`；
+         - `payload_stack.c` + `entry.S` + `hybrid_exec.{h,c}`：将解释器实时 `&cpu.sp` 与 `cpu.x[0..30]` 绑定到 `payload_stack`（并登记 `alt_guest_slots`），当 `SIGPWR` 等异步信号打断 `payload_stack` 或 `sigaltstack` 时，`payload_sig_trampoline` 自动切回实时 Guest `cpu.sp` 下方并将全部 31 个活跃 Guest 通用寄存器溢出到 Guest 栈上，确保保守 GC 栈扫描器既不越界也不漏标寄存器内活对象。
+  - **真机实测（`HAD-W32` · `org.svbox.android.phonetest` · 0-WCM + FORT `hybrid_jit`）**：
+    - **哔哩哔哩（`tv.danmaku.bili`）**：12s 启动完成、24s 完整进入首页信息流（`MainActivityV2`，卡片/推荐流正常加载），全程 **0 崩溃、0 `[FAULT]`、0 `UNSUP_INSN`**；
+    - **《炉石传说》（`com.blizzard.wtcg.hearthstone`）**：顺利越过全部保护壳解密与多轮 Boehm GC，彻底通过暴雪 Logo，完整渲染 3D 旅馆大门并弹出「请阅读以下内容 / 欢迎来到《炉石传说》」协议框，点击「同意并进入」流畅推入发光 3D 旅馆大门（持续运行 180s+，全程 **0 `[FAULT]`、0 `UNSUP_INSN`、0 ANR**）；
+    - **合规与回归校验**：`svbox` diff 词边界审计 `0` Android/HarmonyOS 引用；`test_hybrid_jit_e2e.py`（Test A strict / Test C L1 `#sha256` & L2-A `#soname` / Test B hybrid）全绿通过；商用 `svbox-Android-phone-0.2.0-1000200-release-signed.hap` 严格维持 `ACL=0`、`HNP=0`、`minAPI=23`。
+- **2026-12-07 0-WCM + FORT `hybrid_jit` 性能专项优化（P0-1 零 `SIGSEGV` 原生快调 + P0-2 页级预解码直线程化 IR + P1-1 L2-A 开源库池扩容 + 消除 `hybrid_jit` 误报 `<mprotect-rwx>` 弹窗）**：
+  - **四项落地改动（Layer 1 `svbox` 维持 0 Android/HarmonyOS 引用）**：
+    1. **消除 `hybrid_jit` 模式 `<mprotect-rwx>` 误报 Toast**：`svbox/src/payload/logic/dispatch.c` 在 `hybrid` 模式下不再对已签名 `.text` 的内联 hook `mprotect(RWX)` 探针记录 `DENY <mprotect-rwx>`（仍静默返回 `-EACCES`）；`Index.ets` 将「原生无 JIT 模式已拦截未签名库」Toast 严格限定为非 `hybrid_jit` 且非 `<...>` 内部标记。
+    2. **P0-1 零 `SIGSEGV` 原生快调 + 桥内高频 `libc`/`bsearch` 直执**（`svbox_hybrid_bridge_tramp.S` + `svbox_hybrid_fast.inc`）：
+       - 通过 `/proc/self/maps` + ELF `DT_SONAME`（避开 `libsva_<hash>.so` 文件名改写）构建 1024 槽 `libc.so` 符号快表与安全整库区间表（`libm`/`libz`/`liblog`/`libGLESv2/v3`/`libEGL`/`libvulkan`/`libGLESv2_enc`/`libOpenglSystemCommon`/`liblz4`/`liblzma`/`libopus`/`libvpx`/`libyuv`）；
+       - 桥内直接 C 执行 17 个高频字符串/内存函数（`memcpy`/`__memcpy_chk`/`memmove`/`memset`/`memcmp`/`strlen`/`strcmp`/`strchr` 等）与纯叶比较函数 `bsearch()`（经 `isUnsignedPureLeaf()` 静态校验无 `BL`/`BLR`/`BR`/`SVC` 及越界跳转），其余安全原生调用经 `svbox_bridge_call_native_fast[_spill2]` 直接切换至 `guest_sp` 调用（对 `pthread_mutex_lock` 等阻塞调用溢出 `x19..x28` 保证 Boehm GC 扫描安全），全程 **0 `SIGSEGV` / 0 `rt_sigreturn` / 0 `sigaltstack`**；
+       - **关键踩坑修复**：大型 Android 进程（`zygote64`/Unity）的 `/proc/self/maps` 含 4,000+ 匿名/堆/栈 VMA，初版 `kNfMaxVmas=2048` 溢出导致漏扫末尾高地址 `libc.so`；改为仅缓存文件映射 VMA 并将上限扩至 `8192` 后，`libc.so` 与 `GLES` 全部命中，炉石启动再提速 **12s（67s → 55s）**。
+    3. **P0-2 页级预解码 16 字节 IR + Computed-Goto 直线程化执行器**（`svbox_hybrid_fast.inc` + `svbox_hybrid_ir_exec.inc` + `svbox_hybrid_bridge.cpp`）：
+       - 按 4 KiB 代码页懒解码为 4 路组相联缓存（`g_ir_ht[4096][4]`，按需匿名映射最大 64 MiB 代码覆盖，永不回收避免并发 UAF；`HYBRID_OP_RANGE_ADD`/`DEL` 及 `IC IVAU` 自动精准失效）；
+       - 每条 `IrInsn` 仅 16 字节，预解码完整 64 位立即数与逻辑位掩码、执行 `ADRP+ADD` 融合（`IR_MOV_IMM64_SKIP2`），采用零分支 34 槽寄存器组（`reg[31]=SP`、`reg[32]=0`、`reg[33]=sink`）与硬件 `adds`/`subs` + `mrs nzcv`，并由 `IrFaultCursor` 在每条访存指令前单 `str` 记录精确 Guest PC 保障 Unity/il2cpp NullReferenceException 上下文 100% 精确；
+       - 同步在 `phone-vm/src/arm64_fp_simd.cpp` 补齐 `libijkffmpeg.so`（`dav1d`）视频预览所需的 NEON `URSHL`/`SRSHL`/`SQSHL`/`UQSHL`（寄存器及立即数）指令。
+    4. **P1-1 L2-A 开源共享库签名直通池扩容**（`scripts/stage-signed-hsp.py`）：在零新增 HSP 体积（`634.7 MiB` raw 不变）前提下，基于 `DT_NEEDED` 审计将 `CURATED_SONAME_MAP` 从 `11` 项扩充至 **`33` 项**（新增 `liblzma`/`libpcre2`/`libvpx`/`libyuv`/`libft2`/`libfreetype`/`libxml2`/`libicu`/`libicuuc`/`libicui18n` 及 `.so.N` 别名，继续严格隔离 ABI 敏感的 `libc++_shared`/`libcrypto`/`libssl` 仅走 L1 `#sha256`）。
+  - **真机优化前后对比（`HAD-W32` · `org.svbox.android.phonetest` · 0-WCM + FORT `hybrid_jit`）**：
+    - **哔哩哔哩（`tv.danmaku.bili`）**：冷启到达 `MainActivityV2` 由 **12–24s → `5.34–5.54s`**（**2.2×–4.3× 提速**），首页卡片及顶部 `libijkffmpeg.so` 信息流视频预览自动播放流畅，全程 **0 `UNSUP_INSN`、0 `DENY`、0 `<mprotect-rwx>` 弹窗**；
+    - **《炉石传说》（`com.blizzard.wtcg.hearthstone`）**：冷启通过暴雪 Logo 进入 3D 旅馆大门由 **140–160s → `55s`**（**2.6×–2.9× 提速**；单 P0-2 为 `67s`，开启 P0-1 后进一步降至 `55s`，CPU 由 `296% user / 312% sys` 反转为峰值 `444% user / 172% sys`），全程 **0 `[FAULT]`、0 `UNSUP_INSN`、0 `DENY`**；
+    - **回归与合规**：`test_hybrid_jit_e2e.py` 全绿；`svbox` diff `0` Android/HarmonyOS 引用；商用 `svbox-Android-phone-0.2.0-1000200-release-signed.hap` 维持 `ACL=0`、`HNP=0`、`minAPI=23`。
+- **2026-12-07 Tiered Hybrid Linker（Phase 0–4 全阶段架构落地与验证）**：
+  - **Phase 0（代码清理与模块化重构）**：
+    - 抽离独立 `arm64_jit_core/` 静态库（`cpu_state.h`、`arm64_decoder.{h,cpp}`、`arm64_fp_simd.{h,cpp}`、`wasm_cache.{h,cpp}`、基本块 CFG + Wasm 寄存器缓存 `wasm_dbt_compiler.{h,cpp}`），彻底移除 `GuestSpace` 依赖与 12,500+ 行 `phone-vm/` / `phone-probe/` 死代码；
+    - 精简 `phone_vm_bridge` 为 `exec_tier_probe.{h,cpp}`（`native` / `hybrid_jit` 两模式 + 3ms fork `libjsvm.so` FORT 探测），`libentry.so`（stripped）瘦身至 **`1.5 MB`**；
+    - 拆分 4,918 行巨型桥接文件为模块化 `hap/entry/src/main/cpp/hybrid_runtime/`；审计并修正 `scripts/stage-signed-hsp.py` D5（AOSP L2-A 仅保留纯公开依赖库 `libz`/`liblzma`/`libexpat`/`libpcre2`/`libicu`）。
+  - **Phase 1（Tiered Hybrid Linker + 32K 预签名跳板池 + NDK `libc++_shared.so` L1 池）**：
+    - `svbox/src/payload/arch/aarch64/payload_stack.c` 通用 POSIX 扩展 `ext_live_slots[]`，确保外部跳板栈上触发 `SIGPWR` Boehm GC 时寄存器根溢出与栈扫描 100% 精确；
+    - `hybrid_runtime/tramp_pool.S` + `hybrid_linker.{h,cpp}`：32,768 槽预签名 8 字节静态跳板池（256 KiB RX，零 WCM）+ `tpidr_el0` 无锁可重入 `BridgeStack`、`PT_GNU_EH_FRAME` 二分函数边界索引、`dlsym`/`dlvsym` 数据页 GOT 挂钩（0 `PROT_EXEC`）、`JNIEnv::RegisterNatives` 指纹识别自动包覆 `JNINativeMethod.fnPtr` 及 `pthread_create`/`pthread_once`/`pthread_key_create`/`__cxa_atexit` 回调包覆；
+    - `third_party_signed_libs/` 纳入 4 个纯 `{libc,libm,libdl}` 依赖的官方 NDK `libc++_shared.so` 变体进入 L1 `#sha256` 池，`android14_core` 扩容至 `1,380` 个已签名 ARM64 ELF。
+  - **Phase 2 & Phase 3（手写 64B-Stride 预签名 ARM64 汇编核心 + Layer A 微轨迹 / Layer B 整循环超块）**：
+    - `asm_exec_core.S` + `superblocks_micro.S` + `asm_helpers.cpp` + `superblocks_loops.cpp`：64 字节固定步长分发跳表（`x19..x28` 常驻状态，3 指令分发）、精确 `FAULT_MARK`、原生硬件 FP/SIMD 与移位逻辑指令、19 个 Layer A 微轨迹超块，以及 Layer B 整循环原生内核（含 Clang `-O2` 自动向量化 32B/iter NEON `IR_LB_LOOP_XOR128` 与 `XOR8/32/64`、`MEMSET8`、`MEMCPY8`、`SUM32`、`FDOT_S`）；修复 `IR_SBFX64`/`32` 解码移位参数 bug；
+    - **0-WCM 微基准实测（`HAD-W32` · `libsvbox_hybrid_bridge.so` `417 KB`）**：
+      - 标量 ALU 循环（`MIPS_LOOP`，35M 条 ARM64 指令）：**`525.9 MIPS`**（`0.0666s`，零 JIT 达原生 3428 MIPS 的 15.3%，较早期 C 解释器提升 ~4.7×）；
+      - 34 MiB 加密缓冲流式 XOR 解密（`XOR_34MB`，模拟 `libil2cpp.so` 解密）：**`0.0017s`（`19,456.4 MB/s`）** vs 原生 `0.0016s`（`20,623.6 MB/s`），达原生 DRAM 带宽的 **`94.3%`**（较此前 `0.1704s` 提速 **100×**，较最初 8s 解密提速 **4,700×**）。
+  - **Phase 4（512 MiB 稀疏共享 `memfd` + 4+1 多 Isolate FORT `OH_JSVM` 并发池 + 异步非阻塞后台 DBT 与双阶段 `WasmCache`）**：
+    - `svbox/src/payload/logic/hybrid_exec.c` 将稀疏 `memfd` 窗口扩至 `512 MiB`（零物理内存预占，保持 100% 通用 POSIX）；
+    - `hybrid_jit_server.{h,cpp}` 升级为 `4` 个并发 `OH_JSVM` 执行 Worker Isolate + `1` 个独立异步后台编译 Isolate，通过 `OH_JSVM_CreateFunction` 绑定 `env.slow_load` / `env.slow_store`（`process_vm_readv`/`writev` 跨进程直访 Arena 外 Guest 指针，故障自动安全回退 T0）与 `pause_flag` GC 安全点，并通过 `kHybridCmdAsyncCompileL3`（<5 µs 非阻塞提交/轮询）+ `.eh_frame` 精确函数边界 + `WasmDiskCache` 实现零前台卡顿的热点晋升；
+    - **回归、单测与商用发布审计**：`test_hybrid_jit_e2e.py` 全绿；`arm64_jit_core` Phase 4 单测全绿（`8 insns -> 4 BBs / 643B Wasm32 + slow_mem + pause_flag + WasmDiskCache`）；Unified Release `0.2.0` 全套签名通过审计（Phone `ACL=0` / `HNP=0` / `minAPI=23` / `1,380` 签名库；`svbox` `git diff` 新增 `0` Android/HarmonyOS/Bionic/Zygote/Dalvik 引用；`rootfs14/` `0` 字节修改）。
+  - **真机实测与 8 项实机关键 Bug 修复（`HAD-W32` · `org.svbox.android.phonetest` · 0-WCM + FORT `workers=4+1async`）**：
+    1. **可重入签名库分类（`kNfCallReentrant`）**：将非叶签名库（`libdl`/`libc++_shared`/`libandroid_runtime` 等）及未分类 `libc.so` 与纯叶调用分离，限定仅在 `BridgeStack` 上直调，防止嵌套回调踩踏 `sigaltstack`；
+    2. **`SA_ONSTACK` 异步信号保护**：`svbox/src/payload/logic/integrity.c` 在 `hybrid_exec_active()` 下对包装后的异步信号剥离 `SA_ONSTACK_`（100% 通用 POSIX）；
+    3. **`tramp_pool.S` 可重入帧重叠**：`svbox_tramp_common` 发布 `cur_sp = x12 - 24576`（每层 24 KiB 裕量）并将单线程 `BridgeStack` 扩至 `512 KiB`，消除嵌套 JNI 回调覆盖外层 C++ 栈帧；
+    4. **`sigaltstack` 信号处理器回退防护**：`asm_helpers.cpp` 新增 `AsmExecCtx::sigCtxAddr` + 64 KiB 邻近检测，`libc_fastpath.cpp` 排除 `sigprocmask`/`pthread_sigmask`/`sigaltstack`/`syscall`；
+    5. **ARMv8.3 PAC/FPAC 规范返回哨兵（`SIGILL FPAC` 根治）**：将 `kTrampRetSentinel` / `kBsearchRetSentinel` 由非规范高位 `0xDEAD...` 改为 38-bit 规范地址 `0x0000003F50000008ULL` / `0x0000003F50000010ULL`（位于不可执行页 0），硬件 `PACIASP`/`AUTIASP` 零 `SIGILL`；
+    6. **硬件原子 LL/SC 独占监控器（`libignet.so` 多线程 `shared_ptr` UAF 根治）**：`bridge_entry.cpp` 将 `LDXR`/`LDAXR`/`STXR`/`STLXR` 与 `LDXP`/`LDAXP`/`STXP`/`STLXP` 升级为真实硬件 `__atomic_compare_exchange_n` CAS 独占监控并在 `CLREX` 清零；
+    7. **保护壳反篡改兼容**：`hybrid_linker.cpp` 保留 `dlsym` GOT Hook 与全部 POSIX/Bionic 回调包装，停止改写 `RegisterNatives` `fnPtr`，兼容网易保护壳（NetEase Protect `StubApp`）对 `ArtMethod` JNI 指针范围的校验；
+    8. **L3 自然函数边界裁剪 + `slow_mem` 预算熔断**：`wasm_dbt_compiler.cpp` 新增 `maxReachIdx` + 终止 `RET` 裁剪使无 `.eh_frame` 热点循环成功晋升 FORT TurboFan；`hybrid_jit_server.cpp` 对 `slow_load` 设 8 次预算上限并通过 `OH_JSVM_ThrowError` `<50µs` 熔断、禁止带副作用越界 `slow_store`、`stepBudget=250000` 并对越界/超时函数注册表级永久降级，彻底消除 31s 跨进程读空转。
+  - **最终真机实测结果（`HAD-W32` · `org.svbox.android.phonetest` · 0-WCM + FORT `hybrid_jit`）**：
+    - **Android 14 启动**：`10s` 完成 `sys.boot_completed=1`，4 个 FORT Worker Isolate 全部 `wcache=HIT`（`workers=4+1async`）；
+    - **哔哩哔哩（`tv.danmaku.bili`）**：**`4s`** 到达 `MainActivityV2`（较此前 `5.34s` 再提速），`libc++_shared.so` 命中 L1 `#sha256:f4e1e97c1943e603` 签名直通，连续 24s + 两次信息流滑动，3 进程（主进程/`:web`/`:download`）全部稳定存活，**0 桥接崩溃、0 `UNSUP_INSN`、0 `DENY`**；
+    - **《炉石传说》（`com.blizzard.wtcg.hearthstone`）**：冷启动 + 暖启动双轮均顺利越过保护壳与暴雪 Logo 渲染完整 **3D 酒馆大门**（无 L3 阻塞约 `35s`，较 `55s` 基线提速 `36%`；开启全栈 L3 编译 `9` 个热点循环函数并命中 `l3Hit=59` 暖缓存，累计 `6.31M+` 解释过渡，CPU `440% user / 200% sys`），全程 **0 故障、0 `UNSUP_INSN`、0 `DENY`**；
+    - **最终 Unified Release `0.2.0` 复产与全量审计**：`svbox-Android-unified-0.2.0-1000200-release-signed.app`（`681 MB`）、`svbox-Android-phone-0.2.0-1000200-release-signed.hap`（`20,853 KiB`，`minAPI=60100023`，`ACL=0`，`HNP=0`，`libentry.so=1,507 KiB`，`libsvbox_hybrid_bridge.so=424 KiB`）、`svbox-Android-android14-core-0.2.0-1000200-release-signed.hsp`（`654 MB`）全部重编签名通过；`test_hybrid_jit_e2e.py` 全绿；`svbox` 纯净度 `0` 违规；`rootfs14/` `0` 字节修改。
+- **2026-12-08 FORT Wasm AOT & Zero-SIGSEGV（Phase 1–3 串行落地与实机逐阶段验收，对应 `FORT_WASM_AOT_AND_ZERO_SIGSEGV_PLAN.md`）**：
+  - **Phase 1（零体积膨胀共享调用桩 + `SIGSEGV` 清零）**：
+    - `scripts/patch_callsites.py` v2 + `scripts/auto_discover_callsites.py` + `scripts/callsite_patches.json`：采用零膨胀共享寄存器分发桩（`25` 个目标 ELF、`49,613` 个 `BLR`/`BR` 位点，`0` 字节体积膨胀，严格排除 `x18` ShadowCallStack 与 `switch` 跳转表）；`tramp_pool.S` 保存/恢复 `x17`；`libc_fastpath.cpp` 与 `bridge_entry.cpp` 提升位点激活上限。
+    - **单测与实机验收（`HAD-W32` · `org.svbox.android.phonetest`）**：`tests/test_patch_callsites.py` `124/124` ARM64 仿真与真实清单 dry-run 全绿；真机激活 `26` 库 / `51,335` 位点；哔哩哔哩（`tv.danmaku.bili`）`96.8%` 零信号进入且 `0` 系统库 `C:` SEGV，画世界（`com.reverie.paint`）`0` 崩溃、`0` `C:` SEGV，《炉石传说》（`com.blizzard.wtcg.hearthstone`）`0` 崩溃、`0` `C:` SEGV，跨界 `SIGSEGV` 削减 **> 98.9%**。
+  - **Phase 2（App 进程级 `4 GiB` 自然对齐统一低地址内存窗，Unified 4 GiB Low-VA Arena）**：
+    - **`svbox` 通用 POSIX 层（0 业务耦合）**：`config.h`/`options.c` 新增 `--hybrid-arena-gb 4`、`--hybrid-arena-min-uid 10000`、`--hybrid-arena-base <hex>`；`hybrid_exec.{h,c}` 实现 `0x100000000` 4 GiB 自然对齐稀疏 `memfd` 窗口（`4 MiB - 4 KiB` 控制区 + `4 KiB PROT_NONE` 防合并哨兵页 + 4 KiB 精确页位图与 2 KiB 汇总位图）、`hybrid_arena_mmap_anon`/`hybrid_arena_mmap_file`/`hybrid_arena_munmap`/`hybrid_arena_madvise`（`FALLOC_FL_PUNCH_HOLE` 100% 回收物理 RSS 且保留文件/代码子区间）、以及 64-VMA 流式 `hybrid_arena_clone_finish` 隔离 `fork()`；`vfs_procfs.c` 按 `vma_track_next_entry` + `hybrid_exec_next_overlap` 拆分合并后的共享 `memfd` VMA 还原真实权限/偏移/路径（0 `/memfd:svbox-arena` 泄漏）。
+    - **关键实机根因修复**：
+      1. 修复 `wasm_dbt_compiler.cpp` `emitMemLoad`/`emitMemStore` 将 `0x56`（`i64.gt_u`）误写为 `0x58`（`i64.le_u`）导致窗内/窗外分支反转的重大 Bug，并改为精确 PC `statusPaused` 侧退出避免重放已提交 `mem0.store`；
+      2. `bridge_entry.cpp` 严格排除 `.odex`/`.oat`/`.vdex` 进入 L3 Wasm，并在 `kHybridStError` 时立即降级避免重复 `process_vm_writev` `EPERM` 刷屏；
+      3. 修复 `backstop.c` 放行全部 `CLONE_VM` 克隆（仅拦截真正 `fork()` 做 Arena 分离），以及 `hybrid_exec.c` 将 `PROT_NONE | MAP_NORESERVE` 虚拟保留/线程栈交由内核处理（避免线程自卸载栈与共享 Arena `munmap` 锁及空洞合并冲突），彻底根治《炉石传说》保护壳后台线程退出时的静默进程终止。
+    - **单测与实机验收**：`svbox` `test/vfs/test_hybrid_arena.py`（7/7：`ARENA_BASE=0x100000000`、`MADVISE_RSS`/`MUNMAP_RSS` `18116→1732 KB` 100% 回收、`FORK_ISOLATION=OK`、`MAPS_SPLIT: ro=1 rx=1 bss=1 memfd_leak=0`）与 `test/vfs/test_jit.py` 全绿；实机三应用（哔哩哔哩 `PROF_ARENA_CODE=99.99%–100.0%`、画世界 `100.0%`、`425,152/425,152`、《炉石传说》`100.0%`、`41,231/41,231` 且 `libil2cpp.so`/`libunisec.so`/`libunity.so` 全部驻留 `0x100000000` 4 GiB 窗内）均零崩溃通过。
+  - **Phase 3（`OH_JSVM` 低延迟执行拓扑探针裁决与 Topology B 落地）**：
+    - **拓扑 A vs B 实测裁决（`HAD-W32` 实测）**：`readelf -d /system/lib64/ndk/libjsvm.so` 显示其强依赖 `14` 个鸿蒙 musl/系统库（含 `libdfx_signalhandler.z.so`、`libfaultloggerd.z.so`、`libressched_client.z.so`、`libbegetutil.z.so`、`libv8_shared.so`），`dlopen` 即拉起 `16` 个内部线程、`OH_JSVM_Init` + 4 VM 增至 **+19 个 musl/V8 后台线程**，无法与容器内 Bionic `tpidr_el0` TLS、ART `libsigchain` 及 `svbox` seccomp VFS 共存 → **正式否决拓扑 A，定型拓扑 B**。
+    - **拓扑 B 落地**：`hybrid_rpc_proto.h` 升级至 `v3`（在 4 MiB 共享控制区划出 64B 对齐 `HybridSpscDoorbell` + `31` 个每线程独立 2 KiB 无锁 `HybridSpscSlot`）；`wasm_dbt_compiler.{h,cpp}` 支持 `sharedMem0=true`（输出 `0x02 0x03 65536 65536` 共享内存导入）；`hybrid_jit_server.{h,cpp}` 升级 `mem0` 为 `4 GiB WebAssembly.Memory({initial:65536, maximum:65536, shared:true})`（通过 `OH_JSVM_GetTypedarrayInfo(new Uint8Array(mem0.buffer))` 零拷贝别名绑定 `memfd`，辅以 0 额外 RSS 的 `memL2b` 别名兼容 L2-B 预编译编解码库）+ 每 Worker 独立亲和队列（1:1 Per-App 亲和防 `MAP_FIXED` 抖动）+ 1024 次 `yield` 自旋/条件 `futex`；`bridge_entry.cpp` 实现每线程无锁 `HybridSpscSlot` 分配与 `2048` 次 `yield` 自旋通道（彻底移除热路径 `g_rpc_lock` 与窗内栈 1.5 KiB `stagedStack` 拷贝）。
+    - **压测、单测与真机验收**：
+      - `tests/test_phase3_spsc.py` 全绿：v3 握手 `31` SPSC 槽、真实 `HybridJitServer` 单线程跨进程 SPSC 往返 **`662.8 ns/call`**（`99.58%` spin-hit）、4 线程并发 SPSC + `2 kHz SIGPWR` Boehm GC 风暴 `80,000` 次仅 **`20.0 ms`**（**`4.0M calls/s` / `~250 ns/call` 聚合**，`0` 死锁、`0` 错误）、`OH_JSVM` 4 GiB `WebAssembly.Memory(shared:true)` 在 `+3.75 GiB`（`+0xF0000000`）零拷贝 Wasm 读写精确一致；
+      - `tests/test_hybrid_jit_e2e.py` 全绿；`org.svbox.android.phonetest` 全量真机验证确认 `fort=1 l2b=1 mem0=4GiB-shared workers=4+1async SPSC=31` 激活，哔哩哔哩（`MainActivityV2`）、画世界（`MainActivity`，`l3Calls=20/spsc=20/sharedMem0=1`）、《炉石传说》（`HearthstoneActivity`，`PROF_ARENA_CODE=100.0%`，`3` 个热点循环编译为共享 4 GiB Wasm）全部稳定运行；
+      - **红线与零崩溃终审**：`svbox` `git diff` 新增 **`0` 业务禁用词**，`rootfs14/` **`0` 字节改动**，`phoneLocal` 包维持 **0-WCM / FORT=YES / HNP=0 / `compatibleSdkVersion="6.1.0(23)"`**，`libsvbox_hybrid_bridge.so` 与 `libsvbox_superblocks.so` 均 **`0` undefined symbols**，`/data/log/faultlog/faultlogger/` **`0` 新增崩溃**。
+- **2026-12-09 FORT Wasm AOT & Zero-SIGSEGV（Phase 4–5 全量落地、手动后台编译工具与全新重装冷热 `.wcache` 实测，对应 `FORT_WASM_AOT_AND_ZERO_SIGSEGV_PLAN.md`）**：
+  - **Phase 4（整库/分块 PIC 静态二进制重编译器 `wasm_aot_compiler` + 内容寻址 SHA-256 `.wcache`）**：
+    - `arm64_jit_core/{include/arm64_jit_core,src}/wasm_cache.{h,cpp}`：内置纯 C++ FIPS 180-4 SHA-256，支持内容寻址分块缓存 `aot_<sha256(abi||so_sha256||chunk_id)>.wcache`（同文件原子存储 PIC Wasm 字节码与 `OH_JSVM` 原生机器码 blob）与 `<so_sha256>.aotmeta` 启动清单；
+    - `arm64_jit_core/{include/arm64_jit_core,src}/wasm_aot_compiler.{h,cpp}`：实现 100% 地址无关 PIC 重定位（`$g_so_base + rel_off` 覆盖 `ADRP`/`ADR`/`LDR lit`/`BL`/侧退出）、完整 ELF64（`.eh_frame` FDE + `.dynsym`/`.symtab` + 全库 `BL` 扫描 + `.rela.plt`/`.plt`）与 Timing B 原始明文快照编译、分块模块化（`maxFuncsPerChunk=384`，块内 `BL`/`B` 静态直调、间接 `BLR`/`BR` 二分 `$resolve_local` + `call_indirect` + 跨块 `env.dispatch_cross`、高频叶 `libc`/`libm` 内联）、全套四项离线优化（SSA 寄存器晋升 + 迭代反向活跃性分析死 `NZCV` 消除与 Compare-Branch/Select 融合 + 紧内循环 `loop $self` + 硬件 `SIMD128` 与共享内存 `Atomics` + 零减法 4 GiB 对齐快慢访存路径）；
+    - **主机单测（`tests/test_phase4_wasm_aot.py`）**：真实 NDK `libc++_shared.so` **6/6 Wasm 分块（17,782 KiB）100% 通过 V8 校验**（`2,199/2,208` 函数、`182–189 ms`、`deadNZCV=67.2%`、`simd=2,202`、`atomics=336`、`intraBL=1,200`、`inlineLibc=245`）；双随机 ASLR 基址（`0x101000000` / `0x123450000`）100% 比特级等价；计算/对象遍历峰值吞吐达原生 `60%–118%`（几何均值 `~78%`）。
+  - **Phase 5（A/B/C 三大编译时机、4 核线程亲和 FORT 后台编译池、零预热挂装与手动后台 CLI 工具）**：
+    - `hap/entry/src/main/cpp/hybrid_aot_manager.h` + `hybrid_jit_server.{h,cpp}` + `hybrid_rpc_proto.h` + `hybrid_runtime/bridge_entry.cpp`：
+      - 新增 `kHybridCmdMountAotLib=6` / `kHybridCmdExecAotFunc=7`，支持无锁二分 `O(log N)` 挂装、跨块 `env.dispatch_cross` 链路、4 路常驻线程亲和 `OH_JSVM` 并行编译池、Timing A（3s `/data/app` 新装包巡检，自动跳过 L1/L2-A 已签名库与 `.odex`/`.oat`/`.vdex`/`.art`/`.usym.so`）、Timing B（运行时首次遇到未缓存加密壳 `.so` 自动落盘明文快照并异步编译）、Timing C（合规纯数据 `.art`：`dalvik.vm.usejitprofiles=true` + `dalvik.vm.appimageformat=lz4` + 严守 `pm.dexopt.*=verify`）；
+      - NAPI `sendAotControlCommand` + `Index.ets` 非阻塞底栏预编译进度提示；
+      - 新增独立手动后台编译工具 [`scripts/svbox_aot_ctl.py`](file:///storage/Users/currentUser/Workspace/svbox-Android/scripts/svbox_aot_ctl.py)（支持 `compile --pkg/--all [--force] [--wait] [--art-warmup]`、`compile-so`、`compile-snapshots`、`status [--watch]`、`list`、`clear`）以及容器内单行触发器 `/ipc/aot_trigger.cmd` + `/ipc/aot_status.json`，应用在鸿蒙后台运行时（`KEEP_BACKGROUND_RUNNING`）可直接异步执行。
+  - **实机关键踩坑与 3 项精准根治**：
+    1. **V8 Isolate 跨线程所有权崩溃（`062035`）**：`OH_JSVM_CompileWasmModule` 严格要求 `VM scope` 归属创建线程；将临时分块线程改为 4 个常驻线程亲和 `chunkWorkers`（每线程独立创建并终生持有专属 `JsvmFortEngine`）后，累计编译 **129,540+ 个真实商业 ARM64 函数**全程 **0 崩溃**；
+    2. **磁盘 ELF 与 Bionic `linker64` 实时 `mmap` 哈希偏差**：Bionic `linker64` 向 `mmap()` 传入页对齐起点 `p_offset & ~0xFFF` 与未向上取整长度 `(p_vaddr + p_filesz) - (p_vaddr & ~0xFFF)`，而 `parseArm64Elf` 原先按向上取整页长度且首尾填零导致哈希不匹配；改为按 `linker64` 页对齐原始文件切片复制并以 `rawExecLen` 计算哈希，同时在 `kHybridCmdMountAotLib` 回传精确 `exactSoBase = rLo - meta.execRangeLo`（兼容 LLD `--rosegment` `p_vaddr != p_offset`），实现磁盘 `.wcache` 与实时 `mmap` **100% 字节级命中**；
+    3. **Zygote 主线程栈位于 4 GiB 窗外被误拦截**：`tryExecMountedAot` 原先 `if (!spInArena) return 0` 屏蔽了 Android 主线程调用，放开后自动走 `execAotCore` 事务性 4 KiB 页缓存 `process_vm_readv/writev` 慢路径（主线程失败不永久降级 Arena 工作线程），四款商业应用全部成功命中执行。
+  - **全新卸载重装兼容性与 Cold（0 `.wcache`）vs Post-AOT `.wcache` 复用真机实测（`HAD-W32` · `org.svbox.android.phonetest` · `+FORT`）**：
+    - 全量 4 款测试应用全部卸载并干净重装（`pm install -g`），Timing A 3 秒内自动检测全部新包入队；
+    - **TapTap（`com.taptap`）**：全新冷启 `1,058 ms` → `.wcache` 复用 **`979 ms`（`-7.5%`）**；14/14 `.so`（`6,167/6,193` 函数）31.2s 全编；跨重启挂载命中 `libmmkv.so`（`1,215` 函数 / 4 chunks），100% 缓存命中；
+    - **哔哩哔哩（`tv.danmaku.bili`）**：全新冷启 `1,825 ms` → `.wcache` 复用 **`1,607 ms`（`-11.9%`）**；11 个核心库（`66,784` 函数 / 178 chunks）107.6s 编完；实机挂载 4 库（含 `libignet.so` 单库 **`29,245` 函数 / 77 chunks**），累计执行 **`1,671` 次 PIC Wasm AOT 调用**、**`.wcache` 命中率 `100.0%`（`1671/1671`）**、跨 chunk 直调 `118` 次；
+    - **画世界 Pro（`com.reverie.paint`）**：全新冷启 `4,002 ms` → `.wcache` 复用 `4,034 ms`（含首次 Isolate 反序列化 `libQt6Core_arm64-v8a.so` 32,609 函数 / 87 chunks + `libreverie_core.so` 10,251 函数 / 27 chunks），运行零崩溃；
+    - **《炉石传说》（`com.blizzard.wtcg.hearthstone`）**：全新冷启 `4,263 ms` → 跨重启 `.wcache` 复用 **`3,937 ms`（`-7.6%`）**；Timing B 自动捕获并后台 4 核编完 `libunity.so` 与核心原生快照，跨重启挂载 2 个核心库（`2,125` 函数 / 7 chunks）；
+    - **0-FORT 盾牌模式兼容验证**：不带 `--with-fort` 安装 `org.svbox.android.phonetest` 时自动静默退回 `fort=0`（10s 干净启动、0 崩溃）；
+    - **最终合规与回归**：`tests/test_phase3_spsc.py`、`tests/test_phase4_wasm_aot.py`、`tests/test_hybrid_jit_e2e.py` 全绿；`svbox` `git diff` 新增 **`0` 业务禁用词**，`rootfs14/` **`0` 字节修改**，`phoneLocal` 包维持 **0-WCM / HNP=0 / `minAPIVersion=60100023 (6.1.0(23))`**，`libsvbox_hybrid_bridge.so` 与 `libsvbox_superblocks.so` 均 **`0` undefined symbols**，全轮重装与压测期间 `/data/log/faultlog/faultlogger/` **`0` 新增崩溃**。
+  - **哔哩哔哩“卡 Logo / ANR / 关掉后打不开” 5 项根因修复与 3 轮连启压测（2026-12-09）**：
+    1. **跨 Chunk 侧退出 PC 覆盖导致 `SIGSEGV` / 互斥锁死锁（`hybrid_jit_server.cpp` `dispatchCrossCallback`）**：Chunk A 调 Chunk B 后，若 Chunk B 以 `kHybridStNativeCall` 在外部函数 `C_va` 侧退出，外层 `dispatchCrossCallback` 无条件把 `mem1.pc = C_va` 覆写回 `B_va`，导致带着半途修改的 `SP`/寄存器从函数 B 头部重入（引发 `libignet.so` `STXR` 空指针崩溃 `fault addr 0x11240` 与死锁）。加入 `bool dispatchedCross` 保护，仅在未真正分派跨块时写 `targetVa`；
+    2. **尾调用内联 libc/libm 未写入 `mem1.pc = x30`（`wasm_aot_compiler.{h,cpp}`）**：`Arm64Op::kB` 尾调用 `memcpy`/`memset`/FP helper 返回 `statusOk` 前未将 `x30 (LR)` 写回 `mem1.pc`，且移除越界 `memcpy` 未保护逐字节慢循环（越界返回 `statusPaused` 交由原生 Bionic NEON 执行）；同时将 `kWasmAotCompilerAbiVersion` 从 `PIC\x01` 升至 **`PIC\x02`** 自动失效旧 `.wcache`；
+    3. **同步反序列化 `.wcache` Chunk 导致 >5s ANR（`hybrid_jit_server.cpp` + `bridge_entry.cpp`）**：原先 `execAotCore` 首次命中某 chunk 时在单应用 `WorkerIsolate` 上同步加载 `~10 MB` Wasm（每块 `200–300 ms`），`libignet.so`（77 chunks）将全进程阻塞触发系统 ANR 弹窗。改为无阻塞异步空闲预加载（未加载 chunk 立即入队并返回 `kHybridStPending < 1 µs`，Guest 不降级直走进程内 `MT-SB`，Worker 空闲时逐块反序列化），并在挂装期过滤 `< 64 B` 极小函数；
+    4. **4 核后台 AOT 编译抢占启动期前台 UI CPU（`hybrid_jit_server.cpp`）**：为 4 个后台 `chunkWorkers` 设置 `nice +19`（`setpriority(PRIO_PROCESS, tid, 19)`），并限制 Timing B 自动入队并发深度（`< 4`）；
+    5. **孤儿 `ip neigh` 继承 Binder Notify FD 导致永久 `refused to die`（“哔哩哔哩打不开”，`binderd/svbox_binderd.c` + `android_runtime.cpp`）**：哔哩哔哩启动时会派生 `ip neigh` 子进程（孤儿化后挂在 `PPID=1`）并继承 `/dev/binder` `CONN_NOTIFY` FD，主进程退出后 `svbox-binderd` 收不到 EOF、不发 `SV_BR_DEAD_BINDER`，`ActivityManager` 永久拒绝再次拉起。在 `svbox_binderd.c` 增加 200 ms `epoll_wait` 定时巡检 `reap_dead_procs()`（`kill(p->pid, 0) == -1 && errno == ESRCH` 时主动 `drop_conn()` 触发死亡通知），并在 `android_runtime.cpp` 修正 `ProcessRecord{... 0:...} <real_pid> refused to die` 的 PID 解析。
+    - **实机 3 轮连续冷启 + `am force-stop` 1s 立即重开压测（`HAD-W32` · `PIC\x02` `.wcache` 8 库挂载）**：
+      - 第 1 轮：`COLD 1,836 ms`，`aotCalls=2,875 (100% hit)`，`crossChunk=58`，首页渲染完整；
+      - 第 2 轮（强杀后 1s 重开）：`COLD 1,542 ms`，`aotCalls=6,192 (100% hit)`，`loadMs` 仅 `+38.7 ms`；
+      - 第 3 轮（强杀后 1s 重开）：`COLD 1,556 ms`，`aotCalls=9,314 (100% hit)`，`loadMs` **`+0.00 ms`**，首页推荐流卡片加载完整；
+      - 全程 **`0` 次 ANR、`0` 次 `Fatal signal`、`0` 次 `refused to die`、`0` 条新 `faultlogger` 崩溃**。
+  - **《炉石传说》加载后蓝屏/黑屏 + `Screen position out of view frustum` 根因修复与 Vulkan/EGL 零信号快路径补全（2026-12-09）**：
+    1. **Layer A 浮点/SIMD 解释器误把向量 `FRECPE`/`FRSQRTE` 当作 `SCVTF`/`UCVTF` 执行导致相机矩阵平移列全 `NaN`（`arm64_jit_core/src/arm64_fp_simd.cpp`）**：
+       - **现象**：《炉石传说》（`com.blizzard.wtcg.hearthstone`）启动初始 2D 酒馆大门正常显示（`~510–596 KB`），进入 `Loading DBF` 期间切换至 Unity 默认 `#314D79` 纯蓝过渡屏，加载进入 3D 场景 `Box.Awake()` / `OnLoginStateResolved` 后变为全黑（`5,336 B`）并以 30 FPS 刷屏 `Screen position out of view frustum (screen pos 0.000000, 0.000000) (Camera rect 0 0 1280 720)`；在关闭 `MT-SB` 纯 Layer A 下现象完全一致。
+       - **诊断**：在 `GLESv2Imp.cpp` 逐帧抓包证实 Unity 确实提交了 40+ 个 3D 网格绘制到 `fbo=6`，但 `hlslcc_mtx4x4unity_MatrixVP` 前三行正常，第 4 行平移列全为 `(-nan, -nan, -nan, -nan)`，导致全部顶点被 GPU 裁切且 CPU 侧 `Camera::ScreenPointToRay` 求逆失败。
+       - **根因**：`arm64_fp_simd.cpp` 向量双寄存器杂项指令解码（`opcode == 0x1D`）未限定 `size <= 1`，把 `FRECPE`（`U=0, size=2/3`）与 `FRSQRTE`（`U=1, size=2/3`）误落入 `SCVTF`/`UCVTF` 分支，将 IEEE-754 浮点位模式当作整数转换为约 `10^9` 的浮点数，后续 Newton-Raphson 迭代（`FRECPS`/`FRSQRTS`）直接溢出为 `-NaN`；标量版 `FRECPE`/`FRSQRTE`/`FRECPX` 亦缺失。
+       - **修复**：在 `arm64_fp_simd.cpp` 将 `opcode == 0x1D` 严格按 `size <= 1`（`SCVTF`/`UCVTF`）与 `size == 2/3`（向量/标量 `FRECPE`/`FRSQRTE`）拆分，补齐标量 `FRECPX`（`U=0, opcode=0x1F, size=2/3`），并在 `__aarch64__` 下直接内联硬件 `frecpe`/`frsqrte`/`frecpx`/`frecps`/`frsqrts` 指令保证与真机按位一致（含 `0 * inf` 等边界）。
+    2. **补全 Vulkan/EGL 透传客户端库至零 `SIGSEGV` 原生快路径（`hap/entry/src/main/cpp/hybrid_runtime/libc_fastpath.cpp`）**：
+       - 将 `libEGL_emulation.so`、`libGLESv2_emulation.so`、`libGLESv1_CM_emulation.so`、`vulkan.ranchu.so`、`libvulkan_enc.so`、`libOpenglCodecCommon.so` 加入 `classifyWholeLibrarySoname()`（`kNfCallNoSpill`），消除图形 IPC 透传调用的跨界陷阱开销。
+    - **实机验收（`HAD-W32` · `org.svbox.android.phonetest` `+FORT`）**：
+      - **《炉石传说》**：顺利通过 `Loading DBF` → `Box.Awake()` → `OnLoginStateResolved`，完整渲染 3D 发光酒馆大门与旅店老板「Battle.net account required ... Login/Sign Up」登录弹窗（截图 `705,069 B`），`Screen position out of view frustum` 报错由 `9,725` 条降为 **`0` 条**；
+      - **哔哩哔哩回归**：12s 冷启完整进入首页推荐流（截图 `734,157 B`）；
+      - `/data/log/faultlog/faultlogger/` **`0` 新增崩溃**。
+  - **《炉石传说》加载期 24 线程 1049% CPU 自旋死锁与 ANR（`Hearthstone isn't responding`）根因修复（2026-12-09）**：
+    - **现象**：《炉石传说》在 `Loading DBF` 期间突然冻结，点击屏幕触发 `Input dispatching timed out (Waited 5000ms)` ANR 弹窗；宿主机 `ps -T` 显示 24 条线程（含 `AudioTrack`/`FMOD` `NI=-16`、主线程 `NI=-10`、`process reaper`/`OkHttp`/`Okio` `NI=-8`、`UnityMain`/`Job.Worker`/`IL2CPP` `NI=0`）同时卡死在 `R`/`R<` 态，狂吃 `1049% CPU` 永不恢复，甚至把 `adbd` 与宿主服务饿死。
+    - **根因（双重并发致命缺陷）**：
+      1. **Boehm GC `SIGPWR` 异步信号重入 / 持锁休眠死锁**：`libil2cpp.so` 在 `Loading DBF` 密集分配对象时高频向线程发送 `SIGPWR`；其信号处理函数 `GC_suspend_handler` 本身位于未签名的 `libil2cpp.so` 中。当任意线程正持有 `svbox` payload 锁（`g_range_lock`、`g_arena_lock`、`g_vma_lock`、`g_file_priv_lock`、`channels_lock`、`g_ro_map_lock`）或 `hybrid_runtime`/`superblock_pack` 锁（`g_active_lock`、`g_ir_lock`、`g_mt_lock`、`g_nf_lock`、`g_tramp_lock`、`g_tstack_lock`、`g_rpc_lock` 等）时被 `SIGPWR` 中断，`payload_sig_trampoline` 直接跳入未签名 `GC_suspend_handler` → 触发 `SIGSEGV` 重入 `hybrid_exec_find(&g_range_lock)` / `pushActiveCpu(&g_active_lock)` / `getOrDecodeIrPage(&g_ir_lock)` **当场自死锁**，或持外层锁进入 `sigsuspend()` 休眠与 Boehm GC 形成 AB-BA 死锁；随后连 `process reaper` 退出 `munmap` / `OkHttp` 唤醒也会永久卡死在 `g_range_lock` / `g_arena_lock` / `g_vma_lock` 上。
+      2. **纯 `sched_yield` / `yield` 忙等自旋锁导致优先级反转饥饿**：全部锁采用 `while (__atomic_test_and_set) sched_yield()`，11 条高优线程（`NI=-16..-2`）占满全部核心，彻底饿死低优持锁线程（`NI=0` / `SN`）。
+    - **修复**：
+      1. **`svbox` payload（`sigsafe_lock.h` + `hybrid_exec.c` / `hook_runtime.c` / `dispatch.c` / `broker_client.c` / `ro_file_map.c` / `platform.c` / `vfs_bridge.c` / `vfs_procfs.c`）**：
+         - 新增 freestanding 信号安全 3 态 futex 互斥锁 `struct svbox_sigsafe_lock`：加锁前 `rt_sigprocmask(SIG_BLOCK)` 原子屏蔽异步信号（保留同步故障信号），64 次 `yield` 后转 `FUTEX_WAIT_PRIVATE` 零 CPU 休眠，解锁后 `FUTEX_WAKE_PRIVATE` 并仅在掩码变化时恢复；
+         - `hybrid_exec.c` 的 `g_ranges` 升级为 **4 槽无锁 RCU 快照环** + `min_lo/max_hi` 边界裁剪，`hybrid_exec_find/overlaps/next_overlap` 与常规非代码页 `hybrid_exec_remove` 全程 0 锁 0 系统调用；`broker_client.c` 的 `channel()` 增加已有线程槽位无锁快路径。
+      2. **`hybrid_runtime` + `superblock_pack`（`hybrid_internal.h`、`bridge_entry.cpp`、`ir_page_cache.cpp`、`libc_fastpath.cpp`、`hybrid_linker.cpp`、`superblock_loader.cpp`、`sb_internal.h`、`musttail_engine.cpp`、`loop_kernels.cpp`、`ota_rules.cpp`）**：
+         - 将 `g_active_lock` + 全局链表彻底替换为基于 `tpidr_el0` 的 **2048 槽无锁每线程 `ActiveThreadSlot` 表**（同时消除每次跳板调用的全局锁竞争与 `gettid` 系统调用，100% 异步信号与 `SIGSEGV` 重入安全）；
+         - 其余全部锁升级为信号安全 3 态 futex 互斥锁 `HrLock` / `SbLock`。
+    - **实机验收（`HAD-W32` · `org.svbox.android.phonetest` `+FORT`）**：
+      - `svbox` 核心单测 `guest_signals.py` 与 `threads.py` 全通；
+      - **《炉石传说》连续 2 轮冷启动压测**（`Getting game version` / `Loading DBF` 期间每 4–5s 持续注入点击）：全程 `R` 态线程严格稳定在 `1–3`、CPU `93%–163%`（无自旋堆积），两轮均完整进入 3D 酒馆大门 + `Login/Sign Up` 弹窗（`708 KB` / `705 KB`），**`0` 新增 ANR、`0` 新增崩溃**；
+      - **哔哩哔哩回归**：冷启进入首页并点击进入视频详情页流畅播放（`356 KB`），**`0` 新增 ANR、`0` 新增崩溃**。
+  - **FORT PIC Wasm AOT 大库突破（`libil2cpp.so`）、内存 `.eh_frame` 脱壳提取（`SVSNAP02`）、4-Worker 共享并行与 `Hot-Chunk 0` 热点优先预热（2026-12-09）**：
+    1. **解除 64 MiB / 96 Chunk 硬上限 & 修复多 `PF_X` ELF 哈希错位（`wasm_aot_compiler.{h,cpp}`、`hybrid_aot_manager.h`、`hybrid_jit_server.cpp`）**：
+       - 文件/快照上限分别放宽至 `384 MiB` / `256 MiB`，`aopts.maxChunks` 提升至 `1024`，单 Chunk 增加 `maxChunkArm64Bytes = 192 KiB` 软预算，并将 `.aotmeta` 持久化改为支持部分成功（`chunkOk[]` 位图 + 编译错误日志）。
+       - 修复 `parseArm64Elf` 跨越多个不连续 `PF_X` 段（如 `libil2cpp.so` 主 `85.45 MiB` `PF_X` 与尾部 `8 KiB` stub 间夹带 `18 MiB` `.data`）导致 SHA-256 与运行期 Bionic `mmap` 永不匹配的隐患，改为精确选取最大连续 `PF_X` 簇。
+    2. **Timing B 脱壳快照升级为 `SVSNAP02`（内存 `.eh_frame` 精确函数表）**：
+       - 新增 `extractInMemoryElfFuncRanges()`（补齐 `DW_EH_PE_datarel` 编码解析），在保存脱壳快照时直接从 `mem0` 中 `[soBase, rHi)` 解析内存 ELF 的 `PT_LOAD` + `PT_GNU_EH_FRAME`（`.eh_frame_hdr` + `.eh_frame` CIE/FDE），将精确 `{relOff, byteSize}` 列表流式写入 `SVSNAP02` 尾部（兼容旧版 `SVSNAP01`），配合内部 `BL` 叶子函数补全，彻底解决仅扫 `BL` 遗漏 `BLR` 虚函数/委托的问题。
+    3. **4-Worker 共享绑定前台 4 GiB `memfd` 与多线程 Wasm 并行调度（`hybrid_jit_server.cpp`）**：
+       - 新增 `WorkKind::kPrebindAndPreload` 与 `broadcastPrebindAndPreload()`，新会话建立即向全部 4 个 Worker Isolate 预绑定同一前台应用的 4 GiB `memfd`；请求调度改为 `pickBestWorker()`（主 Worker 空闲时优先保持 L1/V8 局部性，繁忙时立即溢出到最空闲的其余 Worker 实现多核并行）。
+    4. **`Hot-Chunk 0` 热点聚合 + `.hotprof` 持久画像 + 4-Worker 抢先预热（`wasm_aot_compiler.cpp`、`hybrid_aot_manager.h`、`hybrid_jit_server.cpp`）**：
+       - 编译分块时优先将运行期 `.hotprof` 命中函数 + 静态 `BL` 入度 Top 函数（`>= 64B`）聚合成轻量 `Hot-Chunk 0`（`<= 512` 函数、`<= 384 KiB` ARM64），其余按地址顺序分块；挂载命中大库时确保 `Hot-Chunk 0` 全部函数表项优先写入 `HybridAotMountEntry[]` 并向 4 个 Worker 广播抢先反序列化 `Chunk 0`。
+    - **实机验收（`HAD-W32` · `org.svbox.android.phonetest` `+FORT`）**：
+      - **《炉石传说》超大库 100% 编译 & 挂载命中**：
+        - `libunity.so`（`27 MiB`）：`123/123` Chunks、`43,300` 函数、`79.5s` 完成 → 运行期 `AOT MOUNT HIT libId=17 funcs=36606/43300 chunks=123 (4-worker Hot-Chunk 0 preload queued)`；
+        - `libil2cpp.so`（`157 MiB`，`85.45 MiB PF_X`，`523,933` FDE）：`382/382` Chunks、`101,570` 函数、`851.0s` 完成 → 运行期 `AOT MOUNT HIT libId=16 funcs=101570/101570 chunks=382 (4-worker Hot-Chunk 0 preload queued)`；
+        - 正常进入 3D 酒馆大门，`0` 新增 ANR、`0` 新增崩溃。
+      - **哔哩哔哩回归 + `SVSNAP02` 实测**：
+        - 3 个运行时脱壳库全部触发 `SVSNAP02` 内存 `.eh_frame` 提取（`ehFuncs=4489`、`827`、`9874`）并后台编完；运行期 `mountedLibs=11`、`aotCalls=4,871 / 4,871 (100% hit)`，首页推荐流完整渲染（`bili_aot4.png` `658 KB`），`0` 新增 ANR、`0` 新增崩溃。
+    - **实机新发现的下一阶段关键瓶颈（`HongMeng Kernel` `process_vm_readv/writev = EPERM`）**：
+      - 尽管 `libil2cpp.so`（`101,570` 函数）与 `libunity.so`（`36,606` 函数）已成功挂载，但运行期 `PROF_AOT` 显示 `0 / 648` 全部返回 `kHybridStError` 并被 `bridge_entry.cpp:988` 永久降级（`table_idx = 0xFFFF`）。
+      - `hilog` 与独立 `fork()` 测试证实：**鸿蒙内核对 `process_vm_readv (270)` / `process_vm_writev (271)` 恒返回 `EPERM`**（即使已设 `PR_SET_DUMPABLE=1`）。B 站命中函数内存 100% 落在 4 GiB `mem0` 内不受影响，而 Unity/IL2CPP 约 `61%` 访存落于 4 GiB 共享窗外（Zygote 主线程栈 `0x7f...`、`tpidr_el0` TLS、以及 `dispatch.c:998` 路由到 `0x1000000000` 的大块匿名 `mmap`），触发 `slow_load`/`slow_store` → `process_vm_readv/writev` → `EPERM` → 永久降级。
+      - **后续演进方向**：① 将 Unity/Boehm/Scudo 堆与大块匿名 `mmap` 尽量纳入 4 GiB `mem0`；② 将 `writeBuf_[]` 回写由宿主 `process_vm_writev` 改为经 `HybridSpscSlot` 由 Guest 进程内自写（绕开内核 `EPERM`）；③ 对 `!spInArena` / 瞬态失败不再永久置 `0xFFFF` 降级。
+  - **彻底根治鸿蒙 `EPERM`、解锁 MT-SB 内部 FORT Wasm AOT 重入与哔哩哔哩图片/视频卡顿优化（2026-12-09）**：
+    1. **Guest 辅助 SPSC 慢内存协议（`HybridSpscAux`，0 `EPERM`，协议升至 v4：`hybrid_rpc_proto.h`、`bridge_entry.cpp`、`hybrid_jit_server.cpp`）**：
+       - 实测鸿蒙内核允许同进程 `process_vm_readv/writev(self_pid)`（合法地址 `errno=0`，非法/未映射页安全返回 `EFAULT`、零 `SIGSEGV`）。为每个 SPSC 槽分配 16 KiB `HybridSpscAux`（位于 `0x230000..0x2B0000`），采用单 futex 字 `wake_seq` 消除丢唤醒：
+         - **零系统调用预暂存 SP & TLS 页**：调用前在 Guest 用户态直接 `b_memcpy` 当前活栈页与 `tpidr_el0` 页，宿主 `seedPrestagedAuxPages()` 预填充 64 槽 RO 页缓存（0 额外子 RPC）；
+         - **按需慢读子 RPC**（`requestGuestSlowRead` / `guestServiceSlowRead`）+ **事务性 Guest 自回写**（`guestCommitPendingWrites`：栈页直接用户态 `b_memcpy`，其余按 32-iovec 分批 `process_vm_writev(self_pid)`）；
+         - 仅在 `kHybridStUnsupported` 时永久降级 `0xFFFF`，4 个 FORT 执行 Worker 统一提权至 `nice -8`。
+    2. **ARMv8.3 PAC 跨界互操作修复（`musttail_engine.cpp`、`bridge_entry.cpp`）**：
+       - FORT Wasm AOT 将 `paciasp` 编为 NOP，侧退出回 MT-SB 时若直接对未签名 `LR` 执行硬件 `autia1716` 会触发硬件 FPAC `SIGILL`。在 `h_pac_hint<1,3,5,7,9,11>` 与 `hwAutIA`/`hwAutIB` 补齐 `(ptr >> 48) != 0ULL` 判断并在 AOT 返回时剥离 `regs->pc` PAC 位，彻底清零 `SIGILL`。
+    3. **MT-SB 内部 `BL`/`BLR` 重入 FORT Wasm AOT + 修复 31 槽 SPSC 永久泄漏 + `PIC\x03` 死标志修复（`asm_helpers.cpp`、`bridge_entry.cpp`、`musttail_engine.cpp`、`wasm_aot_compiler.{h,cpp}`、`hybrid_jit_server.cpp`）**：
+       - **根因 A**：原先仅在顶层跳板入口调用一次 `tryExecMountedAot()`，长驻工作线程（B 站 `av:h264:df0..15`、`dav1d-worker`、`CRON.Main` 及炉石 `UnityMain`）进入 `MT-SB` 后永不重入 Wasm AOT；且 `acquireThreadSpscSlot()` 永久绑定 `tid` 不释放，超过 31 线程后后续解码线程永久拿不到 SPSC 槽。改为按次无锁租用/归还 `acquireSpscLease`/`releaseSpscLease`（同时省去每次 `gettid` 系统调用），并在 `svbox_hr_asm_retarget` + `h_chain_bl`（仅跨页 `BL` 触发，同页小函数保持全速 musttail 链式执行）接入 `dispatchMountedAotInner`。
+       - **根因 B（LLVM `-Oz`/`-moutline` 栈金丝雀误报）**：反汇编 `libshadowhook.so+0x92a4` 定位到 LLVM MachineOutliner 生成的 `0x9efc`（`ldur x9,[x29,#-8]; cmp x8,x9; ret`）依赖 `RET` 带出 `NZCV`；原死标志消除把 `kRet`/`kBl`/`kBlr` 视为 `NZCV` 死亡边界导致 `cmp` 被删、`b.ne __stack_chk_fail` 必触发 `SIGABRT`。修复 `kRet`/`kBl`/`kBlr` 活跃性并在 `emitLoadUsedRegs` 同步覆盖 `writesNzcv`，AOT ABI 升至 **`PIC\x03`** 自动失效旧缓存。
+       - **计算核筛选 + 反序列化隔离 + 自适应降级**：挂载期 1ms 内扫描 `mem0` 指令，仅对 `>=192B` 且含回边循环或 `>=8` 条 NEON/FP 的真正计算核打上 `chunk_id` bit15 允许内部重入；`WorkerQueue::busyPreload` 让实时 SPSC 自动绕开正在反序列化 `.wcache` 的 Worker（消除 150ms 卡顿尖峰）；对单次触发 `>4` 次窗外慢读子 RPC、`execDurNs < 10µs`（且 `crossCalls==0`）微小循环或 `<25µs` 短侧退出自动单函数降级回进程内 MT-SB。
+    4. **避坑记录（重要）**：切勿将 `PROT_NONE | MAP_NORESERVE` 线程栈映射纳入 `mem0`（`hybrid_exec.c:575`），否则 Bionic 线程退出 `_exit_with_stack_teardown` `munmap(stack)` 时 `hybrid_arena_munmap` 触发 `PUNCH_HOLE` 会导致 `svc` 跳板恢复栈寄存器瞬间产生未捕获内核 `SIGSEGV`（静默 `reason=0 UNKNOWN`）。
+    - **真机实测验收（`HAD-W32` · `org.svbox.android.phonetest` `+FORT` · `PIC\x03`）**：
+      - **哔哩哔哩（`tv.danmaku.bili`，8 核心库 `libijkffmpeg.so`/`libkntr.so`/`libignet.so`/`libijksdl.so`/`libijk.so`/`libijkffext.so`/`libstatic-webp.so`/`libshadowhook.so` + 3 快照，109K 函数）**：
+        - **图片加载**：冷启 10s 内首页 4 张全高清 AVIF/WebP 封面全部渲染完整（`bili_reg_feed.png` `694 KB`），`dav1d-worker` 由 3+ 线程 `55%+` 降至单线程 `31%`，`CRON.Main` 由 `80.8%` 降至 `<14%`；
+        - **视频播放（12s 实测）**：`av:h264:df0..15` 软解总 CPU 从 `~360%` 骤降至单线程 `37.9%`（其余 15 线程 `<3.4%`）；FORT Wasm AOT 12s 真实执行量由 `+88` 次飙升至 **`+109,727 ~ +166,654` 次（`100.00%` 命中）+ `+80,046 ~ +104,739` 次跨块调用**；`dumpsys gfxinfo` 预热播放（756 帧 / 63 FPS）从基线 `50th=10ms / 90th=31ms / 95th=73ms / 99th=750ms`（尖峰 `1,150–1,400ms`）大幅降至 **`50th=8ms / 90th=12ms / 95th=15ms / 99th=22ms`（提升 34.1×），最差帧峰仅 `42ms`，掉帧率 `1.46%`**；
+      - **《炉石传说》（`com.blizzard.wtcg.hearthstone`，`libil2cpp.so` + `libunity.so` 505 chunks / 144,870 函数 `PIC\x03`）**：
+        - `il2cpp_init` 耗时随自适应降级从 65s 缩短至 **36s**，平稳进入 3D 发光酒馆大门（`hs_fast_65s.png` `586 KB`）；累计 **`293,245` 次 FORT AOT 调用（`100%` 命中，较此前 `+639` 提升 458×）+ `221,682` 次跨块调用**；
+      - **稳定性**：全流程 **`0` 条 `EPERM`、`0` 次 `SIGILL`、`0` 次 `SIGABRT`、`0` 新增 ANR、`/data/log/faultlog/faultlogger/` `0` 新增崩溃**。
+
+
+
 
 
 
