@@ -62,6 +62,11 @@ ime_bridge/.tools/
 ime_bridge/build/
 ime_bridge/SvboxHostIme.apk
 
+# Cross-platform benchmark suite signing keys & build/run artifacts
+bench_suite/.tools/
+bench_suite/build/
+bench_suite/out/
+
 # External user-supplied binary translators (never committed)
 Tango.zip
 tango_translator
