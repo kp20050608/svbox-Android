@@ -1468,6 +1468,16 @@ Step 6 严格遵循“**通用虚拟网络与 TUN 协议栈归属 `svbox` 核心
       - **《炉石传说》（`com.blizzard.wtcg.hearthstone`，`libil2cpp.so` + `libunity.so` 505 chunks / 144,870 函数 `PIC\x03`）**：
         - `il2cpp_init` 耗时随自适应降级从 65s 缩短至 **36s**，平稳进入 3D 发光酒馆大门（`hs_fast_65s.png` `586 KB`）；累计 **`293,245` 次 FORT AOT 调用（`100%` 命中，较此前 `+639` 提升 458×）+ `221,682` 次跨块调用**；
       - **稳定性**：全流程 **`0` 条 `EPERM`、`0` 次 `SIGILL`、`0` 次 `SIGABRT`、`0` 新增 ANR、`/data/log/faultlog/faultlogger/` `0` 新增崩溃**。
+  - **4 GiB Arena 堆全覆盖：修复非零 `hint` 匿名 `mmap` 拒载 + 未签名库 4 GiB Arena Allocator（2026-12-09）**：
+    1. **修复 `svbox` 非零建议地址 `hint != 0` 匿名/文件 `mmap` 踢出 4 GiB 窗（`svbox/src/payload/logic/hybrid_exec.c`）**：
+       - 新增 `arena_bm_try_alloc_at()`：在不含 `MAP_FIXED` / `MAP_FIXED_NOREPLACE` 且非 `PROT_NONE | MAP_NORESERVE`（保留线程栈与守卫页隔离）、非 `< 4 GiB` 低 32 位压缩指针提示（保留 ART `low_4gb` 堆）的前提下，优先在 `hint` 所在空闲页连续分配（满足 Boehm GC / `DynamicHeapAllocator` 第 2 块起传 `hint = prev_end` 的连续堆诉求），若已被占用或位于窗外则无缝回退至 4 GiB Arena 内空闲页；同步更新 `libsvbox_loader.so` 与 `libsvbox_payload.so` 及 `test_hybrid_arena.py` 回归测试。
+    2. **未签名库 4 GiB Arena Allocator 与跨库安全网（`arena_alloc.cpp`、`libc_fastpath.cpp`、`asm_helpers.cpp`、`bridge_entry.cpp`、`hybrid_linker.cpp`）**：
+       - 独立无 libc、异步信号安全的 22 档 slab（`16 B .. 32 KiB`）+ 每线程 `tpidr_el0` 无锁 TCache + `>32 KiB` 直走 Arena `mmap`/`munmap`（`PUNCH_HOLE` 归还物理内存），配合 **128 KiB 精确 4 KiB 页归属位图**彻底区分同窗内的 Scudo Secondary 与 Boehm GC 映射；
+       - 拦截未签名库 `malloc`/`calloc`/`realloc`/`free`/`posix_memalign`/`aligned_alloc`/`memalign`/`malloc_usable_size` 及 `libc++_shared.so` 的 `_Znwm`/`_Znam`/`_ZdlPv`/`_ZdaPv`（含 SIGSEGV/BridgeStack 尾调用 `B free` 防漏）；仅针对 `libc++_shared.so` 按需延迟修补 `free`/`realloc`/`malloc_usable_size` GOT（并改写 `pthread_key_create` 的 `free` 析构器），避免触碰系统库 RELRO GOT 触发 `hw-Parcel` 或反篡改检测。
+       - **避坑记录**：切勿在 `HYBRID_OP_RANGE_ADD`（`svbox` `map_exec` 阶段）调用 `refreshLibcFastTable()` 或对全部已签名系统库修补 GOT，否则会阻塞《炉石传说》`libunisec.so` 初始化并触发 `hw-Parcel` 异常；应仅在 `resolveNativeFastTableLocked()` 扫完 `libc.so` 后延迟按需修补 `libc++_shared.so`。
+    - **真机实测验收（`HAD-W32` · `org.svbox.android.phonetest` `+FORT`）**：
+      - **《炉石传说》**：`PROF_ARENA_HEAP` 接管 **`561,918` 次堆分配（`24.0 MiB`）**，FORT Wasm AOT 执行量跃升至 **`1,131,987` 次（`100.00%` 命中，较修复前提升 3.86×）**，平稳进入 3D 发光酒馆大门（`hs_both_now.png`），`0` ANR、`0` 崩溃；
+      - **哔哩哔哩**：冷启 **`2,111 ms`**，主进程/下载进程分别接管 **`45,915` 次（`13.9 MiB`）** / **`38,464` 次（`11.9 MiB`）** 堆分配，访存窗内命中率 `PROF_ARENA` 达 **`64.3%` / `68.0%`**（代码窗 `100.0%`），首页封面与视频播放正常（12s `gfxinfo` `50th=9ms / 90th=18ms / 95th=23ms`、`GPU=1ms`），`/data/log/faultlog/faultlogger/` **`0` 新增崩溃**。
 
 
 

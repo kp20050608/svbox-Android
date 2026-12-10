@@ -61,6 +61,7 @@ add_executable(svbox_hybrid_bridge
     hybrid_runtime/bridge_entry.cpp
     hybrid_runtime/hybrid_linker.cpp
     hybrid_runtime/libc_fastpath.cpp
+    hybrid_runtime/arena_alloc.cpp
     hybrid_runtime/ir_page_cache.cpp
     hybrid_runtime/asm_helpers.cpp
     hybrid_runtime/superblock_loader.cpp

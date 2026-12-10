@@ -142,8 +142,16 @@ svbox_tramp_common:
     ldr     x11, [sp, #296]         /* tstack_slot ptr */
     ldr     w9, [sp, #288]
     ldr     w10, [sp, #292]
+    mrs     x12, fpsr
+    cmp     w12, w9
+    b.eq    1f
     msr     fpsr, x9
+1:
+    mrs     x12, fpcr
+    cmp     w12, w10
+    b.eq    2f
     msr     fpcr, x10
+2:
 
     ldp     q0,  q1,  [sp, #320]
     ldp     q2,  q3,  [sp, #352]

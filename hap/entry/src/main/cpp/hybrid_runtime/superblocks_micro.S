@@ -419,3 +419,141 @@ END_OP
 BEGIN_OP EXT_SUPERBLOCK
     b       .L_slow_LB_LOOP
 END_OP
+
+/* 205: IR_ADD_4S (ADD Vd.4S, Vn.4S, Vm.4S) */
+BEGIN_OP ADD_4S
+    ldrb    w9, [x20, #2]
+    ldrb    w10, [x20, #3]
+    ldrb    w11, [x20, #4]
+    add     x12, x28, x10, lsl #4
+    add     x13, x28, x11, lsl #4
+    add     x14, x28, x9, lsl #4
+    ldr     q0, [x12]
+    ldr     q1, [x13]
+    add     v0.4s, v0.4s, v1.4s
+    str     q0, [x14]
+    DISPATCH_NEXT
+END_OP
+
+/* 206: IR_REV32_16B (REV32 Vd.16B, Vn.16B) */
+BEGIN_OP REV32_16B
+    ldrb    w9, [x20, #2]
+    ldrb    w10, [x20, #3]
+    add     x12, x28, x10, lsl #4
+    add     x14, x28, x9, lsl #4
+    ldr     q0, [x12]
+    rev32   v0.16b, v0.16b
+    str     q0, [x14]
+    DISPATCH_NEXT
+END_OP
+
+/* 207: IR_SHA256H (SHA256H Qd, Qn, Vm.4S) */
+BEGIN_OP SHA256H
+    ldrb    w9, [x20, #2]
+    ldrb    w10, [x20, #3]
+    ldrb    w11, [x20, #4]
+    add     x14, x28, x9, lsl #4
+    add     x12, x28, x10, lsl #4
+    add     x13, x28, x11, lsl #4
+    ldr     q0, [x14]
+    ldr     q1, [x12]
+    ldr     q2, [x13]
+    .inst   0x5E024020
+    str     q0, [x14]
+    DISPATCH_NEXT
+END_OP
+
+/* 208: IR_SHA256H2 (SHA256H2 Qd, Qn, Vm.4S) */
+BEGIN_OP SHA256H2
+    ldrb    w9, [x20, #2]
+    ldrb    w10, [x20, #3]
+    ldrb    w11, [x20, #4]
+    add     x14, x28, x9, lsl #4
+    add     x12, x28, x10, lsl #4
+    add     x13, x28, x11, lsl #4
+    ldr     q0, [x14]
+    ldr     q1, [x12]
+    ldr     q2, [x13]
+    .inst   0x5E025020
+    str     q0, [x14]
+    DISPATCH_NEXT
+END_OP
+
+/* 209: IR_SHA256SU0 (SHA256SU0 Vd.4S, Vn.4S) */
+BEGIN_OP SHA256SU0
+    ldrb    w9, [x20, #2]
+    ldrb    w10, [x20, #3]
+    add     x14, x28, x9, lsl #4
+    add     x12, x28, x10, lsl #4
+    ldr     q0, [x14]
+    ldr     q1, [x12]
+    .inst   0x5E282820
+    str     q0, [x14]
+    DISPATCH_NEXT
+END_OP
+
+/* 210: IR_SHA256SU1 (SHA256SU1 Vd.4S, Vn.4S, Vm.4S) */
+BEGIN_OP SHA256SU1
+    ldrb    w9, [x20, #2]
+    ldrb    w10, [x20, #3]
+    ldrb    w11, [x20, #4]
+    add     x14, x28, x9, lsl #4
+    add     x12, x28, x10, lsl #4
+    add     x13, x28, x11, lsl #4
+    ldr     q0, [x14]
+    ldr     q1, [x12]
+    ldr     q2, [x13]
+    .inst   0x5E026020
+    str     q0, [x14]
+    DISPATCH_NEXT
+END_OP
+
+/* 211: IR_AESE (AESE Vd.16B, Vn.16B) */
+BEGIN_OP AESE
+    ldrb    w9, [x20, #2]
+    ldrb    w10, [x20, #3]
+    add     x14, x28, x9, lsl #4
+    add     x12, x28, x10, lsl #4
+    ldr     q0, [x14]
+    ldr     q1, [x12]
+    .inst   0x4E284820
+    str     q0, [x14]
+    DISPATCH_NEXT
+END_OP
+
+/* 212: IR_AESD (AESD Vd.16B, Vn.16B) */
+BEGIN_OP AESD
+    ldrb    w9, [x20, #2]
+    ldrb    w10, [x20, #3]
+    add     x14, x28, x9, lsl #4
+    add     x12, x28, x10, lsl #4
+    ldr     q0, [x14]
+    ldr     q1, [x12]
+    .inst   0x4E285820
+    str     q0, [x14]
+    DISPATCH_NEXT
+END_OP
+
+/* 213: IR_AESMC (AESMC Vd.16B, Vn.16B) */
+BEGIN_OP AESMC
+    ldrb    w9, [x20, #2]
+    ldrb    w10, [x20, #3]
+    add     x14, x28, x9, lsl #4
+    add     x12, x28, x10, lsl #4
+    ldr     q1, [x12]
+    .inst   0x4E286820
+    str     q0, [x14]
+    DISPATCH_NEXT
+END_OP
+
+/* 214: IR_AESIMC (AESIMC Vd.16B, Vn.16B) */
+BEGIN_OP AESIMC
+    ldrb    w9, [x20, #2]
+    ldrb    w10, [x20, #3]
+    add     x14, x28, x9, lsl #4
+    add     x12, x28, x10, lsl #4
+    ldr     q1, [x12]
+    .inst   0x4E287820
+    str     q0, [x14]
+    DISPATCH_NEXT
+END_OP

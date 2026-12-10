@@ -295,6 +295,7 @@ static void unregisterRangeSyms(uint64_t lo, uint64_t hi) {
     }
     __atomic_store_n(&g_aot_probed_count, pw, __ATOMIC_RELEASE);
     lock_release(&g_aot_lock);
+    bumpTrampCacheEpoch();
 }
 
 static bool preadAll(int fd, void* dst, size_t len, uint64_t off) {
@@ -1071,6 +1072,7 @@ static void maybeMountAotForRange_impl(const hybrid_exec_range* range) {
             slot.entries = localEntries;
             slot.entries_bytes = localBytes;
             __atomic_store_n(&g_aot_lib_count, g_aot_lib_count + 1u, __ATOMIC_RELEASE);
+            bumpTrampCacheEpoch();
             localEntries = nullptr;
         }
         lock_release(&g_aot_lock);
@@ -1249,20 +1251,50 @@ static int dispatchMountedAotInner_impl(uint64_t* reg, uint64_t& curPc, uint64_t
     return rc;
 }
 
+static inline bool codeHasBackwardBranchGuest(uint64_t pc, uint32_t bytes) {
+    if (!pc || (pc & 3ULL) != 0ULL) return false;
+    const auto* ins = reinterpret_cast<const uint32_t*>(pc);
+    const uint32_t n = bytes >> 2;
+    for (uint32_t i = 0; i < n; ++i) {
+        uint32_t w = ins[i];
+        if ((w & 0xFC000000u) == 0x14000000u) { // B imm26
+            if ((w & 0x02000000u) != 0u) return true;
+        } else if ((w & 0xFF000010u) == 0x54000000u || // B.cond imm19
+                   (w & 0x7E000000u) == 0x34000000u) { // CBZ/CBNZ imm19
+            if ((w & 0x00800000u) != 0u) return true;
+        } else if ((w & 0x7E000000u) == 0x36000000u) { // TBZ/TBNZ imm14
+            if ((w & 0x00040000u) != 0u) return true;
+        }
+    }
+    return false;
+}
+
 // Returns: 0 = not executed, 1 = completed (RET), 2 = partial progress (side-exit at regs->pc)
-static int tryExecL3Dbt(HybridGuestRegs* regs, const hybrid_exec_range* range) {
-    if (!ensureRpcConnected() || !g_fort_ready) return 0;
+static int tryExecL3Dbt(HybridGuestRegs* regs, const hybrid_exec_range* range,
+                        bool* outNeverL3 = nullptr) {
+    if (!ensureRpcConnected() || !g_fort_ready) {
+        if (outNeverL3 && __atomic_load_n(&g_rpc_state, __ATOMIC_RELAXED) < 0) *outNeverL3 = true;
+        return 0;
+    }
     // Redline: NEVER compile ART .odex/.oat/.vdex AOT code into Wasm (uses ART x19/x21 ABI,
     // implicit SIGSEGV suspend checks, and PC-exact stackmaps).
     if (range && range->path[0] &&
         (pathEndsWithIgnoreCase(range->path, ".odex") ||
          pathEndsWithIgnoreCase(range->path, ".oat") ||
          pathEndsWithIgnoreCase(range->path, ".vdex"))) {
+        if (outNeverL3) *outNeverL3 = true;
         return 0;
     }
     // Phase 4/5: Instant 0-warmup PIC Wasm AOT fast-path over lock-free SPSC!
     int aotRes = tryExecMountedAot(regs, range);
     if (aotRes != 0) return aotRes;
+    // Wave 4: When this library already has a mounted PIC Wasm AOT module, any function
+    // skipped by tryExecMountedAot (e.g. tiny <96B leaf/JNI wrappers) MUST stay in-process
+    // instead of falling through to legacy single-function L3 DBT over slow cross-process IPC!
+    if (range && hasMountedAotInRange_impl(range->lo, range->hi)) {
+        if (outNeverL3) *outNeverL3 = true;
+        return 0;
+    }
     uint32_t baseSlot = static_cast<uint32_t>((regs->pc >> 2) ^ (regs->pc >> 11) ^ (regs->pc >> 20)) & (kHotSlots - 1u);
 
     // Lock-free fast-path: if already marked unsupported (state==3) or cold (< threshold),
@@ -1272,7 +1304,10 @@ static int tryExecL3Dbt(HybridGuestRegs* regs, const hybrid_exec_range* range) {
         uint64_t spc = __atomic_load_n(&g_hot_funcs[idx].pc, __ATOMIC_ACQUIRE);
         if (spc == regs->pc) {
             uint32_t st = __atomic_load_n(&g_hot_funcs[idx].state, __ATOMIC_ACQUIRE);
-            if (st == 3u /* unsupported */) return 0;
+            if (st == 3u /* unsupported */) {
+                if (outNeverL3) *outNeverL3 = true;
+                return 0;
+            }
             if (st == 0u) {
                 uint32_t h = __atomic_fetch_add(&g_hot_funcs[idx].hits, 1u, __ATOMIC_RELAXED) + 1u;
                 if (h < kHotPromoteThreshold) return 0;
@@ -1334,6 +1369,14 @@ static int tryExecL3Dbt(HybridGuestRegs* regs, const hybrid_exec_range* range) {
     if (wantBytes > kHybridRpcCodeBufCap) wantBytes = kHybridRpcCodeBufCap;
     uint32_t codeBytes = static_cast<uint32_t>(wantBytes) & ~3u;
     if (codeBytes < 4u) return 0;
+    // Never ship tiny non-looping leaf functions (<96B) over cross-process SPSC IPC!
+    if (ehSz > 0u && codeBytes < 96u && !codeHasBackwardBranchGuest(regs->pc, codeBytes)) {
+        lock_acquire(&g_hot_lock);
+        if (g_hot_funcs[slotIdx].pc == regs->pc) g_hot_funcs[slotIdx].state = 3u;
+        lock_release(&g_hot_lock);
+        if (outNeverL3) *outNeverL3 = true;
+        return 0;
+    }
 
     if (!fhash) {
         // Content-hash live plaintext bytes + exact ASLR funcPc (Wasm DBT bakes funcPc into ADRP/side-exits!)
@@ -2759,10 +2802,11 @@ bool dispatchL2bFromCpu_impl(uint32_t symId, arm64_jit::Arm64CpuState& cpu) {
 }
 
 static __attribute__((noinline)) int dispatchL3FromCpu(arm64_jit::Arm64CpuState& cpu,
-                                                       const hybrid_exec_range* range) {
+                                                       const hybrid_exec_range* range,
+                                                       bool* outNeverL3 = nullptr) {
     HybridGuestRegs tmp;
     copyCpuToHybrid(cpu, tmp);
-    int rc = tryExecL3Dbt(&tmp, range);
+    int rc = tryExecL3Dbt(&tmp, range, outNeverL3);
     if (rc == 0) return 0;
     copyHybridToCpu(tmp, cpu);
     return rc;
@@ -2775,7 +2819,9 @@ struct ActiveCpuFrame {
     uint64_t* regs34;
     uint64_t* curPcPtr;
     uint32_t* nzcvPtr;
-    arm64_jit::Arm64CpuState* fpCpu;
+    uint8_t (*fpVregs)[16];
+    uint32_t* fpsrPtr;
+    uint32_t* fpcrPtr;
     IrFaultCursor cursor;
     ActiveCpuFrame* next;
 };
@@ -2829,13 +2875,15 @@ static inline ActiveThreadSlot* findOrAllocActiveSlot(uint64_t tp, bool create) 
 
 static inline void pushActiveCpu(ActiveCpuFrame* f, uint64_t* regs34,
                                  uint64_t* curPcPtr, uint32_t* nzcvPtr,
-                                 arm64_jit::Arm64CpuState* fpCpu) {
+                                 uint8_t (*fpVregs)[16], uint32_t* fpsrPtr, uint32_t* fpcrPtr) {
     ActiveThreadSlot* sl = findOrAllocActiveSlot(readActiveTpidr(), true);
     f->slot = sl;
     f->regs34 = regs34;
     f->curPcPtr = curPcPtr;
     f->nzcvPtr = nzcvPtr;
-    f->fpCpu = fpCpu;
+    f->fpVregs = fpVregs;
+    f->fpsrPtr = fpsrPtr;
+    f->fpcrPtr = fpcrPtr;
     f->cursor.pageBase = 0ULL;
     f->cursor.pageIr = nullptr;
     f->cursor.curIns = nullptr;
@@ -2858,7 +2906,7 @@ static int translateBridgeFault(void* uctx_p) {
     ActiveThreadSlot* sl = findOrAllocActiveSlot(readActiveTpidr(), false);
     if (!sl) return 0;
     ActiveCpuFrame* frame = __atomic_load_n(&sl->top, __ATOMIC_ACQUIRE);
-    if (!frame || !frame->regs34 || !frame->fpCpu) return 0;
+    if (!frame || !frame->regs34 || !frame->fpVregs) return 0;
     __atomic_store_n(&sl->top, frame->next, __ATOMIC_RELEASE);
     uint64_t faultPc = *frame->curPcPtr;
     const IrInsn* faultIns = frame->cursor.curIns;
@@ -2876,9 +2924,9 @@ static int translateBridgeFault(void* uctx_p) {
     b_memcpy(uc + 448, &pstate, 8);
     FpsimdCtx* fpCtx = findFpsimdCtx(uctx_p);
     if (fpCtx) {
-        fpCtx->fpsr = frame->fpCpu->fpsr;
-        fpCtx->fpcr = frame->fpCpu->fpcr;
-        b_memcpy(fpCtx->vregs, frame->fpCpu->v, sizeof(frame->fpCpu->v));
+        fpCtx->fpsr = frame->fpsrPtr ? *frame->fpsrPtr : 0u;
+        fpCtx->fpcr = frame->fpcrPtr ? *frame->fpcrPtr : 0u;
+        b_memcpy(fpCtx->vregs, frame->fpVregs, 32u * 16u);
     }
     return 1;
 }
@@ -2964,7 +3012,7 @@ static int handleFault(void* uctx_p, const hybrid_exec_range* initRange) {
     }
 
     ActiveCpuFrame activeFrame;
-    pushActiveCpu(&activeFrame, reg, &curPc, &nzcv, &cpu);
+    pushActiveCpu(&activeFrame, reg, &curPc, &nzcv, cpu.v, &cpu.fpsr, &cpu.fpcr);
     uint64_t* prevLiveSp = nullptr;
     const uint64_t* prevLiveRegs = nullptr;
     if (g_api && g_api->bind_live_cpu) {
@@ -3067,6 +3115,16 @@ static int handleFault(void* uctx_p, const hybrid_exec_range* initRange) {
     }
 
 writeback_and_resume:
+    // Tail-call guard on SIGSEGV exit path: if unsigned code tail-called B free/realloc/malloc
+    // (or operator delete) with an Arena-owned pointer, handle it in-bridge so Scudo never sees it.
+    if (curPc >= 0x10000ULL && !inUnsignedRanges(curPc)) {
+        uint8_t exitNf = lookupNativeFast(static_cast<uintptr_t>(curPc));
+        if (exitNf >= kNfArenaMalloc && exitNf <= kNfArenaCppNew) {
+            if (arenaExecLibcAlloc(exitNf, reg)) {
+                curPc = reg[30];
+            }
+        }
+    }
     // Zero-SIGSEGV Continuation Trampoline Promotion:
     // When exiting a SIGSEGV frame into signed native code (curPc) with an unsigned BL/BLR
     // return address (reg[30]), rewrite LR to a pre-signed continuation trampoline!
@@ -3332,6 +3390,13 @@ void profMaybeReport() {
         return;
     }
     g_api->log_event("PROF_ENTRY", "tramp_vs_segv", tramp, segv);
+    {
+        uint64_t aAllocs = 0, aFrees = 0, aBytes = 0;
+        arenaGetStats(&aAllocs, &aFrees, &aBytes);
+        if (aAllocs > 0) {
+            g_api->log_event("PROF_ARENA_HEAP", "allocs_vs_bytes", aAllocs, aBytes);
+        }
+    }
     g_api->log_event("PROF_CALLSITE", "cs_hits_vs_segv",
                      __atomic_load_n(&g_prof_cs_hits, __ATOMIC_RELAXED), segv);
     uint64_t aTot = __atomic_load_n(&g_prof_arena_total, __ATOMIC_RELAXED);
@@ -3592,8 +3657,13 @@ static void activateSignedCallsites() {
         if (!segs[i].rx || (segs[i].hi - segs[i].lo) < 4096u) continue;
         // Skip unsigned ranges mapped as RX (shouldn't happen on 0-WCM, extra safety)
         if (inUnsignedRanges(segs[i].lo, nullptr)) continue;
-        // SvboxCallsiteHeader always resides in the last 4 KiB page of the RX segment
+        // SvboxCallsiteHeader resides in the last 4 KiB page of the RX segment
+        // (or the penultimate 4 KiB page when an offline SVBXSVC1 trampoline page is appended).
         uintptr_t scanLo = segs[i].hi - 4096u;
+        if ((segs[i].hi - segs[i].lo) >= 8192u &&
+            *reinterpret_cast<const uint64_t*>(segs[i].hi - 4096u) == 0x5356425853564331ULL) {
+            scanLo = segs[i].hi - 8192u;
+        }
         uintptr_t scanHi = segs[i].hi - sizeof(SvboxCallsiteHeader);
         for (uintptr_t a = scanLo; a <= scanHi; a += 16u) {
             const auto* hdr = reinterpret_cast<const SvboxCallsiteHeader*>(a);
@@ -3629,6 +3699,22 @@ static void activateSignedCallsites() {
 }
 } // anonymous namespace
 
+// Direct callsite fast cache (256-entry direct-mapped lock-free cache for svbox_callsite_dispatch,
+// e.g. signed libart.so JNI calls -> unsigned .so leaf functions!)
+constexpr uint32_t kDirectCsCacheSize = 256u;
+constexpr uint32_t kDirectCsCacheMask = kDirectCsCacheSize - 1u;
+struct alignas(64) DirectCsCacheEntry {
+    uint64_t guest_pc;
+    void*    fast_target;   // Cached IrPage*
+    uint64_t cached_lo;
+    uint64_t cached_hi;
+    uint32_t call_count;
+    uint32_t cached_epoch;
+    uint32_t cached_flags;
+    uint32_t _pad;
+};
+static DirectCsCacheEntry g_direct_cs_cache[kDirectCsCacheSize];
+
 // Phase 1: Zero-SIGSEGV entry point from pre-signed 32K static Trampoline Pool (tramp_pool.S)
 // and from offline-patched signed system library call-sites (svbox_callsite_dispatch).
 void runGuestFromTrampoline(uint64_t slotOrPc, TrampSavedState* st) {
@@ -3636,45 +3722,93 @@ void runGuestFromTrampoline(uint64_t slotOrPc, TrampSavedState* st) {
     const bool isDirectCallsite = (slotOrPc >= kTrampPoolCount);
     uint64_t curPc = 0;
     bool isContinuation = false;
+    TrampMeta* metaPtr = nullptr;
+    DirectCsCacheEntry* csPtr = nullptr;
+    uint32_t metaCalls = 0u;
     if (isDirectCallsite) {
         curPc = slotOrPc;
-        __atomic_fetch_add(&g_prof_cs_hits, 1ULL, __ATOMIC_RELAXED);
-        profRecordEntry(true);
+        uint32_t csIdx = static_cast<uint32_t>((curPc >> 2) ^ (curPc >> 10)) & kDirectCsCacheMask;
+        csPtr = &g_direct_cs_cache[csIdx];
+        metaCalls = ++csPtr->call_count;
+        if (__builtin_expect((metaCalls & 63u) == 1u, 0)) {
+            uint64_t add = (metaCalls > 1u) ? 64ULL : 1ULL;
+            __atomic_fetch_add(&g_prof_cs_hits, add, __ATOMIC_RELAXED);
+            if (metaCalls > 1u) __atomic_fetch_add(&g_prof_tramp, 63ULL, __ATOMIC_RELAXED);
+            profRecordEntry(true);
+        }
     } else {
         uint32_t slot = static_cast<uint32_t>(slotOrPc);
-        profRecordEntry(true);
-        TrampMeta& meta = g_tramp_meta[slot];
-        __atomic_fetch_add(&meta.call_count, 1u, __ATOMIC_RELAXED);
-        curPc = __atomic_load_n(&meta.guest_pc, __ATOMIC_ACQUIRE);
+        metaPtr = &g_tramp_meta[slot];
+        metaCalls = ++metaPtr->call_count;
+        if (__builtin_expect((metaCalls & 63u) == 1u, 0)) {
+            if (metaCalls > 1u) {
+                __atomic_fetch_add(&g_prof_tramp, 63ULL, __ATOMIC_RELAXED);
+            }
+            profRecordEntry(true);
+        }
+        curPc = __atomic_load_n(&metaPtr->guest_pc, __ATOMIC_ACQUIRE);
         if (!curPc) return;
-        isContinuation = (meta.eh_size & kTrampFlagContinuation) != 0u;
+        isContinuation = (metaPtr->eh_size & kTrampFlagContinuation) != 0u;
     }
+    const uint64_t entryPc = curPc;
     st->exit_br_pc = 0ULL;
 
+    const uint32_t curEpoch = __atomic_load_n(&g_tramp_cache_epoch, __ATOMIC_ACQUIRE);
+    bool metaHit = false;
+    uint32_t cachedFlags = 0u;
+    IrPage* cachedPage = nullptr;
+    uintptr_t curRangeLo = 0;
+    uintptr_t curRangeHi = 0;
     hybrid_exec_range initRange;
     const hybrid_exec_range* rangePtr = nullptr;
-    if (g_api && g_api->find_range && g_api->find_range(static_cast<uintptr_t>(curPc), &initRange)) {
-        rangePtr = &initRange;
-        ensureRangeScanned(rangePtr);
-    } else if (isDirectCallsite) {
-        // Unmap race: target PC is no longer an unsigned range -> transparent tail jump!
-        st->exit_br_pc = curPc;
-        return;
+
+    if (__builtin_expect(metaPtr != nullptr && !isContinuation && curEpoch != 0u &&
+                         __atomic_load_n(&metaPtr->cached_epoch, __ATOMIC_ACQUIRE) == curEpoch, 1)) {
+        metaHit = true;
+        curRangeLo = static_cast<uintptr_t>(metaPtr->cached_lo);
+        curRangeHi = static_cast<uintptr_t>(metaPtr->cached_hi);
+        cachedFlags = metaPtr->cached_flags;
+        cachedPage = static_cast<IrPage*>(__atomic_load_n(&metaPtr->fast_target, __ATOMIC_ACQUIRE));
+    } else if (__builtin_expect(csPtr != nullptr && curEpoch != 0u &&
+                                __atomic_load_n(&csPtr->cached_epoch, __ATOMIC_ACQUIRE) == curEpoch &&
+                                __atomic_load_n(&csPtr->guest_pc, __ATOMIC_ACQUIRE) == curPc, 1)) {
+        metaHit = true;
+        curRangeLo = static_cast<uintptr_t>(csPtr->cached_lo);
+        curRangeHi = static_cast<uintptr_t>(csPtr->cached_hi);
+        cachedFlags = csPtr->cached_flags;
+        cachedPage = static_cast<IrPage*>(__atomic_load_n(&csPtr->fast_target, __ATOMIC_ACQUIRE));
+    } else {
+        if (g_api && g_api->find_range && g_api->find_range(static_cast<uintptr_t>(curPc), &initRange)) {
+            rangePtr = &initRange;
+            curRangeLo = initRange.lo;
+            curRangeHi = initRange.hi;
+            ensureRangeScanned(rangePtr);
+        } else if (isDirectCallsite) {
+            // Unmap race: target PC is no longer an unsigned range -> transparent tail jump!
+            st->exit_br_pc = curPc;
+            return;
+        }
     }
 
     // For normal pool trampolines from signed native callers (e.g. pthread_create, JNI),
     // preserve authentic st->native_lr so if the guest exits BridgeStack via BR (setjmp/longjmp),
     // the guest stack never retains a synthetic kTrampRetSentinel return address!
-    const bool useRealNativeLr = (!isContinuation && !isDirectCallsite &&
-                                  st->native_lr >= 0x10000ULL &&
-                                  !inUnsignedRanges(st->native_lr) &&
-                                  !isTrampAddr(st->native_lr));
+    bool useRealNativeLr = false;
+    if (!isContinuation && !isDirectCallsite &&
+        st->native_lr >= 0x10000ULL && !isTrampAddr(st->native_lr)) {
+        // Fast in-bridge bounds check avoids cross-SO find_range when LR is in signed libart/libc!
+        const bool lrMaybeUnsigned = (st->native_lr >= svbox_hr_cs_min_pc &&
+                                      st->native_lr < svbox_hr_cs_max_pc);
+        useRealNativeLr = (!lrMaybeUnsigned || !inUnsignedRanges(st->native_lr));
+    }
     if (!isContinuation && !isDirectCallsite && !useRealNativeLr) {
         st->reg[30] = kTrampRetSentinel;
     }
     st->reg[32] = 0ULL;
     st->reg[33] = 0ULL;
-    profSampleArenaPtrs(curPc, st->reg);
+    if (__builtin_expect(!metaHit || (metaCalls & 63u) == 1u, 0)) {
+        profSampleArenaPtrs(curPc, st->reg);
+    }
 
     arm64_jit::Arm64CpuState cpu;
     cpu.exit_reason = 0;
@@ -3683,86 +3817,155 @@ void runGuestFromTrampoline(uint64_t slotOrPc, TrampSavedState* st) {
     cpu.excl_valid = 0;
     cpu.fpsr = st->fpsr;
     cpu.fpcr = st->fpcr;
-    b_memcpy(cpu.v, st->v, sizeof(cpu.v));
 
-    uintptr_t curRangeLo = rangePtr ? rangePtr->lo : 0;
-    uintptr_t curRangeHi = rangePtr ? rangePtr->hi : 0;
-    bool curHasL2b = (__atomic_load_n(&g_l2b_sym_count, __ATOMIC_RELAXED) > 0u);
+    const bool curHasL2b = metaHit
+        ? ((cachedFlags & kTrampMetaFlagNoL2b) == 0u)
+        : (__atomic_load_n(&g_l2b_sym_count, __ATOMIC_RELAXED) > 0u);
 
     // Signals are NOT blocked (we did NOT enter via a signal handler) -> zero rt_sigprocmask syscalls!
     AsyncSigGuard sigGuard{0, true};
 
     ActiveCpuFrame activeFrame;
-    pushActiveCpu(&activeFrame, st->reg, &curPc, &st->nzcv, &cpu);
+    pushActiveCpu(&activeFrame, st->reg, &curPc, &st->nzcv, st->v, &st->fpsr, &st->fpcr);
     uint64_t* prevLiveSp = nullptr;
     const uint64_t* prevLiveRegs = nullptr;
     if (g_api && g_api->bind_live_cpu) {
         g_api->bind_live_cpu(&st->reg[31], st->reg, &prevLiveSp, &prevLiveRegs);
     }
 
+    bool neverL3 = metaHit && ((cachedFlags & kTrampMetaFlagNoL3) != 0u);
+
     // 1. Check L2-B Source-Compiled Wasm match (only on function-entry call trampolines)
     if (__builtin_expect(!isContinuation && curHasL2b, 0)) {
         uint32_t l2bSym = lookupL2bSym(curPc);
         if (l2bSym != kL2bSymNone) {
             b_memcpy(cpu.x, st->reg, sizeof(cpu.x));
+            b_memcpy(cpu.v, st->v, sizeof(cpu.v));
             cpu.sp = st->reg[31];
             cpu.pc = curPc;
             cpu.nzcv = st->nzcv;
             if (dispatchL2bFromCpu(l2bSym, cpu)) {
                 b_memcpy(st->reg, cpu.x, sizeof(cpu.x));
+                b_memcpy(st->v, cpu.v, sizeof(cpu.v));
                 st->reg[31] = cpu.sp;
                 st->nzcv = cpu.nzcv;
+                st->fpsr = cpu.fpsr;
+                st->fpcr = cpu.fpcr;
                 goto tramp_done;
             }
         }
     }
 
     // 2. Check L3 Hot-Function FORT Wasm DBT (only on function-entry call trampolines)
-    if (!isContinuation) {
+    if (!isContinuation && !neverL3) {
         int rpcSt = __atomic_load_n(&g_rpc_state, __ATOMIC_RELAXED);
         if (rpcSt == 0 || (rpcSt == 1 && g_fort_ready)) {
             b_memcpy(cpu.x, st->reg, sizeof(cpu.x));
+            b_memcpy(cpu.v, st->v, sizeof(cpu.v));
             cpu.sp = st->reg[31];
             cpu.pc = curPc;
             cpu.nzcv = st->nzcv;
-            int l3rc = dispatchL3FromCpu(cpu, rangePtr);
+            int l3rc = dispatchL3FromCpu(cpu, rangePtr, &neverL3);
             if (l3rc != 0) {
                 b_memcpy(st->reg, cpu.x, sizeof(cpu.x));
+                b_memcpy(st->v, cpu.v, sizeof(cpu.v));
                 st->reg[31] = cpu.sp;
                 st->nzcv = cpu.nzcv;
+                st->fpsr = cpu.fpsr;
+                st->fpcr = cpu.fpcr;
                 if (l3rc == 1) goto tramp_done;
                 // l3rc == 2: clean partial-progress side-exit -> continue from new curPc in MT-SB!
                 curPc = cpu.pc;
             }
+        } else if (rpcSt < 0) {
+            neverL3 = true;
         }
     }
 
     // 3. Phase 2 + 3: Execute in Pre-Signed ARM64 Assembly Fast Core + independent superblock_pack!
-    __atomic_fetch_add(&g_interp_calls_unsynced, 1ULL, __ATOMIC_RELAXED);
+    if (__builtin_expect(!metaHit || (metaCalls & 63u) == 1u, 0)) {
+        __atomic_fetch_add(&g_interp_calls_unsynced, metaHit ? 64ULL : 1ULL, __ATOMIC_RELAXED);
+    }
     {
+        const uint64_t stopPc = isContinuation ? 0ULL :
+                                ((isDirectCallsite || useRealNativeLr) ? st->native_lr : kTrampRetSentinel);
+        if (isContinuation && rangePtr && g_fort_ready) {
+            maybeMountAotForRange_impl(rangePtr);
+        }
+        uint32_t asmHasFlags = curHasL2b ? 1u : 0u;
+        if (metaHit) {
+            if ((cachedFlags & kTrampMetaFlagHasAot) != 0u && stopPc != kBsearchRetSentinel) {
+                asmHasFlags |= 2u;
+            }
+        } else if (stopPc != kBsearchRetSentinel && hasMountedAotInRange_impl(curRangeLo, curRangeHi)) {
+            asmHasFlags |= 2u;
+        }
+
         AsmExecCtx asmCtx{};
         asmCtx.reg = st->reg;
         asmCtx.curPc = curPc;
         asmCtx.nzcv = st->nzcv;
         asmCtx.cpu = &cpu;
-        asmCtx.vregs = &cpu.v[0][0];
+        asmCtx.vregs = &st->v[0][0];
         asmCtx.faultCur = &activeFrame.cursor;
         asmCtx.curRangeLo = curRangeLo;
         asmCtx.curRangeHi = curRangeHi;
-        const uint64_t stopPc = isContinuation ? 0ULL :
-                                ((isDirectCallsite || useRealNativeLr) ? st->native_lr : kTrampRetSentinel);
         asmCtx.stopSentinel = stopPc;
         asmCtx.sigGuard = &sigGuard;
         asmCtx.onBridgeStack = 1u;
-        if (isContinuation && rangePtr && g_fort_ready) {
-            maybeMountAotForRange_impl(rangePtr);
-        }
-        uint32_t asmHasFlags = curHasL2b ? 1u : 0u;
-        if (stopPc != kBsearchRetSentinel && hasMountedAotInRange_impl(curRangeLo, curRangeHi)) {
-            asmHasFlags |= 2u;
-        }
         asmCtx.hasL2b = asmHasFlags;
         asmCtx.branchTicks = 0x40000000u; // signals already unblocked on BridgeStack!
+
+        // Wave 4 Direct Musttail Fast-Entry: for cached non-AOT/leaf trampolines (e.g. JNI),
+        // jump straight into superblock_pack without svbox_asm_exec_run or retarget lookup!
+        if (__builtin_expect(metaHit && cachedPage != nullptr &&
+                             curPc >= cachedPage->pageVa && curPc < cachedPage->pageVa + 4096ULL, 1)) {
+            const IrInsn* entryIns = &cachedPage->insns[(curPc - cachedPage->pageVa) >> 2];
+            if (__builtin_expect(entryIns->asmOp == IR_EXT_SUPERBLOCK, 1)) {
+                asmCtx.pageBase = cachedPage->pageVa;
+                asmCtx.pageIr = cachedPage->insns;
+                activeFrame.cursor.pageBase = cachedPage->pageVa;
+                activeFrame.cursor.pageIr = cachedPage->insns;
+                activeFrame.cursor.curIns = entryIns;
+                int sbRc = svbox_hr_ext_superblock_dispatch(&asmCtx, entryIns);
+                activeFrame.cursor.curIns = nullptr;
+                curPc = asmCtx.curPc;
+                st->nzcv = static_cast<uint32_t>(asmCtx.nzcv);
+                if (__builtin_expect(sbRc == 0 && stopPc != 0ULL && curPc == stopPc, 1)) {
+                    goto tramp_done;
+                }
+                if (__builtin_expect(sbRc == 2, 0)) {
+                    goto tramp_done;
+                }
+            }
+        }
+
+        // Populate per-slot / direct-callsite fast cache on cold miss once confirmed non-L3
+        if (!metaHit && !isContinuation && rangePtr != nullptr && neverL3 && curEpoch != 0u &&
+            (metaPtr != nullptr || csPtr != nullptr)) {
+            IrPage* pg = getOrDecodeIrPage(entryPc, curRangeHi);
+            if (pg && __atomic_load_n(&g_tramp_cache_epoch, __ATOMIC_ACQUIRE) == curEpoch) {
+                uint32_t nf = kTrampMetaFlagNoL3;
+                if (!curHasL2b || lookupL2bSym(entryPc) == kL2bSymNone) nf |= kTrampMetaFlagNoL2b;
+                if ((asmHasFlags & 2u) != 0u) nf |= kTrampMetaFlagHasAot;
+                if (metaPtr != nullptr) {
+                    metaPtr->cached_lo = static_cast<uint64_t>(curRangeLo);
+                    metaPtr->cached_hi = static_cast<uint64_t>(curRangeHi);
+                    metaPtr->cached_flags = nf;
+                    __atomic_store_n(&metaPtr->fast_target, static_cast<void*>(pg), __ATOMIC_RELEASE);
+                    __atomic_store_n(&metaPtr->cached_epoch, curEpoch, __ATOMIC_RELEASE);
+                } else {
+                    __atomic_store_n(&csPtr->cached_epoch, 0u, __ATOMIC_RELEASE);
+                    csPtr->cached_lo = static_cast<uint64_t>(curRangeLo);
+                    csPtr->cached_hi = static_cast<uint64_t>(curRangeHi);
+                    csPtr->cached_flags = nf;
+                    __atomic_store_n(&csPtr->fast_target, static_cast<void*>(pg), __ATOMIC_RELEASE);
+                    __atomic_store_n(&csPtr->guest_pc, entryPc, __ATOMIC_RELEASE);
+                    __atomic_store_n(&csPtr->cached_epoch, curEpoch, __ATOMIC_RELEASE);
+                }
+            }
+        }
+
         for (;;) {
             asmCtx.curPc = curPc;
             asmCtx.layerAInsns = 0ULL;
@@ -3777,8 +3980,24 @@ void runGuestFromTrampoline(uint64_t slotOrPc, TrampSavedState* st) {
             }
             if (__builtin_expect(rc == kIrExitToNative, 1)) {
                 if (stopPc && curPc == stopPc) break;
-                const bool mustExitBr =
-                    (lookupNativeFast(static_cast<uintptr_t>(curPc)) == kNfMustExitBr);
+                const uint8_t exitNf = lookupNativeFast(static_cast<uintptr_t>(curPc));
+                if (exitNf >= kNfArenaMalloc && exitNf <= kNfArenaCppNew) {
+                    if (arenaExecLibcAlloc(exitNf, st->reg)) {
+                        curPc = st->reg[30];
+                        if (isTrampAddr(curPc)) {
+                            curPc = unwrapTrampAddr(curPc);
+                            st->reg[30] = curPc;
+                        }
+                        if (curPc == kTrampRetSentinel || (stopPc && curPc == stopPc)) break;
+                        if (!inUnsignedRanges(curPc, nullptr)) {
+                            // Tail-call returned directly to signed caller!
+                            st->exit_br_pc = curPc;
+                            break;
+                        }
+                        continue;
+                    }
+                }
+                const bool mustExitBr = (exitNf == kNfMustExitBr);
                 if (!isContinuation && !isDirectCallsite) {
                     if (curPc == kTrampRetSentinel) break;
                     if (mustExitBr) {
@@ -3786,8 +4005,8 @@ void runGuestFromTrampoline(uint64_t slotOrPc, TrampSavedState* st) {
                         st->exit_br_pc = curPc;
                         break;
                     }
-                    if (!hybridLinkerInterceptOutbound(static_cast<uintptr_t>(curPc), st->reg, cpu.v)) {
-                        svbox_bridge_call_native_fast(curPc, st->reg, cpu.v);
+                    if (!hybridLinkerInterceptOutbound(static_cast<uintptr_t>(curPc), st->reg, st->v)) {
+                        svbox_bridge_call_native_fast(curPc, st->reg, st->v);
                     }
                     curPc = st->reg[30];
                     if (curPc == kTrampRetSentinel || (stopPc && curPc == stopPc)) break;
@@ -3814,8 +4033,8 @@ void runGuestFromTrampoline(uint64_t slotOrPc, TrampSavedState* st) {
                             st->exit_br_pc = curPc;
                             break;
                         }
-                        if (!hybridLinkerInterceptOutbound(static_cast<uintptr_t>(curPc), st->reg, cpu.v, true)) {
-                            svbox_bridge_call_native_fast(curPc, st->reg, cpu.v);
+                        if (!hybridLinkerInterceptOutbound(static_cast<uintptr_t>(curPc), st->reg, st->v, true)) {
+                            svbox_bridge_call_native_fast(curPc, st->reg, st->v);
                         }
                         curPc = st->reg[30];
                         if (isTrampAddr(curPc)) curPc = unwrapTrampAddr(curPc);
@@ -3839,6 +4058,8 @@ void runGuestFromTrampoline(uint64_t slotOrPc, TrampSavedState* st) {
             }
             break;
         }
+        st->fpsr = cpu.fpsr;
+        st->fpcr = cpu.fpcr;
     }
 
 tramp_done:
@@ -3846,9 +4067,6 @@ tramp_done:
         g_api->bind_live_cpu(prevLiveSp, prevLiveRegs, nullptr, nullptr);
     }
     popActiveCpu(&activeFrame);
-    st->fpsr = cpu.fpsr;
-    st->fpcr = cpu.fpcr;
-    b_memcpy(st->v, cpu.v, sizeof(st->v));
 }
 } // namespace svbox_hr
 

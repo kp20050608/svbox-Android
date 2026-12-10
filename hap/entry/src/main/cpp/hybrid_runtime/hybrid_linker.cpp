@@ -5,6 +5,7 @@
 namespace svbox_hr {
 
 TrampMeta g_tramp_meta[kTrampPoolCount];
+uint32_t g_tramp_cache_epoch = 1u;
 
 namespace {
 
@@ -55,13 +56,16 @@ static SpecialNativeEntry g_special_addrs[kMaxSpecialAddrs];
 static uint32_t g_special_count = 0u;
 static HrLock g_special_lock{};
 
-// Signed dlsym/dlvsym GOT hook state
+// Signed dlsym/dlvsym + allocator safety GOT hook state
 using DlsymFn = void* (*)(void*, const char*);
 using DlvsymFn = void* (*)(void*, const char*, const char*);
 static DlsymFn g_orig_dlsym = nullptr;
 static DlvsymFn g_orig_dlvsym = nullptr;
 static volatile uint32_t g_dlsym_hooks_installed = 0u;
 static HrLock g_dlsym_hook_lock{};
+constexpr uint32_t kMaxAllocPatchedElfs = 256u;
+static uintptr_t g_alloc_patched_bases[kMaxAllocPatchedElfs];
+static uint32_t g_alloc_patched_count = 0u;
 
 static inline uint32_t hashPc64(uint64_t pc) {
     uint64_t h = (pc >> 2) * 0x9E3779B97F4A7C15ULL;
@@ -438,6 +442,112 @@ static void patchElfDlsymGot(uintptr_t base, uint32_t vmaCount) {
     scanRela(rela, relasz);
 }
 
+static bool isAllocPatchedBase(uintptr_t base) {
+    for (uint32_t i = 0; i < g_alloc_patched_count; ++i) {
+        if (g_alloc_patched_bases[i] == base) return true;
+    }
+    return false;
+}
+
+static void markAllocPatchedBase(uintptr_t base) {
+    if (g_alloc_patched_count < kMaxAllocPatchedElfs) {
+        g_alloc_patched_bases[g_alloc_patched_count++] = base;
+    }
+}
+
+// Patch GOT slots for free/realloc/malloc_usable_size in a signed non-libc ELF so that
+// any Arena-allocated buffer passed from unsigned .so -> signed .so (e.g. libc++_shared.so
+// destroying a std::string/vector) is cleanly freed/reallocated without crashing Scudo!
+static void patchElfAllocGot(uintptr_t base, uint32_t vmaCount,
+                             uintptr_t libcFree, uintptr_t libcRealloc, uintptr_t libcUsable) {
+    if (!libcFree && !libcRealloc && !libcUsable) return;
+    if (!hlAddrReadable(vmaCount, base, sizeof(Elf64_Ehdr))) return;
+    const auto* eh = reinterpret_cast<const Elf64_Ehdr*>(base);
+    if (eh->e_ident[0] != 0x7F || eh->e_ident[1] != 'E' ||
+        eh->e_ident[2] != 'L'  || eh->e_ident[3] != 'F' ||
+        eh->e_ident[4] != ELFCLASS64 || eh->e_phnum == 0 || eh->e_phnum > 64) {
+        return;
+    }
+    size_t phBytes = static_cast<size_t>(eh->e_phnum) * sizeof(Elf64_Phdr);
+    if (!hlAddrReadable(vmaCount, base + eh->e_phoff, phBytes)) return;
+    const auto* ph = reinterpret_cast<const Elf64_Phdr*>(base + eh->e_phoff);
+    uintptr_t minVaddr = ~uintptr_t(0);
+    uintptr_t dynVaddr = 0;
+    size_t dynSz = 0;
+    for (uint16_t i = 0; i < eh->e_phnum; ++i) {
+        if (ph[i].p_type == PT_LOAD && ph[i].p_vaddr < minVaddr) minVaddr = ph[i].p_vaddr;
+        if (ph[i].p_type == PT_DYNAMIC) { dynVaddr = ph[i].p_vaddr; dynSz = ph[i].p_memsz; }
+    }
+    if (!dynVaddr || minVaddr == ~uintptr_t(0)) return;
+    uintptr_t bias = base - (minVaddr & ~uintptr_t(4095));
+    uintptr_t dynAddr = bias + dynVaddr;
+    if (!hlAddrReadable(vmaCount, dynAddr, dynSz < 64 ? 64 : dynSz)) return;
+    const auto* dyn = reinterpret_cast<const Elf64_Dyn*>(dynAddr);
+
+    uintptr_t symtab = 0, strtab = 0, jmprel = 0, rela = 0;
+    size_t pltrelsz = 0, relasz = 0, strsz = 0;
+    for (int i = 0; i < 256 && dyn[i].d_tag != DT_NULL; ++i) {
+        switch (dyn[i].d_tag) {
+            case DT_SYMTAB:   symtab = dyn[i].d_un.d_ptr; break;
+            case DT_STRTAB:   strtab = dyn[i].d_un.d_ptr; break;
+            case DT_STRSZ:    strsz  = dyn[i].d_un.d_val; break;
+            case DT_JMPREL:   jmprel = dyn[i].d_un.d_ptr; break;
+            case DT_PLTRELSZ: pltrelsz = dyn[i].d_un.d_val; break;
+            case DT_RELA:     rela = dyn[i].d_un.d_ptr; break;
+            case DT_RELASZ:   relasz = dyn[i].d_un.d_val; break;
+            default: break;
+        }
+    }
+    if (!symtab || !strtab) return;
+    uintptr_t symAddr = (symtab < base) ? (bias + symtab) : symtab;
+    uintptr_t strAddr = (strtab < base) ? (bias + strtab) : strtab;
+    if (!hlAddrReadable(vmaCount, symAddr, sizeof(Elf64_Sym)) ||
+        !hlAddrReadable(vmaCount, strAddr, strsz ? strsz : 64u)) return;
+    const auto* syms = reinterpret_cast<const Elf64_Sym*>(symAddr);
+    const char* strs = reinterpret_cast<const char*>(strAddr);
+
+    auto scanRela = [&](uintptr_t tblOff, size_t tblBytes) {
+        if (!tblOff || tblBytes < sizeof(Elf64_Rela)) return;
+        uintptr_t tblAddr = (tblOff < base) ? (bias + tblOff) : tblOff;
+        if (!hlAddrReadable(vmaCount, tblAddr, tblBytes)) return;
+        const auto* rels = reinterpret_cast<const Elf64_Rela*>(tblAddr);
+        size_t n = tblBytes / sizeof(Elf64_Rela);
+        if (n > 65536u) n = 65536u;
+        for (size_t i = 0; i < n; ++i) {
+            uint32_t rtype = static_cast<uint32_t>(ELF64_R_TYPE(rels[i].r_info));
+            if (rtype != 1026u /* R_AARCH64_JUMP_SLOT */ &&
+                rtype != 1025u /* R_AARCH64_GLOB_DAT */) continue;
+            uint32_t symIdx = static_cast<uint32_t>(ELF64_R_SYM(rels[i].r_info));
+            if (symIdx == 0) continue;
+            if (!hlAddrReadable(vmaCount, symAddr + static_cast<size_t>(symIdx) * sizeof(Elf64_Sym), sizeof(Elf64_Sym))) continue;
+            uint32_t nameOff = syms[symIdx].st_name;
+            if (strsz && nameOff >= strsz) continue;
+            const char* name = strs + nameOff;
+            uintptr_t targetHook = 0u;
+            uintptr_t expectedOrig = 0u;
+            if (libcFree && b_streq(name, "free")) {
+                targetHook = reinterpret_cast<uintptr_t>(&svbox_hr_free_hook);
+                expectedOrig = libcFree;
+            } else if (libcRealloc && b_streq(name, "realloc")) {
+                targetHook = reinterpret_cast<uintptr_t>(&svbox_hr_realloc_hook);
+                expectedOrig = libcRealloc;
+            } else if (libcUsable && b_streq(name, "malloc_usable_size")) {
+                targetHook = reinterpret_cast<uintptr_t>(&svbox_hr_malloc_usable_size_hook);
+                expectedOrig = libcUsable;
+            } else {
+                continue;
+            }
+            uintptr_t gotSlotAddr = bias + rels[i].r_offset;
+            if (!hlAddrReadable(vmaCount, gotSlotAddr, sizeof(uintptr_t))) continue;
+            uintptr_t curVal = __atomic_load_n(reinterpret_cast<uintptr_t*>(gotSlotAddr), __ATOMIC_ACQUIRE);
+            if (curVal != expectedOrig) continue;
+            patchGotSlot(gotSlotAddr, targetHook, nullptr);
+        }
+    };
+    scanRela(jmprel, pltrelsz);
+    scanRela(rela, relasz);
+}
+
 static void installSignedDlsymHooksOnce() {
     if (__atomic_load_n(&g_dlsym_hooks_installed, __ATOMIC_ACQUIRE)) return;
     if (!g_api || !g_api->raw_syscall) return;
@@ -542,6 +652,65 @@ static void installSignedDlsymHooksOnce() {
 }
 
 } // namespace
+
+void hybridLinkerPatchLibCppAllocGot(uintptr_t base) {
+    if (!base || !g_api || !g_api->raw_syscall) return;
+    uintptr_t libcFree = arenaGetLibcFreeAddr();
+    uintptr_t libcRealloc = arenaGetLibcReallocAddr();
+    uintptr_t libcUsable = arenaGetLibcUsableSizeAddr();
+    if (!libcFree && !libcRealloc && !libcUsable) return;
+    lock_acquire(&g_dlsym_hook_lock);
+    if (isAllocPatchedBase(base)) {
+        lock_release(&g_dlsym_hook_lock);
+        return;
+    }
+    markAllocPatchedBase(base);
+    // Build VMA snapshot once for safe ELF reads inside libc++_shared.so
+    long fd = g_api->raw_syscall(__NR_openat, -100,
+                                 reinterpret_cast<long>("/proc/self/maps"), 0x80000, 0, 0, 0);
+    if (fd >= 0) {
+        uint32_t vmaCount = 0u;
+        size_t carry = 0u;
+        for (;;) {
+            long n = g_api->raw_syscall(__NR_read, fd, reinterpret_cast<long>(g_hl_maps_buf + carry),
+                                        static_cast<long>(sizeof(g_hl_maps_buf) - 1u - carry), 0, 0, 0);
+            if (n <= 0) break;
+            size_t total = carry + static_cast<size_t>(n);
+            size_t pos = 0u;
+            while (pos < total) {
+                size_t nl = pos;
+                while (nl < total && g_hl_maps_buf[nl] != '\n') ++nl;
+                if (nl == total) break;
+                g_hl_maps_buf[nl] = '\0';
+                const char* p = g_hl_maps_buf + pos;
+                uint64_t lo = 0, hi = 0, off = 0;
+                if (parseHexU64(p, lo) && *p++ == '-' && parseHexU64(p, hi)) {
+                    while (*p == ' ') ++p;
+                    uint8_t perms = 0;
+                    if (p[0] == 'r') perms |= 1u;
+                    if (p[1] == 'w') perms |= 2u;
+                    if (p[2] == 'x') perms |= 4u;
+                    while (*p && *p != ' ') ++p;
+                    while (*p == ' ') ++p;
+                    (void)parseHexU64(p, off);
+                    if (hi > lo && (perms & 1u) && vmaCount < kHlMaxVmas) {
+                        g_hl_vmas[vmaCount++] = {static_cast<uintptr_t>(lo), static_cast<uintptr_t>(hi), off, perms};
+                    }
+                }
+                pos = nl + 1u;
+            }
+            carry = total - pos;
+            if (carry > 0 && carry < sizeof(g_hl_maps_buf) / 2u) {
+                b_memcpy(g_hl_maps_buf, g_hl_maps_buf + pos, carry);
+            } else {
+                carry = 0u;
+            }
+        }
+        g_api->raw_syscall(__NR_close, fd, 0, 0, 0, 0, 0);
+        patchElfAllocGot(base, vmaCount, libcFree, libcRealloc, libcUsable);
+    }
+    lock_release(&g_dlsym_hook_lock);
+}
 
 // =========================================================================
 // Public Phase 1 API
@@ -711,11 +880,14 @@ void hybridLinkerOnUnsignedUnmapped(uintptr_t lo, uintptr_t hi) {
     g_eh_mod_count = w;
     lock_release(&g_eh_lock);
 
+    // Invalidate all cached TrampMeta page/range hints across threads
+    bumpTrampCacheEpoch();
     // Clear fast_target for any trampoline slots inside unmapped range
     uint32_t used = __atomic_load_n(&g_tramp_next, __ATOMIC_ACQUIRE);
     for (uint32_t s = 0; s < used; ++s) {
         uint64_t gpc = g_tramp_meta[s].guest_pc;
         if (gpc >= lo && gpc < hi) {
+            __atomic_store_n(&g_tramp_meta[s].cached_epoch, 0u, __ATOMIC_RELEASE);
             __atomic_store_n(&g_tramp_meta[s].fast_target, static_cast<void*>(nullptr), __ATOMIC_RELEASE);
         }
     }
@@ -820,6 +992,8 @@ bool hybridLinkerInterceptOutbound(uintptr_t targetPc, uint64_t* reg, uint8_t (*
         uint64_t dtorFn = reg[1];
         if (dtorFn && inUnsignedRanges(dtorFn, nullptr)) {
             reg[1] = reinterpret_cast<uint64_t>(allocTrampSlot(dtorFn));
+        } else if (dtorFn && dtorFn == arenaGetLibcFreeAddr()) {
+            reg[1] = reinterpret_cast<uint64_t>(&svbox_hr_free_hook);
         }
         svbox_bridge_call_native_fast(targetPc, reg, vregs);
         return true;

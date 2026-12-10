@@ -22,6 +22,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import patch_callsites
+import patch_svc_trampolines
 
 REPO = Path(__file__).resolve().parents[1]
 CALLSITE_PATCHES_PATH = REPO / "scripts/callsite_patches.json"
@@ -114,18 +115,31 @@ def main() -> None:
     def stage_blob(data: bytes) -> str:
         nonlocal patched_callsite_count
         orig_h = hashlib.sha256(data).hexdigest()[:16]
+        patched_any = False
         if orig_h in callsite_manifest:
             spec = callsite_manifest[orig_h]
             data = patch_callsites.patch_elf_bytes(data, spec)
+            patched_any = True
+            if orig_h not in orig_hash_aliases:
+                patched_callsite_count += 1
+                print(
+                    f"  [callsite-patch] {spec['name']}: {orig_h} "
+                    f"({len(spec['sites'])} sites, 0-WCM offline pre-sign)"
+                )
+        if orig_h in patch_svc_trampolines.SVC_PATCH_TARGETS:
+            tname = patch_svc_trampolines.SVC_PATCH_TARGETS[orig_h]
+            data, svc_cnt = patch_svc_trampolines.patch_svc_elf_bytes(data, tname)
+            patched_any = True
+            if orig_h not in orig_hash_aliases:
+                print(
+                    f"  [svc-patch] {tname}: {orig_h} "
+                    f"({svc_cnt} SVC sites, 0-WCM offline pre-sign)"
+                )
+        if patched_any:
             h = hashlib.sha256(data).hexdigest()[:16]
             so_name = f"libsva_{h}.so"
             if orig_h not in orig_hash_aliases:
                 orig_hash_aliases[orig_h] = so_name
-                patched_callsite_count += 1
-                print(
-                    f"  [callsite-patch] {spec['name']}: {orig_h} -> {h} "
-                    f"({len(spec['sites'])} sites, 0-WCM offline pre-sign)"
-                )
         else:
             h = orig_h
             so_name = f"libsva_{h}.so"

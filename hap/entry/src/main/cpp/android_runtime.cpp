@@ -4960,8 +4960,15 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
         memProps += "dalvik.vm.usejit=false\n";
         memProps += "dalvik.vm.usejitprofiles=true\n";
         memProps += "dalvik.vm.appimageformat=lz4\n";
+    } else {
+        // Native WCM mode: enable ART JIT + JIT profiles and speed AOT on install
+        // so freshly installed APKs immediately reach 100% native ARM64 speed without
+        // waiting for cloud profiles or background dexopt.
+        memProps += "dalvik.vm.usejit=true\n";
+        memProps += "dalvik.vm.usejitprofiles=true\n";
+        memProps += "dalvik.vm.appimageformat=lz4\n";
     }
-    const char* dexoptFilter = useSignedHspProps ? "verify" : "speed-profile";
+    const char* dexoptFilter = useSignedHspProps ? "verify" : "speed";
     memProps +=
         "dalvik.vm.madvise.artfile.size=33554432\n"
         "dalvik.vm.madvise.odexfile.size=16777216\n"

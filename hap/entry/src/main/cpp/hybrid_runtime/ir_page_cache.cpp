@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "hybrid_internal.h"
+#include "hybrid_linker.h"
 
 namespace svbox_hr {
 
@@ -46,6 +47,7 @@ void invalidateIrPages(uintptr_t lo, uintptr_t hi) {
         }
     }
     __atomic_fetch_add(&g_ir_epoch, 1u, __ATOMIC_RELEASE);
+    bumpTrampCacheEpoch();
     lock_release(&g_ir_lock);
     superblockPackInvalidateRange(lo, hi);
 }
@@ -629,6 +631,57 @@ static void decodeOneToIr(uint32_t raw, uint64_t pc, IrInsn& out) {
         if ((raw & 0xFFE0FC00u) == 0x6E208400u) { // SUB Vd.16B, Vn.16B, Vm.16B
             setIr(out, IR_SUB_16B, static_cast<uint8_t>(raw & 31u),
                   static_cast<uint8_t>(bits(raw, 9, 5)), static_cast<uint8_t>(bits(raw, 20, 16)));
+            return;
+        }
+        if ((raw & 0xFFE0FC00u) == 0x4EA08400u) { // ADD Vd.4S, Vn.4S, Vm.4S
+            setIr(out, IR_ADD_4S, static_cast<uint8_t>(raw & 31u),
+                  static_cast<uint8_t>(bits(raw, 9, 5)), static_cast<uint8_t>(bits(raw, 20, 16)));
+            return;
+        }
+        if ((raw & 0xFFFFFC00u) == 0x6E200800u) { // REV32 Vd.16B, Vn.16B
+            setIr(out, IR_REV32_16B, static_cast<uint8_t>(raw & 31u),
+                  static_cast<uint8_t>(bits(raw, 9, 5)));
+            return;
+        }
+        // 6. ARMv8 Hardware Crypto (SHA-256 & AES) — direct-threaded zero-fallback!
+        if ((raw & 0xFFE0FC00u) == 0x5E004000u) { // SHA256H Qd, Qn, Vm.4S
+            setIr(out, IR_SHA256H, static_cast<uint8_t>(raw & 31u),
+                  static_cast<uint8_t>(bits(raw, 9, 5)), static_cast<uint8_t>(bits(raw, 20, 16)));
+            return;
+        }
+        if ((raw & 0xFFE0FC00u) == 0x5E005000u) { // SHA256H2 Qd, Qn, Vm.4S
+            setIr(out, IR_SHA256H2, static_cast<uint8_t>(raw & 31u),
+                  static_cast<uint8_t>(bits(raw, 9, 5)), static_cast<uint8_t>(bits(raw, 20, 16)));
+            return;
+        }
+        if ((raw & 0xFFFFFC00u) == 0x5E282800u) { // SHA256SU0 Vd.4S, Vn.4S
+            setIr(out, IR_SHA256SU0, static_cast<uint8_t>(raw & 31u),
+                  static_cast<uint8_t>(bits(raw, 9, 5)));
+            return;
+        }
+        if ((raw & 0xFFE0FC00u) == 0x5E006000u) { // SHA256SU1 Vd.4S, Vn.4S, Vm.4S
+            setIr(out, IR_SHA256SU1, static_cast<uint8_t>(raw & 31u),
+                  static_cast<uint8_t>(bits(raw, 9, 5)), static_cast<uint8_t>(bits(raw, 20, 16)));
+            return;
+        }
+        if ((raw & 0xFFFFFC00u) == 0x4E284800u) { // AESE Vd.16B, Vn.16B
+            setIr(out, IR_AESE, static_cast<uint8_t>(raw & 31u),
+                  static_cast<uint8_t>(bits(raw, 9, 5)));
+            return;
+        }
+        if ((raw & 0xFFFFFC00u) == 0x4E285800u) { // AESD Vd.16B, Vn.16B
+            setIr(out, IR_AESD, static_cast<uint8_t>(raw & 31u),
+                  static_cast<uint8_t>(bits(raw, 9, 5)));
+            return;
+        }
+        if ((raw & 0xFFFFFC00u) == 0x4E286800u) { // AESMC Vd.16B, Vn.16B
+            setIr(out, IR_AESMC, static_cast<uint8_t>(raw & 31u),
+                  static_cast<uint8_t>(bits(raw, 9, 5)));
+            return;
+        }
+        if ((raw & 0xFFFFFC00u) == 0x4E287800u) { // AESIMC Vd.16B, Vn.16B
+            setIr(out, IR_AESIMC, static_cast<uint8_t>(raw & 31u),
+                  static_cast<uint8_t>(bits(raw, 9, 5)));
             return;
         }
         setIr(out, IR_FALLBACK);

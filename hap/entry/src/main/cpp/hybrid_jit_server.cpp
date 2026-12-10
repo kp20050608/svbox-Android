@@ -553,10 +553,27 @@ public:
     }
 
     // Background compiler isolate: ARM64 -> Wasm32 -> OH_JSVM TurboFan HIGH -> WasmDiskCache
+    static bool codeHasBackwardBranch(const uint8_t* code, size_t len) {
+        for (size_t off = 0; off + 4u <= len; off += 4u) {
+            uint32_t w = 0;
+            std::memcpy(&w, code + off, 4u);
+            if ((w & 0xFC000000u) == 0x14000000u) { // B imm26
+                if ((w & 0x02000000u) != 0u) return true;
+            } else if ((w & 0xFF000010u) == 0x54000000u || // B.cond imm19
+                       (w & 0x7E000000u) == 0x34000000u) { // CBZ/CBNZ imm19
+                if ((w & 0x00800000u) != 0u) return true;
+            } else if ((w & 0x7E000000u) == 0x36000000u) { // TBZ/TBNZ imm14
+                if ((w & 0x00040000u) != 0u) return true;
+            }
+        }
+        return false;
+    }
+
     bool compileL3Background(const CompileTask& task, L3CompileRegistry& reg, bool& diskCacheHit,
                              bool sharedMem0) {
         diskCacheHit = false;
-        if (!fortReady_ || task.code.size() < 4) {
+        if (!fortReady_ || task.code.size() < 4 ||
+            (task.code.size() < 96u && !codeHasBackwardBranch(task.code.data(), task.code.size()))) {
             std::lock_guard<std::mutex> lk(reg.mu);
             reg.entries[task.funcHash].state = L3CompileState::kUnsupported;
             return false;
@@ -914,9 +931,9 @@ public:
             return false;
         }
         // Tier up all defined functions in the chunk (imports = 3: slow_load, slow_store, dispatch_cross;
-        // helpers = 8: resolve, 6 libc, dispatch; user funcs = chunk.funcCount).
+        // helpers = 8: resolve, 6 libc, dispatch; user funcs = chunk.funcCount + chunk.extraFastLeafCount).
         const uint32_t firstDefined = 3u;
-        const uint32_t totalFuncs = firstDefined + 8u + chunk.funcCount;
+        const uint32_t totalFuncs = firstDefined + 8u + chunk.funcCount + chunk.extraFastLeafCount;
         for (uint32_t fi = firstDefined; fi < totalFuncs; ++fi) {
             api_.CompileWasmFunction(env_, mod, fi, JSVM_WASM_OPT_HIGH);
         }
@@ -2023,12 +2040,14 @@ void HybridJitServer::RunServerLoop(int listenFd, HybridJitConfig cfg, HybridJit
         std::condition_variable cv;
         std::deque<WorkItem> q;
         std::atomic<uint32_t> pending{0};
+        std::atomic<uint32_t> active{0};      // 1 while executing processWorkItem so 4T never stacks onto a busy worker!
         std::atomic<uint32_t> busyPreload{0}; // 1 while deserializing .wcache (~100-200ms) so live SPSC skips this worker
     };
     const uint32_t activeWorkerCount = fortOk ? kExecWorkerCount : 1u;
     WorkerQueue workerQueues[kExecWorkerCount];
     auto workerLoad = [&](uint32_t w) -> uint32_t {
         return workerQueues[w].pending.load(std::memory_order_acquire) +
+               workerQueues[w].active.load(std::memory_order_acquire) +
                (workerQueues[w].busyPreload.load(std::memory_order_acquire) ? 64u : 0u);
     };
     auto pickBestWorker = [&](uint32_t preferredWid) -> uint32_t {
@@ -2290,7 +2309,12 @@ void HybridJitServer::RunServerLoop(int listenFd, HybridJitConfig cfg, HybridJit
                     if (!aot_detail::loadDecryptedSnapshot(job.path, sha, execRelLo, codeBytes, funcRanges)) {
                         continue;
                     }
-                    if (!job.forceRecompile && sharedDiskCache.hasAotMeta(sha)) continue;
+                    if (!job.forceRecompile && sharedDiskCache.hasAotMeta(sha)) {
+                        bool nm = false;
+                        if (aotReg.findOrMount(sharedDiskCache, sha, nm) != nullptr) {
+                            continue;
+                        }
+                    }
                     aopts.hotFuncRelOffs = aot_detail::loadHotProfile(cfg.wasmCacheDir, sha);
                     HJ_LOGW("AOT SNAP START %{public}s: code=%{public}zu KiB ehFuncs=%{public}zu hotSeeds=%{public}zu",
                             bn.c_str(), codeBytes.size() / 1024u, funcRanges.size(), aopts.hotFuncRelOffs.size());
@@ -2303,8 +2327,9 @@ void HybridJitServer::RunServerLoop(int listenFd, HybridJitConfig cfg, HybridJit
                     std::string sha = arm64_jit::computeElfContentSha256(elf.data(), elf.size());
                     if (!job.forceRecompile && sharedDiskCache.hasAotMeta(sha)) {
                         bool nm = false;
-                        (void)aotReg.findOrMount(sharedDiskCache, sha, nm);
-                        continue;
+                        if (aotReg.findOrMount(sharedDiskCache, sha, nm) != nullptr) {
+                            continue;
+                        }
                     }
                     aopts.hotFuncRelOffs = aot_detail::loadHotProfile(cfg.wasmCacheDir, sha);
                     libRes = arm64_jit::compileElfToPicWasmChunks(elf.data(), elf.size(), aopts);
@@ -2883,11 +2908,11 @@ void HybridJitServer::RunServerLoop(int listenFd, HybridJitConfig cfg, HybridJit
                             // Exact ELF load base (handles LLD --rosegment where p_vaddr != p_offset)
                             uint64_t exactSoBase = (rLo >= lib->meta.execRangeLo)
                                                        ? (rLo - lib->meta.execRangeLo) : soBase;
-                            // Detect true loop/SIMD compute kernels (>=192B with backward branch or >=8 NEON/FP ops)
-                            // so inner-call MT-SB -> FORT Wasm AOT re-entry ONLY promotes net-positive kernels
-                            // and never creates an SPSC storm on short straight-line C++ glue/wrappers!
+                            // Detect true loop/SIMD compute kernels (>=48B with backward branch or >=192B with >=8 NEON/FP ops)
+                            // so inner-call MT-SB -> FORT Wasm AOT re-entry promotes tight loops (e.g. BLR/pointer-walk/C# foreach)
+                            // while short (<10us) loops auto-demote via runtime self-tuning and straight-line glue stays in MT-SB!
                             auto isComputeKernel = [&](uint32_t relOff, uint32_t byteSize) -> bool {
-                                if (byteSize < 192u) return false;
+                                if (byteSize < 48u) return false;
                                 uint64_t fVa = exactSoBase + relOff;
                                 if (fVa < rLo || fVa + byteSize > rHi) return byteSize >= 512u;
                                 const uint32_t* words = reinterpret_cast<const uint32_t*>(segPtr + (fVa - rLo));
@@ -2901,7 +2926,7 @@ void HybridJitServer::RunServerLoop(int listenFd, HybridJitConfig cfg, HybridJit
                                     if (((w & 0xFF000010u) == 0x54000000u || (w & 0x7E000000u) == 0x34000000u) &&
                                         (w & 0x00800000u) != 0u) return true;
                                     if ((w & 0x7E000000u) == 0x36000000u && (w & 0x00040000u) != 0u) return true;
-                                    if ((w & 0x0E000000u) == 0x0E000000u) {
+                                    if (byteSize >= 192u && (w & 0x0E000000u) == 0x0E000000u) {
                                         if (++simdCnt >= 8u) return true;
                                     }
                                 }
@@ -3082,6 +3107,7 @@ void HybridJitServer::RunServerLoop(int listenFd, HybridJitConfig cfg, HybridJit
                         if (!wq.q.empty()) {
                             item = std::move(wq.q.front());
                             wq.q.pop_front();
+                            wq.active.store(1u, std::memory_order_release);
                             wq.pending.fetch_sub(1u, std::memory_order_relaxed);
                             gotItem = true;
                         }
@@ -3104,6 +3130,7 @@ void HybridJitServer::RunServerLoop(int listenFd, HybridJitConfig cfg, HybridJit
                     if (isPreload) wq.busyPreload.store(1u, std::memory_order_release);
                     processWorkItem(workerEngine, item);
                     if (isPreload) wq.busyPreload.store(0u, std::memory_order_release);
+                    wq.active.store(0u, std::memory_order_release);
                 }
             });
         }
@@ -3399,6 +3426,7 @@ void HybridJitServer::RunServerLoop(int listenFd, HybridJitConfig cfg, HybridJit
             if (!primaryQ.q.empty()) {
                 item = std::move(primaryQ.q.front());
                 primaryQ.q.pop_front();
+                primaryQ.active.store(1u, std::memory_order_release);
                 primaryQ.pending.fetch_sub(1u, std::memory_order_relaxed);
                 gotPrimary = true;
             }
@@ -3494,9 +3522,11 @@ void HybridJitServer::RunServerLoop(int listenFd, HybridJitConfig cfg, HybridJit
             if (isPreload) primaryQ.busyPreload.store(1u, std::memory_order_release);
             processWorkItem(primaryEngine, item);
             if (isPreload) primaryQ.busyPreload.store(0u, std::memory_order_release);
+            primaryQ.active.store(0u, std::memory_order_release);
         }
 #else
         processWorkItem(item);
+        primaryQ.active.store(0u, std::memory_order_release);
 #endif
     }
 

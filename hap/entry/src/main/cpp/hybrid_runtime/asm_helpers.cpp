@@ -16,6 +16,7 @@ extern "C" void svbox_hr_asm_unblock_sigs(AsmExecCtx* ctx) {
 extern "C" int svbox_hr_asm_retarget(AsmExecCtx* ctx) {
     uint64_t* reg = ctx->reg;
     auto& cpu = *reinterpret_cast<arm64_jit::Arm64CpuState*>(ctx->cpu);
+    auto* vregs16 = reinterpret_cast<uint8_t (*)[16]>(ctx->vregs);
     auto& sigGuard = *reinterpret_cast<AsyncSigGuard*>(ctx->sigGuard);
     const bool onBridgeStack = (ctx->onBridgeStack != 0u);
     const uint64_t stopSentinel = ctx->stopSentinel;
@@ -24,6 +25,7 @@ extern "C" int svbox_hr_asm_retarget(AsmExecCtx* ctx) {
 
     for (;;) {
         uint64_t curPc = ctx->curPc;
+        bool skipInnerAotCheck = false;
         if (__builtin_expect(stopSentinel && curPc == stopSentinel, 0)) {
             ctx->exitCode = kIrStopSentinel;
             return 1;
@@ -34,6 +36,29 @@ extern "C" int svbox_hr_asm_retarget(AsmExecCtx* ctx) {
             ctx->curPc = curPc;
         }
         if (__builtin_expect(curPc < ctx->curRangeLo || curPc >= ctx->curRangeHi, 0)) {
+            // Ultra-fast lock-free path for pure in-bridge libc (memcpy/memset/strlen) & 4 GiB Arena
+            // allocators (malloc/calloc/realloc/free): when LR is right inside the caller's current
+            // unsigned range [curRangeLo, curRangeHi) (99.9% of calls), skip BOTH svbox find_range()
+            // locks and path scans! Pure leaf ops run on the bridge stack (zero SP switch, zero ART).
+            if (__builtin_expect(stopSentinel != kBsearchRetSentinel &&
+                                 reg[30] >= ctx->curRangeLo && reg[30] < ctx->curRangeHi, 1)) {
+                uint8_t nfFast = lookupNativeFast(static_cast<uintptr_t>(curPc));
+                if (nfFast >= kNfMemcpy && nfFast <= kNfStrncpy) {
+                    execInBridgeLibc(nfFast, reg);
+                    curPc = reg[30];
+                    ctx->curPc = curPc;
+                    skipInnerAotCheck = true;
+                    goto resume_in_range;
+                }
+                if (nfFast >= kNfArenaMalloc && nfFast <= kNfArenaCppNew) {
+                    if (arenaExecLibcAlloc(nfFast, reg)) {
+                        curPc = reg[30];
+                        ctx->curPc = curPc;
+                        skipInnerAotCheck = true;
+                        goto resume_in_range;
+                    }
+                }
+            }
             hybrid_exec_range nr;
             if (!g_api || !g_api->find_range || !g_api->find_range(static_cast<uintptr_t>(curPc), &nr)) {
                 // CRITICAL SAFETY GUARD: if we entered via SIGSEGV (onBridgeStack==0) AND the
@@ -64,27 +89,40 @@ extern "C" int svbox_hr_asm_retarget(AsmExecCtx* ctx) {
                             ctx->curPc = reg[30];
                             continue;
                         }
+                        if (nf >= kNfArenaMalloc && nf <= kNfArenaCppNew) {
+                            if (arenaExecLibcAlloc(nf, reg)) {
+                                ctx->curPc = reg[30];
+                                continue;
+                            }
+                            // Arena inactive/full or Scudo-owned pointer: fall back to real native fn
+                            if (nf != kNfArenaCppNew || onBridgeStack) {
+                                sigGuard.ensureUnblocked();
+                                svbox_bridge_call_native_fast(curPc, reg, vregs16);
+                                ctx->curPc = reg[30];
+                                continue;
+                            }
+                        }
                         if (nf == kNfSpecial) {
                             sigGuard.ensureUnblocked();
-                            if (hybridLinkerInterceptOutbound(static_cast<uintptr_t>(curPc), reg, cpu.v, onBridgeStack)) {
+                            if (hybridLinkerInterceptOutbound(static_cast<uintptr_t>(curPc), reg, vregs16, onBridgeStack)) {
                                 ctx->curPc = reg[30];
                                 continue;
                             }
                         } else if (nf == kNfCallLibart) {
                             sigGuard.ensureUnblocked();
-                            if (hybridLinkerInterceptOutbound(static_cast<uintptr_t>(curPc), reg, cpu.v, onBridgeStack)) {
+                            if (hybridLinkerInterceptOutbound(static_cast<uintptr_t>(curPc), reg, vregs16, onBridgeStack)) {
                                 ctx->curPc = reg[30];
                                 continue;
                             }
                             if (onBridgeStack) {
-                                svbox_bridge_call_native_fast(curPc, reg, cpu.v);
+                                svbox_bridge_call_native_fast(curPc, reg, vregs16);
                                 ctx->curPc = reg[30];
                                 continue;
                             }
                         } else if (nf == kNfCallReentrant) {
                             if (onBridgeStack) {
                                 sigGuard.ensureUnblocked();
-                                svbox_bridge_call_native_fast(curPc, reg, cpu.v);
+                                svbox_bridge_call_native_fast(curPc, reg, vregs16);
                                 ctx->curPc = reg[30];
                                 continue;
                             }
@@ -137,9 +175,9 @@ extern "C" int svbox_hr_asm_retarget(AsmExecCtx* ctx) {
                         } else if (nf == kNfCallNoSpill || nf == kNfCallSpill2) {
                             sigGuard.ensureUnblocked();
                             if (nf == kNfCallSpill2) {
-                                svbox_bridge_call_native_fast_spill2(curPc, reg, cpu.v);
+                                svbox_bridge_call_native_fast_spill2(curPc, reg, vregs16);
                             } else {
-                                svbox_bridge_call_native_fast(curPc, reg, cpu.v);
+                                svbox_bridge_call_native_fast(curPc, reg, vregs16);
                             }
                             ctx->curPc = reg[30];
                             continue;
@@ -167,11 +205,13 @@ extern "C" int svbox_hr_asm_retarget(AsmExecCtx* ctx) {
             if (innerL2b != kL2bSymNone) {
                 sigGuard.ensureUnblocked();
                 b_memcpy(cpu.x, reg, sizeof(cpu.x));
+                if (ctx->vregs != &cpu.v[0][0]) b_memcpy(cpu.v, ctx->vregs, sizeof(cpu.v));
                 cpu.sp = reg[31];
                 cpu.pc = curPc;
                 cpu.nzcv = static_cast<uint32_t>(ctx->nzcv);
                 if (dispatchL2bFromCpu(innerL2b, cpu)) {
                     b_memcpy(reg, cpu.x, sizeof(cpu.x));
+                    if (ctx->vregs != &cpu.v[0][0]) b_memcpy(ctx->vregs, cpu.v, sizeof(cpu.v));
                     reg[31] = cpu.sp;
                     ctx->curPc = cpu.pc;
                     ctx->nzcv = cpu.nzcv;
@@ -181,11 +221,13 @@ extern "C" int svbox_hr_asm_retarget(AsmExecCtx* ctx) {
         }
 
         // Phase 4/5: Inner-call FORT Wasm AOT re-entry from MT-SB / BL / BLR!
-        if (__builtin_expect((ctx->hasL2b & 2u) != 0u && curPc != lastAotSideExitPc && innerAotBudget > 0u, 0)) {
+        if (__builtin_expect(!skipInnerAotCheck && (ctx->hasL2b & 2u) != 0u && curPc != lastAotSideExitPc && innerAotBudget > 0u, 0)) {
             uint64_t nextPc = curPc;
             uint64_t nextNzcv = ctx->nzcv;
+            if (ctx->vregs != &cpu.v[0][0]) b_memcpy(cpu.v, ctx->vregs, sizeof(cpu.v));
             int aotRc = dispatchMountedAotInner(reg, nextPc, nextNzcv, cpu, sigGuard);
             if (aotRc != 0) {
+                if (ctx->vregs != &cpu.v[0][0]) b_memcpy(ctx->vregs, cpu.v, sizeof(cpu.v));
                 ctx->curPc = nextPc;
                 ctx->nzcv = nextNzcv;
                 if (aotRc == 1) {
@@ -198,10 +240,17 @@ extern "C" int svbox_hr_asm_retarget(AsmExecCtx* ctx) {
             }
         }
 
+    resume_in_range:
+        if (__builtin_expect(skipInnerAotCheck && ctx->pageIr != nullptr &&
+                             curPc >= ctx->pageBase && curPc < ctx->pageBase + 4096ULL, 1)) {
+            return 0; // Same IR page after in-bridge libc/Arena call: zero-overhead resume!
+        }
+
         IrPage* p = getOrDecodeIrPage(curPc, ctx->curRangeHi);
         if (__builtin_expect(!p, 0)) {
             // Pool exhausted fallback: execute 1 instruction via stepArm64Insn
             b_memcpy(cpu.x, reg, sizeof(cpu.x));
+            if (ctx->vregs != &cpu.v[0][0]) b_memcpy(cpu.v, ctx->vregs, sizeof(cpu.v));
             cpu.sp = reg[31];
             cpu.pc = curPc;
             cpu.nzcv = static_cast<uint32_t>(ctx->nzcv);
@@ -210,6 +259,7 @@ extern "C" int svbox_hr_asm_retarget(AsmExecCtx* ctx) {
                 return 1;
             }
             b_memcpy(reg, cpu.x, sizeof(cpu.x));
+            if (ctx->vregs != &cpu.v[0][0]) b_memcpy(ctx->vregs, cpu.v, sizeof(cpu.v));
             reg[31] = cpu.sp;
             ctx->curPc = cpu.pc;
             ctx->nzcv = cpu.nzcv;
@@ -231,6 +281,7 @@ extern "C" int svbox_hr_asm_fallback(AsmExecCtx* ctx) {
         profRecordFallback(*reinterpret_cast<const uint32_t*>(ctx->curPc), ctx->curPc);
     }
     b_memcpy(cpu.x, reg, sizeof(cpu.x));
+    if (ctx->vregs != &cpu.v[0][0]) b_memcpy(cpu.v, ctx->vregs, sizeof(cpu.v));
     cpu.sp = reg[31];
     cpu.pc = ctx->curPc;
     cpu.nzcv = static_cast<uint32_t>(ctx->nzcv);
@@ -239,6 +290,7 @@ extern "C" int svbox_hr_asm_fallback(AsmExecCtx* ctx) {
         return 2; // exit with UNSUP_INSN
     }
     b_memcpy(reg, cpu.x, sizeof(cpu.x));
+    if (ctx->vregs != &cpu.v[0][0]) b_memcpy(ctx->vregs, cpu.v, sizeof(cpu.v));
     reg[31] = cpu.sp;
     ctx->curPc = cpu.pc;
     ctx->nzcv = cpu.nzcv;
@@ -246,6 +298,28 @@ extern "C" int svbox_hr_asm_fallback(AsmExecCtx* ctx) {
         return 0; // fast same-page resume
     }
     return 1; // slow retarget
+}
+
+uint8_t svboxHrResolveFastNative(uint64_t targetPc) {
+    if (!targetPc) return 0u;
+    uint8_t nf = lookupNativeFast(static_cast<uintptr_t>(targetPc));
+    if (nf == kNfArenaMalloc) return 1u;
+    if (nf == kNfArenaFree)   return 2u;
+    return 0u;
+}
+
+int svboxHrFastNativeCall(uint64_t targetPc, uint64_t* reg, uint8_t* vregs) {
+    (void)vregs;
+    uint8_t nf = lookupNativeFast(static_cast<uintptr_t>(targetPc));
+    if (nf == kNfNone) return 0;
+    if (nf >= kNfMemcpy && nf <= kNfStrncpy) {
+        execInBridgeLibc(nf, reg);
+        return 1;
+    }
+    if (nf >= kNfArenaMalloc && nf <= kNfArenaCppNew) {
+        return arenaExecLibcAlloc(nf, reg) ? 1 : 0;
+    }
+    return 0;
 }
 
 } // namespace svbox_hr

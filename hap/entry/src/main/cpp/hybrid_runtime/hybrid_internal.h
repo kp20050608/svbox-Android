@@ -349,13 +349,37 @@ enum NativeFastKind : uint8_t {
     kNfCallLibart = 19, // libart.so JNI calls (fast-call on re-entrant BridgeStack + RegisterNatives detection)
     kNfCallReentrant = 20, // Signed system libs that may invoke unsigned callbacks or trigger SIGSEGV (BridgeStack-only!)
     kNfMustExitBr = 21, // Non-local stack jumps / process clones (setjmp/longjmp/fork/unwind): MUST exit via BR with authentic guest LR!
+    // 4 GiB Shared-Arena Allocator fast-paths (zero Scudo 0x10_... out-of-arena escape!)
+    kNfArenaMalloc = 22,
+    kNfArenaFree = 23,
+    kNfArenaCalloc = 24,
+    kNfArenaRealloc = 25,
+    kNfArenaPosixMemalign = 26,
+    kNfArenaMemalign = 27,      // aligned_alloc / memalign
+    kNfArenaUsableSize = 28,
+    kNfArenaCppNew = 29,        // libc++_shared.so operator new (_Znwm / _Znam)
 };
 
 uint8_t lookupNativeFast(uintptr_t targetPc);
+void ensureLibcFastResolved();
+void refreshLibcFastTable();
 uintptr_t getLibcSyscallAddr();
 void execInBridgeLibc(uint8_t kind, uint64_t* reg);
 bool isUnsignedPureLeaf(uint64_t fnPc, const hybrid_exec_range& rng);
 bool isAddrInLibart(uintptr_t addr);
+
+// 4 GiB Shared-Arena Allocator (arena_alloc.cpp)
+void arenaRegisterLibcFn(const char* name, uintptr_t addr);
+uintptr_t arenaGetLibcFreeAddr();
+uintptr_t arenaGetLibcReallocAddr();
+uintptr_t arenaGetLibcUsableSizeAddr();
+bool arenaOwnsPtr(const void* p);
+bool arenaExecLibcAlloc(uint8_t kind, uint64_t* reg);
+void arenaGetStats(uint64_t* allocsOut, uint64_t* freesOut, uint64_t* mappedBytesOut);
+void hybridLinkerPatchLibCppAllocGot(uintptr_t base);
+extern "C" void svbox_hr_free_hook(void* p);
+extern "C" void* svbox_hr_realloc_hook(void* p, size_t newSz);
+extern "C" size_t svbox_hr_malloc_usable_size_hook(const void* p);
 
 static inline bool hrStrContains(const char* haystack, const char* needle) {
     if (!haystack || !needle || !needle[0]) return false;
@@ -616,6 +640,17 @@ enum IrOp : uint8_t {
     IR_SUB_16B,
     // Independent superblock_pack (libsvbox_superblocks.so) escape slot
     IR_EXT_SUPERBLOCK,
+    // Direct-threaded ARMv8 Crypto (SHA-256 / AES) & NEON 4S/REV32 fast ops (zero C++ fallback!)
+    IR_ADD_4S,
+    IR_REV32_16B,
+    IR_SHA256H,
+    IR_SHA256H2,
+    IR_SHA256SU0,
+    IR_SHA256SU1,
+    IR_AESE,
+    IR_AESD,
+    IR_AESMC,
+    IR_AESIMC,
     IR_OP_COUNT
 };
 
@@ -689,6 +724,10 @@ extern "C" int svbox_hr_asm_retarget(AsmExecCtx* ctx);
 extern "C" int svbox_hr_asm_fallback(AsmExecCtx* ctx);
 extern "C" void svbox_hr_asm_unblock_sigs(AsmExecCtx* ctx);
 extern "C" int svbox_hr_ext_superblock_dispatch(AsmExecCtx* ctx, const IrInsn* ins);
+int svboxHrFastNativeCall(uint64_t targetPc, uint64_t* reg, uint8_t* vregs);
+uint8_t svboxHrResolveFastNative(uint64_t targetPc);
+int arenaFastMallocReg(uint64_t* reg);
+int arenaFastFreeReg(uint64_t* reg);
 
 // Independent superblock_pack loader & ABI bridge (superblock_loader.cpp)
 bool superblockPackEnsureLoaded();

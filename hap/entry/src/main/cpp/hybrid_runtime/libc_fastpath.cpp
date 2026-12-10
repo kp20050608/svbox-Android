@@ -136,6 +136,15 @@ static uint8_t classifyLibcSymbol(const char* name) {
     if (nfStrEq(name, "strncpy")) return kNfStrncpy;
     if (nfStrEq(name, "bsearch")) return kNfBsearch;
 
+    // 1b. 4 GiB Shared-Arena Allocator fast-paths (keep unsigned .so C/C++ heap inside mem0!)
+    if (nfStrEq(name, "malloc")) return kNfArenaMalloc;
+    if (nfStrEq(name, "free")) return kNfArenaFree;
+    if (nfStrEq(name, "calloc")) return kNfArenaCalloc;
+    if (nfStrEq(name, "realloc")) return kNfArenaRealloc;
+    if (nfStrEq(name, "posix_memalign")) return kNfArenaPosixMemalign;
+    if (nfStrEq(name, "aligned_alloc") || nfStrEq(name, "memalign")) return kNfArenaMemalign;
+    if (nfStrEq(name, "malloc_usable_size")) return kNfArenaUsableSize;
+
     // 2. Special callback-wrapping native APIs (automatically wrap unsigned fnPtr in tramp_pool!)
     if (nfStrEq(name, "pthread_create") || nfStrEq(name, "pthread_once") ||
         nfStrEq(name, "pthread_key_create") || nfStrEq(name, "__cxa_atexit") ||
@@ -209,10 +218,7 @@ static uint8_t classifyLibcSymbol(const char* name) {
     }
 
     // 5. Proven-safe non-reentrant libc.so fast-path functions (safe on both SIGSEGV & BridgeStack)
-    if (nfStrEq(name, "malloc") || nfStrEq(name, "free") || nfStrEq(name, "calloc") ||
-        nfStrEq(name, "realloc") || nfStrEq(name, "posix_memalign") || nfStrEq(name, "memalign") ||
-        nfStrEq(name, "malloc_usable_size") ||
-        nfStrEq(name, "pthread_mutex_unlock") || nfStrEq(name, "pthread_mutex_trylock") ||
+    if (nfStrEq(name, "pthread_mutex_unlock") || nfStrEq(name, "pthread_mutex_trylock") ||
         nfStrEq(name, "pthread_mutex_init") || nfStrEq(name, "pthread_mutex_destroy") ||
         nfStrEq(name, "pthread_rwlock_unlock") ||
         nfStrEq(name, "pthread_cond_signal") || nfStrEq(name, "pthread_cond_broadcast") ||
@@ -391,6 +397,7 @@ static __attribute__((noinline)) void resolveNativeFastTableLocked() {
     g_api->raw_syscall(__NR_close, fd, 0, 0, 0, 0, 0);
 
     // Inspect each r-xp VMA and locate its preceding off==0 ELF header segment
+    uintptr_t pendingLibCppBase = 0u;
     for (uint32_t i = 0; i < vmaCount; ++i) {
         if (!(g_nf_vmas[i].perms & 4u)) continue; // need r-x
         uintptr_t rxLo = g_nf_vmas[i].lo;
@@ -465,11 +472,15 @@ static __attribute__((noinline)) void resolveNativeFastTableLocked() {
         const char* soname = reinterpret_cast<const char*>(strtab + static_cast<uintptr_t>(sonameOff));
 
         uint8_t wholeKind = classifyWholeLibrarySoname(soname);
+        const bool isLibCpp = nfStrEq(soname, "libc++_shared.so");
         if (wholeKind != kNfNone) {
             nfAddSafeRange(rxLo, rxHi, wholeKind);
-            continue;
+            if (!isLibCpp) continue;
         }
-        if (!nfStrEq(soname, "libc.so") || !symtab) continue;
+        if ((!nfStrEq(soname, "libc.so") && !isLibCpp) || !symtab) continue;
+        if (isLibCpp) {
+            pendingLibCppBase = elfBase;
+        }
 
         // Determine symbol count from DT_HASH or DT_GNU_HASH
         uint32_t nsyms = 0u;
@@ -513,10 +524,24 @@ static __attribute__((noinline)) void resolveNativeFastTableLocked() {
             uintptr_t saddr = bias + static_cast<uintptr_t>(syms[s].st_value);
             if (saddr < rxLo || saddr >= rxHi) continue;
             const char* sname = reinterpret_cast<const char*>(strtab + syms[s].st_name);
+            if (isLibCpp) {
+                if (nfStrEq(sname, "_Znwm") || nfStrEq(sname, "_Znam") ||
+                    nfStrEq(sname, "_ZnwmRKSt9nothrow_t") || nfStrEq(sname, "_ZnamRKSt9nothrow_t")) {
+                    nfInsert(saddr, kNfArenaCppNew);
+                } else if (nfStrEq(sname, "_ZdlPv") || nfStrEq(sname, "_ZdaPv") ||
+                           nfStrEq(sname, "_ZdlPvm") || nfStrEq(sname, "_ZdaPvm") ||
+                           nfStrEq(sname, "_ZdlPvRKSt9nothrow_t") || nfStrEq(sname, "_ZdaPvRKSt9nothrow_t")) {
+                    nfInsert(saddr, kNfArenaFree);
+                }
+                continue;
+            }
             if (nfStrEq(sname, "syscall")) {
                 __atomic_store_n(&g_libc_syscall_addr, saddr, __ATOMIC_RELEASE);
             }
             uint8_t kind = classifyLibcSymbol(sname);
+            if (kind >= kNfArenaMalloc && kind <= kNfArenaUsableSize && stype != kSttGnuIfunc) {
+                arenaRegisterLibcFn(sname, saddr);
+            }
             if (stype == kSttGnuIfunc) {
                 if (kind != kNfNone) {
                     nfInsertIfuncTargets(saddr, rxLo, rxHi, kind);
@@ -529,6 +554,9 @@ static __attribute__((noinline)) void resolveNativeFastTableLocked() {
             }
         }
     }
+    if (pendingLibCppBase) {
+        hybridLinkerPatchLibCppAllocGot(pendingLibCppBase);
+    }
 }
 
 static inline void ensureNativeFastResolved() {
@@ -538,6 +566,17 @@ static inline void ensureNativeFastResolved() {
         resolveNativeFastTableLocked();
         __atomic_store_n(&g_nf_state, 1u, __ATOMIC_RELEASE);
     }
+    lock_release(&g_nf_lock);
+}
+
+void ensureLibcFastResolved() {
+    ensureNativeFastResolved();
+}
+
+void refreshLibcFastTable() {
+    lock_acquire(&g_nf_lock);
+    resolveNativeFastTableLocked();
+    __atomic_store_n(&g_nf_state, 1u, __ATOMIC_RELEASE);
     lock_release(&g_nf_lock);
 }
 

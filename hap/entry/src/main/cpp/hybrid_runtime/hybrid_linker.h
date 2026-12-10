@@ -19,12 +19,26 @@ constexpr uint64_t kTrampRetSentinel = 0x0000003F50000008ULL;
 
 constexpr uint32_t kTrampFlagContinuation = 0x80000000u;
 
+constexpr uint32_t kTrampMetaFlagNoL3   = 1u << 0;
+constexpr uint32_t kTrampMetaFlagNoL2b  = 1u << 1;
+constexpr uint32_t kTrampMetaFlagHasAot = 1u << 2;
+
 struct TrampMeta {
-    uint64_t guest_pc;     // Target unsigned ARM64 function / continuation address
-    void*    fast_target;  // Atomic dispatch override (Phase 4 Wasm JIT ready -> non-null)
-    uint32_t call_count;   // Function-level hotness counter
-    uint32_t eh_size;      // Exact function byte size from PT_GNU_EH_FRAME | kTrampFlagContinuation
+    uint64_t guest_pc;      // Target unsigned ARM64 function / continuation address
+    void*    fast_target;   // Cached IrPage* for direct fast-entry (cleared on epoch bump)
+    uint64_t cached_lo;     // Cached unsigned range [lo, hi)
+    uint64_t cached_hi;
+    uint32_t call_count;    // Function-level hotness counter
+    uint32_t eh_size;       // Exact function byte size from PT_GNU_EH_FRAME | kTrampFlagContinuation
+    uint32_t cached_epoch;  // Valid when == g_tramp_cache_epoch (!= 0)
+    uint32_t cached_flags;  // kTrampMetaFlag* bitmask
 };
+
+extern uint32_t g_tramp_cache_epoch;
+inline void bumpTrampCacheEpoch() {
+    uint32_t nxt = __atomic_fetch_add(&g_tramp_cache_epoch, 1u, __ATOMIC_RELEASE) + 1u;
+    if (nxt == 0u) __atomic_fetch_add(&g_tramp_cache_epoch, 1u, __ATOMIC_RELEASE);
+}
 
 struct ThreadBridgeStack {
     uint64_t tpidr;

@@ -109,6 +109,10 @@ static void populateHostApi(SvboxSbHostApiV1& api) {
     o.op_b                   = IR_B;
     o.op_bl                  = IR_BL;
     o.op_ret                 = IR_RET;
+    api.fast_native_call     = svboxHrFastNativeCall;
+    api.resolve_fast_native  = svboxHrResolveFastNative;
+    api.fast_arena_malloc    = arenaFastMallocReg;
+    api.fast_arena_free      = arenaFastFreeReg;
 }
 
 static const SvboxSuperblockPackV1* tryLoadPieElf(const char* path) {
@@ -279,6 +283,11 @@ bool superblockPackEnsureLoaded() {
 void superblockPackOptimizePage(IrInsn* insns, uint32_t count,
                                 uint64_t pageVa, uint64_t rangeLo, uint64_t rangeHi) {
     if (!superblockPackEnsureLoaded() || !g_sb_pack || !g_sb_pack->optimize_page) return;
+    hybrid_exec_range rng;
+    if (inUnsignedRanges(pageVa, &rng)) {
+        rangeLo = static_cast<uint64_t>(rng.lo);
+        rangeHi = static_cast<uint64_t>(rng.hi);
+    }
     g_sb_pack->optimize_page(reinterpret_cast<SvboxSbIrInsn*>(insns), count,
                              pageVa, rangeLo, rangeHi);
 }
