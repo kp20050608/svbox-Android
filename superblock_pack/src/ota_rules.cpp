@@ -71,7 +71,7 @@ static void resetDefaultsLocked() {
     }
     g_tuning.enable_musttail  = 1u;
     g_tuning.enable_loops     = 1u;
-    g_tuning.max_chain_blocks = 256u;
+    g_tuning.max_chain_blocks = 2048u;
     g_tuning.min_block_insns  = 3u;
     g_stats.ota_pack_version  = 0u;
     g_stats.ota_rules_loaded  = g_deny_count;

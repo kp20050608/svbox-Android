@@ -92,16 +92,28 @@ struct WasmBuf {
     void storeMem1I64(uint32_t off) { u8(0x37); u8(0x43); u8(0x01); u32(off); }
     void loadMem1I32(uint32_t off)  { u8(0x28); u8(0x42); u8(0x01); u32(off); }
     void storeMem1I32(uint32_t off) { u8(0x36); u8(0x42); u8(0x01); u32(off); }
+    void loadMem1F32(uint32_t off)  { u8(0x2A); u8(0x42); u8(0x01); u32(off); }
     void loadMem1V128(uint32_t off) { u8(0xFD); u32(0x00); u8(0x44); u8(0x01); u32(off); }
     void storeMem1V128(uint32_t off){ u8(0xFD); u32(0x0B); u8(0x44); u8(0x01); u32(off); }
 
+    // Memory 2 (Static flat direct-mapped BLR hash table, memidx=2)
+    void loadMem2I64(uint32_t off)  { u8(0x29); u8(0x43); u8(0x02); u32(off); }
+
     // Memory 0 (4 GiB shared guest arena, memidx=0)
-    void loadMem0V128()  { u8(0xFD); u32(0x00); u8(0x00); u8(0x00); }
-    void storeMem0V128() { u8(0xFD); u32(0x0B); u8(0x00); u8(0x00); }
+    void loadMem0V128()              { u8(0xFD); u32(0x00); u8(0x00); u8(0x00); }
+    void storeMem0V128()             { u8(0xFD); u32(0x0B); u8(0x00); u8(0x00); }
+    void loadMem0V128Off(uint32_t o) { u8(0xFD); u32(0x00); u8(0x00); u32(o); }
+    void storeMem0V128Off(uint32_t o){ u8(0xFD); u32(0x0B); u8(0x00); u32(o); }
+    void loadMem0F32Off(uint32_t o)  { u8(0x2A); u8(0x00); u32(o); }
+    void storeMem0F32Off(uint32_t o) { u8(0x38); u8(0x00); u32(o); }
 
     // SIMD128 prefix helper
     void simd(uint32_t op) { u8(0xFD); u32(op); }
     void simdLane(uint32_t op, uint8_t lane) { u8(0xFD); u32(op); u8(lane); }
+    void simdShuffle(const uint8_t lanes[16]) {
+        u8(0xFD); u32(0x0D);
+        b.insert(b.end(), lanes, lanes + 16);
+    }
 
     // Atomics prefix helper (on mem0, natural alignment!)
     void atomicMem0(uint32_t op, uint8_t alignPow2) {
@@ -126,6 +138,7 @@ constexpr uint32_t kTypeResolveLocal  = 2; // (i32) -> i32
 constexpr uint32_t kTypeSlowLoad      = 3; // (i64, i32, i32) -> i64
 constexpr uint32_t kTypeSlowStore     = 4; // (i64, i64, i32) -> i32
 constexpr uint32_t kTypeDispatchCross = 5; // (i64) -> i32
+constexpr uint32_t kTypeFastLeaf      = 6; // (i64, i64, i64, i64) -> i64 (zero-mem1 fast leaf ABI)
 
 struct ChunkLayout {
     uint32_t fnSlowLoad = ~0u;
@@ -142,6 +155,14 @@ struct ChunkLayout {
     uint32_t fnStrcmp = 0;
     uint32_t fnExportDispatch = 0;
     uint32_t fnUserBase = 0; // first compiled ARM64 function index
+
+    // Wave 4: Fast-Leaf register-ABI table 1 + static mem2 direct-mapped hash table
+    uint32_t numFastLeafs = 0;        // table indices [0 .. numFastLeafs-1]
+    uint32_t fastLeafReadArgMask = 0; // subset of 0x0F (x0..x3) read by fast-leafs
+    uint32_t fastLeafClobberMask = 0; // union of (writeGpr & ~1u) across fast-leafs
+    bool     hasMem2Hash = false;
+    uint32_t mem2HashShiftBits = 0;   // M = 1 << mem2HashShiftBits (128..2048)
+    uint32_t mem2HashMult = 0;
 };
 
 // =============================================================================
@@ -163,20 +184,26 @@ struct FuncRegLayout {
     //  11..: dense used GPR locals (i64)
     //  ..  : dense used SP local (i64, if usesSp)
     //  ..  : dense used VEC locals (v128)
-    static constexpr uint32_t kLocBbIdx    = 0;
-    static constexpr uint32_t kLocNzcv     = 1;
-    static constexpr uint32_t kLocTmpI32   = 2;
-    static constexpr uint32_t kLocBudget   = 3; // register-pinned step budget (i32)
-    static constexpr uint32_t kLocArenaHi  = 4; // register-pinned arena_hi32 (i32)
-    static constexpr uint32_t kLocA        = 5;
-    static constexpr uint32_t kLocB        = 6;
-    static constexpr uint32_t kLocR        = 7;
-    static constexpr uint32_t kLocExclAddr = 8;
-    static constexpr uint32_t kLocExclVal  = 9;
-    static constexpr uint32_t kLocTmpF32   = 10;
-    static constexpr uint32_t kLocTmpF64   = 11;
-    static constexpr uint32_t kLocTmpV     = 12;
-    static constexpr uint32_t kFixedLocals = 13;
+    static constexpr uint32_t kLocBbIdx     = 0;
+    static constexpr uint32_t kLocNzcv      = 1;
+    static constexpr uint32_t kLocTmpI32    = 2;
+    static constexpr uint32_t kLocBudget    = 3; // register-pinned step budget (i32)
+    static constexpr uint32_t kLocArenaHi   = 4; // register-pinned arena_hi32 (i32)
+    static constexpr uint32_t kLocFusedCond = 5; // fused CMP/SUBS/ADDS/ANDS -> B.cc/CSEL bool (i32)
+    static constexpr uint32_t kLocSpan0     = 6; // cached coalesced span base lo32 #0..#3 (i32)
+    static constexpr uint32_t kLocSpan1     = 7;
+    static constexpr uint32_t kLocSpan2     = 8;
+    static constexpr uint32_t kLocSpan3     = 9;
+    static constexpr uint32_t kLocA         = 10;
+    static constexpr uint32_t kLocB         = 11;
+    static constexpr uint32_t kLocR         = 12;
+    static constexpr uint32_t kLocExclAddr  = 13;
+    static constexpr uint32_t kLocExclVal   = 14;
+    static constexpr uint32_t kLocSoBase    = 15; // register-pinned g_so_base (i64)
+    static constexpr uint32_t kLocTmpF32    = 16;
+    static constexpr uint32_t kLocTmpF64    = 17;
+    static constexpr uint32_t kLocTmpV      = 18;
+    static constexpr uint32_t kFixedLocals  = 19;
 
     uint32_t readGprMask = 0;
     uint32_t writeGprMask = 0;
@@ -184,6 +211,9 @@ struct FuncRegLayout {
     uint32_t readVecMask = 0;
     uint32_t writeVecMask = 0;
     uint32_t usedVecMask = 0;
+    uint32_t nonScalarF32VecMask = 0;
+    uint32_t scalarF32VecMask = 0;
+    uint32_t calleeSaveDMask = 0;
     bool usesSp = false;
     bool writesSp = false;
     bool readsNzcv = false;
@@ -193,11 +223,17 @@ struct FuncRegLayout {
     uint32_t spLocalIdx = ~0u;
     uint32_t vecLocal[32]{};
     uint32_t numDynI64 = 0;
+    uint32_t numDynF32 = 0;
     uint32_t numDynV128 = 0;
+
+    bool isScalarF32(uint32_t v) const {
+        return v < 32u && ((scalarF32VecMask & (1u << v)) != 0u);
+    }
 
     void finalize() {
         usedGprMask = readGprMask | writeGprMask;
         usedVecMask = readVecMask | writeVecMask;
+        scalarF32VecMask = usedVecMask & ~nonScalarF32VecMask;
         uint32_t nextIdx = kFixedLocals;
         numDynI64 = 0;
         for (uint32_t r = 0; r < 31; ++r) {
@@ -215,26 +251,34 @@ struct FuncRegLayout {
         } else {
             spLocalIdx = ~0u;
         }
-        numDynV128 = 0;
+        numDynF32 = 0;
         for (uint32_t v = 0; v < 32; ++v) {
-            if (usedVecMask & (1u << v)) {
+            if (scalarF32VecMask & (1u << v)) {
                 vecLocal[v] = nextIdx++;
-                numDynV128++;
+                numDynF32++;
             } else {
                 vecLocal[v] = ~0u;
+            }
+        }
+        numDynV128 = 0;
+        for (uint32_t v = 0; v < 32; ++v) {
+            if ((usedVecMask & ~scalarF32VecMask) & (1u << v)) {
+                vecLocal[v] = nextIdx++;
+                numDynV128++;
             }
         }
     }
 
     void emitLocalDecls(WasmBuf& fn) const {
-        uint32_t groups = 5 + (numDynI64 > 0 ? 1 : 0) + (numDynV128 > 0 ? 1 : 0);
+        uint32_t groups = 5 + (numDynI64 > 0 ? 1 : 0) + (numDynF32 > 0 ? 1 : 0) + (numDynV128 > 0 ? 1 : 0);
         fn.u32(groups);
-        fn.u32(5); fn.u8(0x7F);                  // 0..4: bbIdx, nzcv, tmpI32, budget, arenaHi
-        fn.u32(5); fn.u8(0x7E);                  // 5..9: tmpA, tmpB, tmpR, exclAddr, exclVal
-        fn.u32(1); fn.u8(0x7D);                  // 10: f32
-        fn.u32(1); fn.u8(0x7C);                  // 11: f64
-        fn.u32(1); fn.u8(0x7B);                  // 12: v128
+        fn.u32(10); fn.u8(0x7F);                 // 0..9: bbIdx, nzcv, tmpI32, budget, arenaHi, fusedCond, span0..3
+        fn.u32(6); fn.u8(0x7E);                  // 10..15: tmpA, tmpB, tmpR, exclAddr, exclVal, soBase
+        fn.u32(1); fn.u8(0x7D);                  // 16: f32
+        fn.u32(1); fn.u8(0x7C);                  // 17: f64
+        fn.u32(1); fn.u8(0x7B);                  // 18: v128
         if (numDynI64 > 0)  { fn.u32(numDynI64);  fn.u8(0x7E); }
+        if (numDynF32 > 0)  { fn.u32(numDynF32);  fn.u8(0x7D); }
         if (numDynV128 > 0) { fn.u32(numDynV128); fn.u8(0x7B); }
     }
 };
@@ -289,16 +333,20 @@ void emitLoadUsedRegs(WasmBuf& c, const WasmAotCompileOptions& opts, const FuncR
     for (uint32_t v = 0; v < 32; ++v) {
         if (rl.usedVecMask & (1u << v)) {
             c.i32Const(0);
-            c.loadMem1V128(opts.regVOff + v * 16u);
+            if (rl.isScalarF32(v)) {
+                c.loadMem1F32(opts.regVOff + v * 16u);
+            } else {
+                c.loadMem1V128(opts.regVOff + v * 16u);
+            }
             c.localSet(rl.vecLocal[v]);
         }
     }
 }
 
 void emitFlushRegs(WasmBuf& c, const WasmAotCompileOptions& opts, const FuncRegLayout& rl,
-                   bool flushAllUsed = false) {
+                   bool flushAllUsed = false, uint32_t skipVecMask = 0u) {
     uint32_t gm = flushAllUsed ? rl.usedGprMask : rl.writeGprMask;
-    uint32_t vm = flushAllUsed ? rl.usedVecMask : rl.writeVecMask;
+    uint32_t vm = (flushAllUsed ? rl.usedVecMask : rl.writeVecMask) & ~skipVecMask;
     for (uint32_t r = 0; r < 31; ++r) {
         if (gm & (1u << r)) {
             c.i32Const(0);
@@ -318,9 +366,20 @@ void emitFlushRegs(WasmBuf& c, const WasmAotCompileOptions& opts, const FuncRegL
     }
     for (uint32_t v = 0; v < 32; ++v) {
         if (vm & (1u << v)) {
-            c.i32Const(0);
-            c.localGet(rl.vecLocal[v]);
-            c.storeMem1V128(opts.regVOff + v * 16u);
+            if (rl.isScalarF32(v)) {
+                // Only flush written scalar S regs (preserves upper 96 bits for read-only S regs!)
+                if (rl.writeVecMask & (1u << v)) {
+                    c.i32Const(0);
+                    c.v128ConstZero();
+                    c.localGet(rl.vecLocal[v]);
+                    c.simdLane(0x20, 0); // f32x4.replace_lane 0 (zero-extends upper 96 bits per ARM64)
+                    c.storeMem1V128(opts.regVOff + v * 16u);
+                }
+            } else {
+                c.i32Const(0);
+                c.localGet(rl.vecLocal[v]);
+                c.storeMem1V128(opts.regVOff + v * 16u);
+            }
         }
     }
 }
@@ -489,9 +548,99 @@ void emitFastAddrCheck(WasmBuf& c, uint32_t locAddr, uint32_t guardMin) {
     }
 }
 
+// Single-check for pair access [addr .. addr + 2*memSize): guarantees lo32 + 2*memSize does not wrap 4 GiB
+void emitFastPairAddrCheck(WasmBuf& c, uint32_t locAddr, uint32_t guardMin, uint32_t pairBytes) {
+    c.localGet(locAddr);
+    c.i64Const(32);
+    c.u8(0x88); // i64.shr_u
+    c.u8(0xA7); // i32.wrap_i64
+    c.localGet(FuncRegLayout::kLocArenaHi);
+    c.u8(0x46); // i32.eq
+    c.localGet(locAddr);
+    c.u8(0xA7); // i32.wrap_i64
+    c.localTee(FuncRegLayout::kLocTmpI32);
+    if (guardMin != 0) {
+        c.i32Const(static_cast<int32_t>(guardMin));
+        c.u8(0x4F); // i32.ge_u
+        c.u8(0x71); // i32.and
+        c.localGet(FuncRegLayout::kLocTmpI32);
+    }
+    c.i32Const(static_cast<int32_t>(0xFFFFFFFFu - pairBytes));
+    c.u8(0x4D); // i32.le_u
+    c.u8(0x71); // i32.and
+}
+
+void emitMemLoad64Op(WasmBuf& c, uint8_t memSize, bool isSigned, uint32_t off) {
+    if (memSize == 1)      { c.u8(isSigned ? 0x30 : 0x31); c.u8(0); c.u32(off); }
+    else if (memSize == 2) { c.u8(isSigned ? 0x32 : 0x33); c.u8(0); c.u32(off); }
+    else if (memSize == 4) { c.u8(isSigned ? 0x34 : 0x35); c.u8(0); c.u32(off); }
+    else                   { c.u8(0x29);                   c.u8(0); c.u32(off); }
+}
+
+void emitMemStore64Op(WasmBuf& c, uint8_t memSize, uint32_t off) {
+    if (memSize == 1)      { c.u8(0x3C); c.u8(0); c.u32(off); }
+    else if (memSize == 2) { c.u8(0x3D); c.u8(0); c.u32(off); }
+    else if (memSize == 4) { c.u8(0x3E); c.u8(0); c.u32(off); }
+    else                   { c.u8(0x37); c.u8(0); c.u32(off); }
+}
+
+// Fast direct f32 load from address in kLocB -> leaves f32 on stack
+void emitMemLoadF32(WasmBuf& c, const WasmAotCompileOptions& opts, const FuncRegLayout& rl,
+                    const ChunkLayout& layout, uint32_t insRelOff, bool allowSlowCall = true) {
+    emitFastAddrCheck(c, FuncRegLayout::kLocB, 0u);
+    c.u8(0x04); c.u8(0x7D); // if (result f32)
+    c.localGet(FuncRegLayout::kLocB);
+    c.u8(0xA7);
+    c.loadMem0F32Off(0);
+    c.u8(0x05);
+    if (opts.useSlowMemImports && allowSlowCall) {
+        c.localGet(FuncRegLayout::kLocB);
+        c.i32Const(4); c.i32Const(0);
+        c.call(layout.fnSlowLoad);
+        c.u8(0xA7); c.u8(0xBE); // i32.wrap_i64 -> f32.reinterpret_i32
+        if (opts.pauseFlagOff != 0) {
+            c.localSet(FuncRegLayout::kLocTmpF32);
+            c.i32Const(0); c.loadMem1I32(opts.pauseFlagOff);
+            c.u8(0x04); c.u8(0x40);
+            emitBailoutReturn(c, opts, rl, insRelOff, opts.statusPaused);
+            c.u8(0x0B);
+            c.localGet(FuncRegLayout::kLocTmpF32);
+        }
+    } else {
+        emitBailoutReturn(c, opts, rl, insRelOff, opts.statusPaused);
+        c.f32Const(0.0f);
+    }
+    c.u8(0x0B);
+}
+
+// Fast direct f32 store from f32 local locF32 to address in kLocB
+void emitMemStoreF32(WasmBuf& c, const WasmAotCompileOptions& opts, const FuncRegLayout& rl,
+                     const ChunkLayout& layout, uint32_t insRelOff, uint32_t locF32,
+                     bool allowSlowCall = true) {
+    emitFastAddrCheck(c, FuncRegLayout::kLocB, 0x400000u);
+    c.u8(0x04); c.u8(0x40);
+    c.localGet(FuncRegLayout::kLocTmpI32);
+    c.localGet(locF32);
+    c.storeMem0F32Off(0);
+    c.u8(0x05);
+    if (opts.useSlowMemImports && allowSlowCall) {
+        c.localGet(FuncRegLayout::kLocB);
+        c.localGet(locF32); c.u8(0xBC); c.u8(0xAD); // f32 -> i32 -> i64
+        c.i32Const(4);
+        c.call(layout.fnSlowStore);
+        c.u8(0x04); c.u8(0x40);
+        emitBailoutReturn(c, opts, rl, insRelOff, opts.statusPaused);
+        c.u8(0x0B);
+    } else {
+        emitBailoutReturn(c, opts, rl, insRelOff, opts.statusPaused);
+    }
+    c.u8(0x0B);
+}
+
 // Address in kLocB -> leaves loaded i64 on stack (zero-subtraction, 1-compare fast path!)
 void emitMemLoad64(WasmBuf& c, const WasmAotCompileOptions& opts, const FuncRegLayout& rl,
-                   const ChunkLayout& layout, uint32_t insRelOff, uint8_t memSize, bool isSigned) {
+                   const ChunkLayout& layout, uint32_t insRelOff, uint8_t memSize, bool isSigned,
+                   bool allowSlowCall = true) {
     emitFastAddrCheck(c, FuncRegLayout::kLocB, 0u);
     c.u8(0x04); c.u8(0x7E); // if (result i64)
     c.localGet(FuncRegLayout::kLocB);
@@ -501,7 +650,7 @@ void emitMemLoad64(WasmBuf& c, const WasmAotCompileOptions& opts, const FuncRegL
     else if (memSize == 4) { c.u8(isSigned ? 0x34 : 0x35); c.u8(0); c.u8(0); }
     else                   { c.u8(0x29);                   c.u8(0); c.u8(0); }
     c.u8(0x05); // else (slow path)
-    if (opts.useSlowMemImports) {
+    if (opts.useSlowMemImports && allowSlowCall) {
         c.localGet(FuncRegLayout::kLocB);
         c.i32Const(memSize);
         c.i32Const(isSigned ? 1 : 0);
@@ -522,7 +671,8 @@ void emitMemLoad64(WasmBuf& c, const WasmAotCompileOptions& opts, const FuncRegL
 
 // Address in kLocB, value in locVal -> stores memSize bytes
 void emitMemStore64(WasmBuf& c, const WasmAotCompileOptions& opts, const FuncRegLayout& rl,
-                    const ChunkLayout& layout, uint32_t insRelOff, uint8_t memSize, uint32_t locVal) {
+                    const ChunkLayout& layout, uint32_t insRelOff, uint8_t memSize, uint32_t locVal,
+                    bool allowSlowCall = true) {
     emitFastAddrCheck(c, FuncRegLayout::kLocB, 0x400000u); // protect 4 MiB control+guard
     c.u8(0x04); c.u8(0x40); // if
     c.localGet(FuncRegLayout::kLocTmpI32);
@@ -532,7 +682,7 @@ void emitMemStore64(WasmBuf& c, const WasmAotCompileOptions& opts, const FuncReg
     else if (memSize == 4) { c.u8(0x3E); c.u8(0); c.u8(0); }
     else                   { c.u8(0x37); c.u8(0); c.u8(0); }
     c.u8(0x05); // else
-    if (opts.useSlowMemImports) {
+    if (opts.useSlowMemImports && allowSlowCall) {
         c.localGet(FuncRegLayout::kLocB);
         c.localGet(locVal);
         c.i32Const(memSize);
@@ -548,10 +698,11 @@ void emitMemStore64(WasmBuf& c, const WasmAotCompileOptions& opts, const FuncReg
 
 // Load 1/2/4/8/16 bytes from address in kLocB into v128 (upper bytes zero-extended, per ARM64 LDR B/H/S/D/Q)
 void emitMemLoadVec(WasmBuf& c, const WasmAotCompileOptions& opts, const FuncRegLayout& rl,
-                    const ChunkLayout& layout, uint32_t insRelOff, uint8_t memSize) {
+                    const ChunkLayout& layout, uint32_t insRelOff, uint8_t memSize,
+                    bool allowSlowCall = true) {
     if (memSize < 16) {
         // Load into i64 (zero-extended) then place in lane 0 of zeroed v128
-        emitMemLoad64(c, opts, rl, layout, insRelOff, memSize, false);
+        emitMemLoad64(c, opts, rl, layout, insRelOff, memSize, false, allowSlowCall);
         c.localSet(FuncRegLayout::kLocR);
         c.v128ConstZero();
         c.localGet(FuncRegLayout::kLocR);
@@ -564,7 +715,7 @@ void emitMemLoadVec(WasmBuf& c, const WasmAotCompileOptions& opts, const FuncReg
     c.localGet(FuncRegLayout::kLocTmpI32);
     c.loadMem0V128();
     c.u8(0x05); // else: two 8-byte slow_loads
-    if (opts.useSlowMemImports) {
+    if (opts.useSlowMemImports && allowSlowCall) {
         c.v128ConstZero();
         c.localGet(FuncRegLayout::kLocB); c.i32Const(8); c.i32Const(0); c.call(layout.fnSlowLoad);
         c.simdLane(0x1E, 0);
@@ -586,12 +737,13 @@ void emitMemLoadVec(WasmBuf& c, const WasmAotCompileOptions& opts, const FuncReg
 
 // Store 1/2/4/8/16 bytes from v128 local locV to address in kLocB
 void emitMemStoreVec(WasmBuf& c, const WasmAotCompileOptions& opts, const FuncRegLayout& rl,
-                     const ChunkLayout& layout, uint32_t insRelOff, uint8_t memSize, uint32_t locV) {
+                     const ChunkLayout& layout, uint32_t insRelOff, uint8_t memSize, uint32_t locV,
+                     bool allowSlowCall = true) {
     if (memSize < 16) {
         c.localGet(locV);
         c.simdLane(0x1D, 0); // i64x2.extract_lane 0
         c.localSet(FuncRegLayout::kLocR);
-        emitMemStore64(c, opts, rl, layout, insRelOff, memSize, FuncRegLayout::kLocR);
+        emitMemStore64(c, opts, rl, layout, insRelOff, memSize, FuncRegLayout::kLocR, allowSlowCall);
         return;
     }
     emitFastAddrCheck(c, FuncRegLayout::kLocB, 0x400000u);
@@ -600,7 +752,7 @@ void emitMemStoreVec(WasmBuf& c, const WasmAotCompileOptions& opts, const FuncRe
     c.localGet(locV);
     c.storeMem0V128();
     c.u8(0x05);
-    if (opts.useSlowMemImports) {
+    if (opts.useSlowMemImports && allowSlowCall) {
         c.localGet(FuncRegLayout::kLocB);
         c.localGet(locV); c.simdLane(0x1D, 0);
         c.i32Const(8); c.call(layout.fnSlowStore);
@@ -619,6 +771,61 @@ void emitMemStoreVec(WasmBuf& c, const WasmAotCompileOptions& opts, const FuncRe
     c.u8(0x0B);
 }
 
+// Coalesced base-register span guard: proves [rn + minOff .. rn + maxEnd) lies strictly inside
+// the 4 GiB Arena (no 32-bit wraparound, >= guardMin if store/Q-load) with ZERO slow_load calls!
+// Single-shift formula: (lo64 >> 32) == arenaHi && ((u32)lo64 - guardMin) <=_u (0xFFFFFFFF - span - guardMin).
+// Also caches lo32 into spanLocal (kLocSpan0..3) when non-zero so subsequent unchecked accesses emit
+// a single `local.get $spanLocal` with constant positive Wasm memarg.offset (zero wrap/add)!
+template <typename OnColdBailFn>
+void emitCoalescedSpanGuard(WasmBuf& c, const WasmAotCompileOptions& opts, const FuncRegLayout& rl,
+                            uint32_t insRelOff, uint8_t rn, int64_t minOff, int64_t maxEnd,
+                            uint32_t guardMin, uint32_t spanLocal, OnColdBailFn&& onColdBail) {
+    // kLocA = rn + minOff
+    emitGetX(c, rl, rn, false);
+    if (minOff != 0) { c.i64Const(minOff); c.u8(0x7C); }
+    c.localTee(FuncRegLayout::kLocA);
+    c.i64Const(32); c.u8(0x88); c.u8(0xA7);
+    c.localGet(FuncRegLayout::kLocArenaHi);
+    c.u8(0x46); // (lo64 >> 32) == arenaHi
+
+    const uint64_t spanBytes = (maxEnd > minOff) ? static_cast<uint64_t>(maxEnd - minOff) : 1ULL;
+    const uint32_t loLoc = (spanLocal != 0u) ? spanLocal : FuncRegLayout::kLocTmpI32;
+    c.localGet(FuncRegLayout::kLocA);
+    c.u8(0xA7); // lo32 = i32.wrap_i64(lo64)
+    c.localTee(loLoc);
+    if (spanBytes <= 0x10000000ULL && (static_cast<uint64_t>(guardMin) + spanBytes) < 0xFFFFFFFFULL) {
+        if (guardMin != 0u) {
+            c.i32Const(static_cast<int32_t>(guardMin));
+            c.u8(0x6B); // i32.sub -> wraps below guardMin to >= 0xFFC00000
+        }
+        uint32_t maxDelta = 0xFFFFFFFFu - static_cast<uint32_t>(spanBytes) - guardMin;
+        c.i32Const(static_cast<int32_t>(maxDelta));
+        c.u8(0x4D); // i32.le_u -> proves lo32 >= guardMin && lo32 + spanBytes <= 0xFFFFFFFF
+        c.u8(0x71); // &&
+    } else {
+        // Fallback for huge spans (>256 MiB)
+        if (guardMin != 0u) {
+            c.i32Const(static_cast<int32_t>(guardMin));
+            c.u8(0x4F); // lo32 >=_u guardMin
+            c.u8(0x71);
+        } else {
+            c.u8(0x1A); // drop lo32
+        }
+        emitGetX(c, rl, rn, false);
+        int64_t hiOff = maxEnd - 1;
+        if (hiOff != 0) { c.i64Const(hiOff); c.u8(0x7C); }
+        c.i64Const(32); c.u8(0x88); c.u8(0xA7);
+        c.localGet(FuncRegLayout::kLocArenaHi);
+        c.u8(0x46); // (hi >> 32) == arenaHi
+        c.u8(0x71); // &&
+    }
+    c.u8(0x45); // i32.eqz -> failed check!
+    c.u8(0x04); c.u8(0x40);
+    onColdBail();
+    emitBailoutReturn(c, opts, rl, insRelOff, opts.statusPaused);
+    c.u8(0x0B);
+}
+
 // =============================================================================
 // Opt 3a: Scalar FP & 128-bit NEON SIMD128 1:1 Codegen
 // Returns true if emitted directly into Wasm SIMD128/FP; false -> emit clean side-exit
@@ -629,6 +836,7 @@ struct FpSimdRegInfo {
     uint32_t writeGpr = 0;
     uint32_t readVec = 0;
     uint32_t writeVec = 0;
+    uint32_t nonScalarF32Vec = 0; // regs touched as non-S (D, Q, integer/vector SIMD)
     bool readsNzcv = false;
     bool writesNzcv = false;
     bool usesSp = false;
@@ -646,14 +854,25 @@ bool tryEmitFpSimd(uint32_t raw, bool dryRun, FpSimdRegInfo& info,
     const uint8_t rm = static_cast<uint8_t>(bits32(raw, 20, 16));
     const uint8_t ra = static_cast<uint8_t>(bits32(raw, 14, 10));
 
-    auto getS = [&](uint8_t r) { c->localGet(rl->vecLocal[r]); c->simdLane(0x1F, 0); }; // f32x4.extract_lane 0
+    auto getS = [&](uint8_t r) {
+        if (rl->isScalarF32(r)) {
+            c->localGet(rl->vecLocal[r]);
+        } else {
+            c->localGet(rl->vecLocal[r]);
+            c->simdLane(0x1F, 0); // f32x4.extract_lane 0
+        }
+    };
     auto getD = [&](uint8_t r) { c->localGet(rl->vecLocal[r]); c->simdLane(0x21, 0); }; // f64x2.extract_lane 0
     auto setSFromTop = [&](uint8_t r) {
-        c->localSet(FuncRegLayout::kLocTmpF32);
-        c->v128ConstZero();
-        c->localGet(FuncRegLayout::kLocTmpF32);
-        c->simdLane(0x20, 0); // f32x4.replace_lane 0
-        c->localSet(rl->vecLocal[r]);
+        if (rl->isScalarF32(r)) {
+            c->localSet(rl->vecLocal[r]);
+        } else {
+            c->localSet(FuncRegLayout::kLocTmpF32);
+            c->v128ConstZero();
+            c->localGet(FuncRegLayout::kLocTmpF32);
+            c->simdLane(0x20, 0); // f32x4.replace_lane 0
+            c->localSet(rl->vecLocal[r]);
+        }
     };
     auto setDFromTop = [&](uint8_t r) {
         c->localSet(FuncRegLayout::kLocTmpF64);
@@ -673,6 +892,7 @@ bool tryEmitFpSimd(uint32_t raw, bool dryRun, FpSimdRegInfo& info,
             info.supported = true;
             info.readVec = (1u << rn) | (1u << rm);
             info.writeVec = (1u << rd);
+            if (isD) info.nonScalarF32Vec = info.readVec | info.writeVec;
             if (dryRun) return true;
             if (isD) { getD(rn); getD(rm); } else { getS(rn); getS(rm); }
             switch (opcode) {
@@ -699,6 +919,7 @@ bool tryEmitFpSimd(uint32_t raw, bool dryRun, FpSimdRegInfo& info,
             info.supported = true;
             info.readVec = (1u << rn) | (1u << rm) | (1u << ra);
             info.writeVec = (1u << rd);
+            if (isD) info.nonScalarF32Vec = info.readVec | info.writeVec;
             if (dryRun) return true;
             // FMADD: ra + rn*rm; FMSUB: ra - rn*rm; FNMADD: -ra - rn*rm; FNMSUB: -ra + rn*rm
             if (isD) {
@@ -727,6 +948,9 @@ bool tryEmitFpSimd(uint32_t raw, bool dryRun, FpSimdRegInfo& info,
             info.supported = true;
             info.readVec = (1u << rn);
             info.writeVec = (1u << rd);
+            if (opc == 4u && isD) info.nonScalarF32Vec = (1u << rn);
+            else if (opc == 5u && !isD) info.nonScalarF32Vec = (1u << rd);
+            else if (isD) info.nonScalarF32Vec = info.readVec | info.writeVec;
             if (dryRun) return true;
             if (opc == 4u && isD) { // FCVT Sd, Dn
                 getD(rn); c->u8(0xB6); setSFromTop(rd); return true;
@@ -762,6 +986,7 @@ bool tryEmitFpSimd(uint32_t raw, bool dryRun, FpSimdRegInfo& info,
             uint32_t frac = imm8 & 0xFu;
             info.supported = true;
             info.writeVec = (1u << rd);
+            if (ftype == 1u) info.nonScalarF32Vec = info.writeVec;
             if (dryRun) return true;
             if (ftype == 0u) {
                 uint32_t exp8 = ((expB ^ 1u) << 7) | (expB ? 0x7Cu : 0x00u) | expRest;
@@ -788,6 +1013,7 @@ bool tryEmitFpSimd(uint32_t raw, bool dryRun, FpSimdRegInfo& info,
             bool withZero = (bits32(raw, 3, 3) != 0);
             info.supported = true;
             info.readVec = (1u << rn) | (withZero ? 0u : (1u << rm));
+            if (isD) info.nonScalarF32Vec = info.readVec;
             info.writesNzcv = true;
             if (dryRun) return true;
             if (!needFlags) return true;
@@ -836,6 +1062,7 @@ bool tryEmitFpSimd(uint32_t raw, bool dryRun, FpSimdRegInfo& info,
             info.supported = true;
             info.readVec = (1u << rn) | (1u << rm);
             info.writeVec = (1u << rd);
+            if (isD) info.nonScalarF32Vec = info.readVec | info.writeVec;
             info.readsNzcv = true;
             if (dryRun) return true;
             if (isD) { getD(rn); getD(rm); emitCondCheck(*c, cond); c->u8(0x1B); setDFromTop(rd); }
@@ -858,6 +1085,7 @@ bool tryEmitFpSimd(uint32_t raw, bool dryRun, FpSimdRegInfo& info,
                 info.supported = true;
                 if (rn < 31) info.readGpr = (1u << rn);
                 info.writeVec = (1u << rd);
+                if (isD) info.nonScalarF32Vec = info.writeVec;
                 if (dryRun) return true;
                 emitGetX(*c, *rl, rn, false);
                 if (!sf) {
@@ -875,6 +1103,7 @@ bool tryEmitFpSimd(uint32_t raw, bool dryRun, FpSimdRegInfo& info,
                 // FCVTZS / FCVTZU (FP Rn -> GPR Rd) using non-trapping saturating trunc!
                 info.supported = true;
                 info.readVec = (1u << rn);
+                if (isD) info.nonScalarF32Vec = info.readVec;
                 if (rd < 31) info.writeGpr = (1u << rd);
                 if (dryRun) return true;
                 if (isD) getD(rn); else getS(rn);
@@ -894,6 +1123,7 @@ bool tryEmitFpSimd(uint32_t raw, bool dryRun, FpSimdRegInfo& info,
                 // FMOV Wd/Xd, Sn/Dn (bitcast FP -> GPR)
                 info.supported = true;
                 info.readVec = (1u << rn);
+                if (isD) info.nonScalarF32Vec = info.readVec;
                 if (rd < 31) info.writeGpr = (1u << rd);
                 if (dryRun) return true;
                 if (isD) { getD(rn); c->u8(0xBD); }
@@ -906,6 +1136,7 @@ bool tryEmitFpSimd(uint32_t raw, bool dryRun, FpSimdRegInfo& info,
                 info.supported = true;
                 if (rn < 31) info.readGpr = (1u << rn);
                 info.writeVec = (1u << rd);
+                if (isD) info.nonScalarF32Vec = info.writeVec;
                 if (dryRun) return true;
                 emitGetX(*c, *rl, rn, false);
                 if (isD) { c->u8(0xBF); setDFromTop(rd); }
@@ -914,6 +1145,11 @@ bool tryEmitFpSimd(uint32_t raw, bool dryRun, FpSimdRegInfo& info,
             }
         }
     }
+
+    // All vector/SIMD instructions below operate on full v128 locals
+    auto markAllVecNonScalar = [&]() {
+        info.nonScalarF32Vec = info.readVec | info.writeVec;
+    };
 
     // 8. Advanced SIMD 128-bit (Q=1) Three-Same Vector Ops (1:1 Wasm SIMD128!)
     // Bitwise: AND/BIC/ORR/ORN/EOR/BSL (0 Q U 01110 size 1 Rm 00011 1 Rn Rd)
@@ -926,6 +1162,7 @@ bool tryEmitFpSimd(uint32_t raw, bool dryRun, FpSimdRegInfo& info,
             info.readVec = (1u << rn) | (1u << rm);
             if (U == 1u && sz == 1u) info.readVec |= (1u << rd); // BSL reads Vd as mask
             info.writeVec = (1u << rd);
+            markAllVecNonScalar();
             if (dryRun) return true;
             if (U == 0u && sz == 0u) { // AND
                 c->localGet(rl->vecLocal[rn]); c->localGet(rl->vecLocal[rm]); c->simd(0x4E);
@@ -948,7 +1185,7 @@ bool tryEmitFpSimd(uint32_t raw, bool dryRun, FpSimdRegInfo& info,
         }
     }
 
-    // 9. Advanced SIMD 128-bit (Q=1) Integer ADD/SUB/MUL/CMEQ/CMGT/CMGE/CMHI/CMHS
+    // 9. Advanced SIMD 128-bit (Q=1) Integer & Codec Three-Same Ops
     // Encoding: 0 Q U 01110 size(23:22) 1 Rm(20:16) opcode(15:11) 1 Rn(9:5) Rd(4:0)
     if ((raw & 0x9F200400u) == 0x0E200400u) {
         uint32_t Q = bits32(raw, 30, 30);
@@ -957,14 +1194,26 @@ bool tryEmitFpSimd(uint32_t raw, bool dryRun, FpSimdRegInfo& info,
         uint32_t opc = bits32(raw, 15, 11);
         if (Q == 1u) {
             uint32_t simdOp = 0;
-            bool isMul = false;
             if (opc == 0x10u) { // ADD (U=0) / SUB (U=1)
                 static constexpr uint32_t kAdd[4] = { 0x6E, 0x8E, 0xAE, 0xCE };
                 static constexpr uint32_t kSub[4] = { 0x71, 0x91, 0xB1, 0xD1 };
                 simdOp = U ? kSub[sz] : kAdd[sz];
             } else if (opc == 0x13u && U == 0u && (sz == 1u || sz == 2u)) { // MUL 8H/4S
                 simdOp = (sz == 1u) ? 0x95u : 0xB5u;
-                isMul = true;
+            } else if (opc == 0x01u && sz <= 1u) { // SQADD (U=0) / UQADD (U=1) 16B/8H
+                simdOp = (sz == 0u) ? (U ? 0x70u : 0x6Fu) : (U ? 0x90u : 0x8Fu);
+            } else if (opc == 0x05u && sz <= 1u) { // SQSUB (U=0) / UQSUB (U=1) 16B/8H
+                simdOp = (sz == 0u) ? (U ? 0x73u : 0x72u) : (U ? 0x93u : 0x92u);
+            } else if (opc == 0x02u && U == 1u && sz <= 1u) { // URHADD 16B/8H -> avgr_u!
+                simdOp = (sz == 0u) ? 0x7Bu : 0x9Bu;
+            } else if (opc == 0x0Cu && sz < 3u) { // SMAX (U=0) / UMAX (U=1)
+                static constexpr uint32_t kMaxS[3] = { 0x78, 0x98, 0xB8 };
+                static constexpr uint32_t kMaxU[3] = { 0x79, 0x99, 0xB9 };
+                simdOp = U ? kMaxU[sz] : kMaxS[sz];
+            } else if (opc == 0x0Du && sz < 3u) { // SMIN (U=0) / UMIN (U=1)
+                static constexpr uint32_t kMinS[3] = { 0x76, 0x96, 0xB6 };
+                static constexpr uint32_t kMinU[3] = { 0x77, 0x97, 0xB7 };
+                simdOp = U ? kMinU[sz] : kMinS[sz];
             } else if (opc == 0x11u && U == 1u) { // CMEQ
                 static constexpr uint32_t kEq[4] = { 0x23, 0x2D, 0x37, 0xD6 };
                 simdOp = kEq[sz];
@@ -986,10 +1235,10 @@ bool tryEmitFpSimd(uint32_t raw, bool dryRun, FpSimdRegInfo& info,
                 }
             }
             if (simdOp != 0) {
-                (void)isMul;
                 info.supported = true;
                 info.readVec = (1u << rn) | (1u << rm);
                 info.writeVec = (1u << rd);
+                markAllVecNonScalar();
                 if (dryRun) return true;
                 c->localGet(rl->vecLocal[rn]);
                 c->localGet(rl->vecLocal[rm]);
@@ -997,13 +1246,33 @@ bool tryEmitFpSimd(uint32_t raw, bool dryRun, FpSimdRegInfo& info,
                 c->localSet(rl->vecLocal[rd]);
                 return true;
             }
+            // SABD (U=0) / UABD (U=1): |a - b| = max(a, b) - min(a, b)
+            if (opc == 0x0Eu && sz < 3u) {
+                static constexpr uint32_t kMaxS[3] = { 0x78, 0x98, 0xB8 };
+                static constexpr uint32_t kMaxU[3] = { 0x79, 0x99, 0xB9 };
+                static constexpr uint32_t kMinS[3] = { 0x76, 0x96, 0xB6 };
+                static constexpr uint32_t kMinU[3] = { 0x77, 0x97, 0xB7 };
+                static constexpr uint32_t kSub[3]  = { 0x71, 0x91, 0xB1 };
+                info.supported = true;
+                info.readVec = (1u << rn) | (1u << rm);
+                info.writeVec = (1u << rd);
+                markAllVecNonScalar();
+                if (dryRun) return true;
+                c->localGet(rl->vecLocal[rn]); c->localGet(rl->vecLocal[rm]);
+                c->simd(U ? kMaxU[sz] : kMaxS[sz]);
+                c->localGet(rl->vecLocal[rn]); c->localGet(rl->vecLocal[rm]);
+                c->simd(U ? kMinU[sz] : kMinS[sz]);
+                c->simd(kSub[sz]);
+                c->localSet(rl->vecLocal[rd]);
+                return true;
+            }
 
             // Floating-point 128-bit Vector (Q=1): FADD/FSUB/FMUL/FDIV/FMLA/FMLS/FMIN/FMAX (.4S / .2D)
-            // sz[1]=U-like, sz[0]=isD (0=.4S, 1=.2D)
             bool isD = (sz & 1u) != 0;
             uint32_t szHi = (sz >> 1) & 1u;
             if (opc == 0x1Au && U == 0u) { // FADD (szHi=0) / FSUB (szHi=1)
                 info.supported = true; info.readVec = (1u << rn) | (1u << rm); info.writeVec = (1u << rd);
+                markAllVecNonScalar();
                 if (dryRun) return true;
                 c->localGet(rl->vecLocal[rn]); c->localGet(rl->vecLocal[rm]);
                 c->simd(szHi ? (isD ? 0xF1u : 0xE5u) : (isD ? 0xF0u : 0xE4u));
@@ -1012,6 +1281,7 @@ bool tryEmitFpSimd(uint32_t raw, bool dryRun, FpSimdRegInfo& info,
             }
             if (opc == 0x1Bu && U == 1u && szHi == 0u) { // FMUL
                 info.supported = true; info.readVec = (1u << rn) | (1u << rm); info.writeVec = (1u << rd);
+                markAllVecNonScalar();
                 if (dryRun) return true;
                 c->localGet(rl->vecLocal[rn]); c->localGet(rl->vecLocal[rm]);
                 c->simd(isD ? 0xF2u : 0xE6u);
@@ -1020,6 +1290,7 @@ bool tryEmitFpSimd(uint32_t raw, bool dryRun, FpSimdRegInfo& info,
             }
             if (opc == 0x1Fu && U == 1u && szHi == 0u) { // FDIV
                 info.supported = true; info.readVec = (1u << rn) | (1u << rm); info.writeVec = (1u << rd);
+                markAllVecNonScalar();
                 if (dryRun) return true;
                 c->localGet(rl->vecLocal[rn]); c->localGet(rl->vecLocal[rm]);
                 c->simd(isD ? 0xF3u : 0xE7u);
@@ -1030,6 +1301,7 @@ bool tryEmitFpSimd(uint32_t raw, bool dryRun, FpSimdRegInfo& info,
                 info.supported = true;
                 info.readVec = (1u << rd) | (1u << rn) | (1u << rm);
                 info.writeVec = (1u << rd);
+                markAllVecNonScalar();
                 if (dryRun) return true;
                 c->localGet(rl->vecLocal[rd]);
                 c->localGet(rl->vecLocal[rn]); c->localGet(rl->vecLocal[rm]);
@@ -1040,6 +1312,7 @@ bool tryEmitFpSimd(uint32_t raw, bool dryRun, FpSimdRegInfo& info,
             }
             if ((opc == 0x1Eu || opc == 0x18u) && U == 0u) { // FMAX/FMIN/FMAXNM/FMINNM
                 info.supported = true; info.readVec = (1u << rn) | (1u << rm); info.writeVec = (1u << rd);
+                markAllVecNonScalar();
                 if (dryRun) return true;
                 c->localGet(rl->vecLocal[rn]); c->localGet(rl->vecLocal[rm]);
                 c->simd(szHi ? (isD ? 0xF4u : 0xE8u) : (isD ? 0xF5u : 0xE9u));
@@ -1049,19 +1322,20 @@ bool tryEmitFpSimd(uint32_t raw, bool dryRun, FpSimdRegInfo& info,
         }
     }
 
-    // 10. Advanced SIMD 128-bit (Q=1) Two-Reg Misc: FABS/FNEG/FSQRT/NOT
+    // 10. Advanced SIMD 128-bit (Q=1) Two-Reg Misc: NOT/FABS/FNEG/FSQRT/SADDLP/UADDLP/SADALP/UADALP
     if ((raw & 0xBF3FFC00u) == 0x0E205800u && bits32(raw, 30, 30) == 1u && bits32(raw, 29, 29) == 1u) {
         // NOT Vd.16B, Vn.16B (0x6E205800)
         info.supported = true; info.readVec = (1u << rn); info.writeVec = (1u << rd);
+        markAllVecNonScalar();
         if (dryRun) return true;
         c->localGet(rl->vecLocal[rn]); c->simd(0x4D); c->localSet(rl->vecLocal[rd]);
         return true;
     }
     if ((raw & 0x9FBFFC00u) == 0x0EA0F800u && bits32(raw, 30, 30) == 1u) {
-        // FABS (U=0,bit22=0), FNEG (U=1,bit22=0) -> wait: FABS=0x4EA0F800(.4S), FNEG=0x6EA0F800(.4S)
         uint32_t U = bits32(raw, 29, 29);
         bool isD = bits32(raw, 22, 22) != 0;
         info.supported = true; info.readVec = (1u << rn); info.writeVec = (1u << rd);
+        markAllVecNonScalar();
         if (dryRun) return true;
         c->localGet(rl->vecLocal[rn]);
         c->simd(U ? (isD ? 0xEDu : 0xE1u) : (isD ? 0xECu : 0xE0u));
@@ -1069,12 +1343,211 @@ bool tryEmitFpSimd(uint32_t raw, bool dryRun, FpSimdRegInfo& info,
         return true;
     }
     if ((raw & 0xBFBFFC00u) == 0x2EA1F800u && bits32(raw, 30, 30) == 1u) {
-        // FSQRT Vd.4S/2D, Vn.4S/2D (0x6EA1F800 / 0x6EE1F800)
         bool isD = bits32(raw, 22, 22) != 0;
         info.supported = true; info.readVec = (1u << rn); info.writeVec = (1u << rd);
+        markAllVecNonScalar();
         if (dryRun) return true;
         c->localGet(rl->vecLocal[rn]); c->simd(isD ? 0xEFu : 0xE3u); c->localSet(rl->vecLocal[rd]);
         return true;
+    }
+    // SADDLP/UADDLP (opc=0x02) & SADALP/UADALP (opc=0x06): 0 Q U 01110 sz(23:22) 10000 opc(16:12) 10 Rn Rd
+    if ((raw & 0x9F3E0C00u) == 0x0E200800u && bits32(raw, 30, 30) == 1u) {
+        uint32_t U = bits32(raw, 29, 29);
+        uint32_t sz = bits32(raw, 23, 22);
+        uint32_t opc = bits32(raw, 16, 12);
+        if ((opc == 0x02u || opc == 0x06u) && sz <= 1u) {
+            uint32_t extOp = (sz == 0u) ? (U ? 0x7Du : 0x7Cu) : (U ? 0x7Fu : 0x7Eu);
+            info.supported = true;
+            info.readVec = (1u << rn) | (opc == 0x06u ? (1u << rd) : 0u);
+            info.writeVec = (1u << rd);
+            markAllVecNonScalar();
+            if (dryRun) return true;
+            if (opc == 0x06u) { // SADALP / UADALP: vd = vd + extadd_pairwise(vn)
+                c->localGet(rl->vecLocal[rd]);
+                c->localGet(rl->vecLocal[rn]);
+                c->simd(extOp);
+                c->simd(sz == 0u ? 0x8Eu : 0xAEu); // i16x8.add / i32x4.add
+            } else { // SADDLP / UADDLP
+                c->localGet(rl->vecLocal[rn]);
+                c->simd(extOp);
+            }
+            c->localSet(rl->vecLocal[rd]);
+            return true;
+        }
+    }
+
+    // 10b. Advanced SIMD Across-Lanes (Q=1): UADDLV/SADDLV (opc=0x03), ADDV (opc=0x1B, U=0)
+    // Encoding: 0 Q U 01110 sz(23:22) 11000 opc(16:12) 10 Rn(9:5) Rd(4:0)
+    if ((raw & 0x9F3E0C00u) == 0x0E300800u && bits32(raw, 30, 30) == 1u) {
+        uint32_t U = bits32(raw, 29, 29);
+        uint32_t sz = bits32(raw, 23, 22);
+        uint32_t opc = bits32(raw, 16, 12);
+        if ((opc == 0x03u || (opc == 0x1Bu && U == 0u)) && sz <= 2u) {
+            info.supported = true;
+            info.readVec = (1u << rn);
+            info.writeVec = (1u << rd);
+            markAllVecNonScalar();
+            if (dryRun) return true;
+            c->localGet(rl->vecLocal[rn]);
+            if (sz == 0u) {
+                c->simd((opc == 0x03u && U == 0u) ? 0x7Cu : 0x7Du); // -> i16x8
+                c->simd((opc == 0x03u && U == 0u) ? 0x7Eu : 0x7Fu); // -> i32x4
+            } else if (sz == 1u) {
+                c->simd((opc == 0x03u && U == 0u) ? 0x7Eu : 0x7Fu); // -> i32x4
+            }
+            c->localSet(FuncRegLayout::kLocTmpV);
+            // Sum all 4 i32 lanes of kLocTmpV into i64 (signed for SADDLV, unsigned for UADDLV/ADDV)
+            const bool signedSum = (opc == 0x03u && U == 0u);
+            for (uint8_t lane = 0; lane < 4u; ++lane) {
+                c->localGet(FuncRegLayout::kLocTmpV);
+                c->simdLane(0x1B, lane); // i32x4.extract_lane
+                c->u8(signedSum ? 0xAC : 0xAD); // i64.extend_i32_s / _u
+                if (lane > 0u) c->u8(0x7C); // i64.add
+            }
+            if (opc == 0x1Bu) {
+                // ADDV masks to lane width (B/H/S)
+                if (sz == 0u)      { c->i64Const(0xFFLL); c->u8(0x83); }
+                else if (sz == 1u) { c->i64Const(0xFFFFLL); c->u8(0x83); }
+                else               { c->i64Const(0xFFFFFFFFLL); c->u8(0x83); }
+            }
+            c->localSet(FuncRegLayout::kLocR);
+            c->v128ConstZero();
+            c->localGet(FuncRegLayout::kLocR);
+            c->simdLane(0x1E, 0); // i64x2.replace_lane 0
+            c->localSet(rl->vecLocal[rd]);
+            return true;
+        }
+    }
+
+    // 10c. Advanced SIMD Modified Immediate: MOVI / MVNI / FMOV Vd.4S / Vd.2D, #imm (Q=0/1)
+    // Encoding: 0 Q(30) op(29) 0111100000 abc(18:16) cmode(15:12) 01 defgh(9:5) Rd(4:0)
+    if ((raw & 0x9FF80C00u) == 0x0F000400u) {
+        uint32_t Q = bits32(raw, 30, 30);
+        uint32_t op = bits32(raw, 29, 29);
+        uint32_t cmode = bits32(raw, 15, 12);
+        uint32_t imm8 = (bits32(raw, 18, 16) << 5) | bits32(raw, 9, 5);
+        uint8_t bytes[16]{};
+        bool matched = false;
+        if ((cmode & 1u) == 0u && cmode <= 6u) { // MOVI/MVNI .4S/.2S LSL #(cmode*4)
+            uint32_t val = imm8 << (cmode * 4u);
+            if (op) val = ~val;
+            for (int k = 0; k < 4; ++k) std::memcpy(bytes + k * 4, &val, 4);
+            matched = true;
+        } else if (cmode == 8u || cmode == 10u) { // MOVI/MVNI .8H/.4H LSL #((cmode-8)*4)
+            uint16_t val = static_cast<uint16_t>(imm8 << ((cmode - 8u) * 4u));
+            if (op) val = static_cast<uint16_t>(~val);
+            for (int k = 0; k < 8; ++k) std::memcpy(bytes + k * 2, &val, 2);
+            matched = true;
+        } else if (cmode == 12u || cmode == 13u) { // MOVI/MVNI .4S/.2S MSL #8/#16
+            uint32_t sh = (cmode == 12u) ? 8u : 16u;
+            uint32_t val = (imm8 << sh) | ((1u << sh) - 1u);
+            if (op) val = ~val;
+            for (int k = 0; k < 4; ++k) std::memcpy(bytes + k * 4, &val, 4);
+            matched = true;
+        } else if (cmode == 14u && op == 0u) { // MOVI .16B/.8B
+            std::memset(bytes, static_cast<uint8_t>(imm8), 16);
+            matched = true;
+        } else if (cmode == 14u && op == 1u) { // MOVI .2D/D (each bit expands to 0xFF or 0x00)
+            for (int k = 0; k < 8; ++k) {
+                uint8_t b = (imm8 & (1u << k)) ? 0xFFu : 0x00u;
+                bytes[k] = b;
+                bytes[k + 8] = b;
+            }
+            matched = true;
+        } else if (cmode == 15u && op == 0u) { // FMOV .4S/.2S, #imm8
+            uint32_t sign = (imm8 >> 7) & 1u;
+            uint32_t expB = (imm8 >> 6) & 1u;
+            uint32_t expRest = (imm8 >> 4) & 3u;
+            uint32_t frac = imm8 & 0xFu;
+            uint32_t exp8 = ((expB ^ 1u) << 7) | (expB ? 0x7Cu : 0x00u) | expRest;
+            uint32_t u = (sign << 31) | (exp8 << 23) | (frac << 19);
+            for (int k = 0; k < 4; ++k) std::memcpy(bytes + k * 4, &u, 4);
+            matched = true;
+        } else if (cmode == 15u && op == 1u && Q == 1u) { // FMOV .2D, #imm8
+            uint32_t sign = (imm8 >> 7) & 1u;
+            uint32_t expB = (imm8 >> 6) & 1u;
+            uint32_t expRest = (imm8 >> 4) & 3u;
+            uint32_t frac = imm8 & 0xFu;
+            uint64_t exp11 = ((static_cast<uint64_t>(expB ^ 1u)) << 10) |
+                             (expB ? 0x3FCULL : 0ULL) | expRest;
+            uint64_t u = (static_cast<uint64_t>(sign) << 63) | (exp11 << 52) | (static_cast<uint64_t>(frac) << 48);
+            std::memcpy(bytes, &u, 8);
+            std::memcpy(bytes + 8, &u, 8);
+            matched = true;
+        }
+        if (matched) {
+            if (Q == 0u) std::memset(bytes + 8, 0, 8);
+            bool isZeroD = (Q == 0u && op == 1u && cmode == 14u && imm8 == 0u);
+            info.supported = true;
+            info.writeVec = (1u << rd);
+            if (!isZeroD) markAllVecNonScalar();
+            if (dryRun) return true;
+            if (isZeroD && rl->isScalarF32(rd)) {
+                c->f32Const(0.0f);
+                c->localSet(rl->vecLocal[rd]);
+            } else {
+                c->v128ConstBytes(bytes);
+                c->localSet(rl->vecLocal[rd]);
+            }
+            return true;
+        }
+    }
+
+    // 10d. Advanced SIMD DUP (element): DUP Vd.T, Vn.Ts[index] (Q=0/1)
+    // Encoding: 0 Q(30) 0 01110000 imm5(20:16) 000001 Rn(9:5) Rd(4:0)
+    if ((raw & 0xBFE0FC00u) == 0x0E000400u) {
+        uint32_t Q = bits32(raw, 30, 30);
+        uint32_t imm5 = bits32(raw, 20, 16);
+        uint32_t esz = 0, idx = 0;
+        if (imm5 & 1u)      { esz = 1u; idx = imm5 >> 1; }
+        else if (imm5 & 2u) { esz = 2u; idx = imm5 >> 2; }
+        else if (imm5 & 4u) { esz = 4u; idx = imm5 >> 3; }
+        else if (imm5 & 8u) { esz = 8u; idx = imm5 >> 4; }
+        if (esz != 0u && (Q == 1u || esz <= 4u) && (idx + 1u) * esz <= 16u) {
+            info.supported = true;
+            info.readVec = (1u << rn);
+            info.writeVec = (1u << rd);
+            markAllVecNonScalar();
+            if (dryRun) return true;
+            uint8_t lanes[16];
+            uint32_t baseByte = idx * esz;
+            for (uint32_t k = 0; k < 16u; ++k) {
+                if (Q == 0u && k >= 8u) lanes[k] = 16u; // zero from second v128
+                else lanes[k] = static_cast<uint8_t>(baseByte + (k % esz));
+            }
+            c->localGet(rl->vecLocal[rn]);
+            if (Q == 0u) c->v128ConstZero();
+            else         c->localGet(rl->vecLocal[rn]);
+            c->simdShuffle(lanes);
+            c->localSet(rl->vecLocal[rd]);
+            return true;
+        }
+    }
+
+    // 10e. Advanced SIMD UMOV / SMOV (element -> GPR): 0 Q 0 01110000 imm5 001 op(12) 11 Rn Rd
+    if ((raw & 0xBFE0EC00u) == 0x0E002C00u) {
+        uint32_t Q = bits32(raw, 30, 30);
+        uint32_t isU = bits32(raw, 12, 12); // 1=UMOV, 0=SMOV
+        uint32_t imm5 = bits32(raw, 20, 16);
+        uint32_t esz = 0, idx = 0;
+        if (imm5 & 1u)      { esz = 1u; idx = imm5 >> 1; }
+        else if (imm5 & 2u) { esz = 2u; idx = imm5 >> 2; }
+        else if (imm5 & 4u) { esz = 4u; idx = imm5 >> 3; }
+        else if (imm5 & 8u && Q == 1u && isU == 1u) { esz = 8u; idx = imm5 >> 4; }
+        if (esz != 0u && (idx + 1u) * esz <= 16u) {
+            info.supported = true;
+            info.readVec = (1u << rn);
+            if (rd < 31) info.writeGpr = (1u << rd);
+            markAllVecNonScalar();
+            if (dryRun) return true;
+            c->localGet(rl->vecLocal[rn]);
+            if (esz == 1u)      { c->simdLane(isU ? 0x16u : 0x15u, static_cast<uint8_t>(idx)); c->u8(isU ? 0xAD : 0xAC); }
+            else if (esz == 2u) { c->simdLane(isU ? 0x19u : 0x18u, static_cast<uint8_t>(idx)); c->u8(isU ? 0xAD : 0xAC); }
+            else if (esz == 4u) { c->simdLane(0x1Bu, static_cast<uint8_t>(idx)); c->u8(isU ? 0xAD : 0xAC); }
+            else                { c->simdLane(0x1Du, static_cast<uint8_t>(idx)); }
+            emitSetXFromTop(*c, *rl, rd, Q != 0u, false);
+            return true;
+        }
     }
 
     // 11. DUP Vd.<T>, Rn (general register broadcast, Q=1): 01001110000 imm5(20:16) 000011 Rn Rd
@@ -1090,6 +1563,7 @@ bool tryEmitFpSimd(uint32_t raw, bool dryRun, FpSimdRegInfo& info,
             info.supported = true;
             if (rn < 31) info.readGpr = (1u << rn);
             info.writeVec = (1u << rd);
+            markAllVecNonScalar();
             if (dryRun) return true;
             emitGetX(*c, *rl, rn, false);
             if (!is64Lane) c->u8(0xA7); // i32.wrap_i64
@@ -1100,8 +1574,6 @@ bool tryEmitFpSimd(uint32_t raw, bool dryRun, FpSimdRegInfo& info,
     }
 
     // 12. LD1 / ST1 single 128-bit register ({Vt.16B/8H/4S/2D}, [Xn] / [Xn], #16)
-    // Non-post-index: 0 Q(30) 0011000 L(22) 000000 0111 size(11:10) Rn(9:5) Rt(4:0)
-    // Post-index #16: 0 Q(30) 0011001 L(22) 011111 0111 size(11:10) Rn(9:5) Rt(4:0)
     if (bits32(raw, 30, 30) == 1u && ((raw & 0xFFBFFC00u) == 0x4C007000u ||
                                       (raw & 0xFFBFFC00u) == 0x4C9F7000u)) {
         bool isLoad = bits32(raw, 22, 22) != 0;
@@ -1111,6 +1583,7 @@ bool tryEmitFpSimd(uint32_t raw, bool dryRun, FpSimdRegInfo& info,
         else { info.readGpr = (1u << rn); if (postInc) info.writeGpr = (1u << rn); }
         if (isLoad) info.writeVec = (1u << rd);
         else        info.readVec = (1u << rd);
+        markAllVecNonScalar();
         if (dryRun) return true;
         emitGetX(*c, *rl, rn, true);
         c->localSet(FuncRegLayout::kLocB);
@@ -1224,18 +1697,19 @@ bool isInlineFpMath(AotLeafLibcKind k) {
     return k >= AotLeafLibcKind::kFabs && k <= AotLeafLibcKind::kFmaxf;
 }
 
-// Emit balanced binary search tree over sorted relOffs -> returns tableIdx (0..N-1) or -1
-void emitBinaryResolveNode(WasmBuf& c, const std::vector<uint32_t>& rels, size_t lo, size_t hi) {
+// Emit balanced binary search tree over sorted (relOff, tableIdx) pairs -> returns tableIdx or -1
+void emitBinaryResolveNode(WasmBuf& c, const std::vector<std::pair<uint32_t, uint32_t>>& pairs,
+                           size_t lo, size_t hi) {
     if (lo >= hi) {
         c.i32Const(-1);
         return;
     }
     if (hi - lo == 1) {
         c.localGet(0);
-        c.i32Const(static_cast<int32_t>(rels[lo]));
+        c.i32Const(static_cast<int32_t>(pairs[lo].first));
         c.u8(0x46); // i32.eq
         c.u8(0x04); c.u8(0x7F);
-        c.i32Const(static_cast<int32_t>(lo));
+        c.i32Const(static_cast<int32_t>(pairs[lo].second));
         c.u8(0x05);
         c.i32Const(-1);
         c.u8(0x0B);
@@ -1243,21 +1717,466 @@ void emitBinaryResolveNode(WasmBuf& c, const std::vector<uint32_t>& rels, size_t
     }
     size_t mid = lo + (hi - lo) / 2;
     c.localGet(0);
-    c.i32Const(static_cast<int32_t>(rels[mid]));
+    c.i32Const(static_cast<int32_t>(pairs[mid].first));
     c.u8(0x49); // i32.lt_u
     c.u8(0x04); c.u8(0x7F);
-    emitBinaryResolveNode(c, rels, lo, mid);
+    emitBinaryResolveNode(c, pairs, lo, mid);
     c.u8(0x05);
-    emitBinaryResolveNode(c, rels, mid, hi);
+    emitBinaryResolveNode(c, pairs, mid, hi);
     c.u8(0x0B);
 }
 
 WasmBuf buildResolveLocalFunc(const std::vector<uint32_t>& sortedRels) {
     WasmBuf c;
     c.u32(0); // 0 extra locals; param 0 = rel (i32)
-    emitBinaryResolveNode(c, sortedRels, 0, sortedRels.size());
+    const size_t n = sortedRels.size();
+    // O(1) br_table hash dispatch for chunks with 4..512 functions (eliminates
+    // unpredictable binary-search branches on polymorphic vtable/BLR dispatch!).
+    if (n >= 4u && n <= 512u) {
+        uint32_t shiftBits = 3u; // M = 8..1024
+        while ((1u << shiftBits) < n * 2u && shiftBits < 10u) ++shiftBits;
+        const uint32_t M = 1u << shiftBits;
+        const uint32_t rshift = 32u - shiftBits;
+        static constexpr uint32_t kMults[4] = {
+            0x9e3779b1u, 0x85ebca6bu, 0xc2b2ae35u, 0x27d4eb2fu
+        };
+        uint32_t bestMult = kMults[0];
+        size_t bestMax = SIZE_MAX;
+        std::vector<std::vector<std::pair<uint32_t, uint32_t>>> bestBuckets;
+        for (uint32_t mult : kMults) {
+            std::vector<std::vector<std::pair<uint32_t, uint32_t>>> bkts(M);
+            size_t curMax = 0;
+            for (size_t i = 0; i < n; ++i) {
+                uint32_t h = static_cast<uint32_t>(((sortedRels[i] >> 2) * mult) >> rshift);
+                bkts[h].push_back({sortedRels[i], static_cast<uint32_t>(i)});
+                if (bkts[h].size() > curMax) curMax = bkts[h].size();
+            }
+            if (curMax < bestMax) {
+                bestMax = curMax;
+                bestMult = mult;
+                bestBuckets = std::move(bkts);
+                if (bestMax <= 1u) break;
+            }
+        }
+        // Assign dense block indices 1..B to non-empty buckets; 0 = empty ($miss).
+        std::vector<uint32_t> nonEmptyList;
+        nonEmptyList.reserve(n);
+        std::vector<uint32_t> slotTarget(M, 0u);
+        for (uint32_t s = 0; s < M; ++s) {
+            if (!bestBuckets[s].empty()) {
+                nonEmptyList.push_back(s);
+                slotTarget[s] = static_cast<uint32_t>(nonEmptyList.size()); // 1..B
+            }
+        }
+        const uint32_t B = static_cast<uint32_t>(nonEmptyList.size());
+        // Open (B + 1) nested void blocks: depth 0 = $miss, depth 1..B = bucket 0..B-1
+        for (uint32_t k = 0; k <= B; ++k) {
+            c.u8(0x02); c.u8(0x40);
+        }
+        // hash = ((rel >> 2) * bestMult) >>> rshift
+        c.localGet(0);
+        c.i32Const(2);
+        c.u8(0x76); // i32.shr_u
+        c.i32Const(static_cast<int32_t>(bestMult));
+        c.u8(0x6C); // i32.mul
+        c.i32Const(static_cast<int32_t>(rshift));
+        c.u8(0x76); // i32.shr_u
+        c.u8(0x0E); // br_table
+        c.u32(M);
+        for (uint32_t s = 0; s < M; ++s) c.u32(slotTarget[s]);
+        c.u32(0u); // default -> $miss
+        // Close $miss (depth 0)
+        c.u8(0x0B);
+        c.i32Const(-1);
+        c.u8(0x0F); // return -1
+        // Close each non-empty bucket block 0..B-1
+        for (uint32_t k = 0; k < B; ++k) {
+            c.u8(0x0B);
+            const auto& entries = bestBuckets[nonEmptyList[k]];
+            for (const auto& kv : entries) {
+                c.localGet(0);
+                c.i32Const(static_cast<int32_t>(kv.first));
+                c.u8(0x46); // i32.eq
+                c.u8(0x04); c.u8(0x40);
+                c.i32Const(static_cast<int32_t>(kv.second));
+                c.u8(0x0F); // return tableIdx
+                c.u8(0x0B);
+            }
+            c.i32Const(-1);
+            c.u8(0x0F); // return -1
+        }
+        c.i32Const(-1);
+        c.u8(0x0B);
+        return c;
+    }
+    std::vector<std::pair<uint32_t, uint32_t>> pairs;
+    pairs.reserve(n);
+    for (size_t i = 0; i < n; ++i) pairs.push_back({sortedRels[i], static_cast<uint32_t>(i)});
+    std::sort(pairs.begin(), pairs.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    emitBinaryResolveNode(c, pairs, 0, n);
     c.u8(0x0B);
     return c;
+}
+
+// =============================================================================
+// Wave 4: Pure-ALU Register-ABI Fast-Leaf Compiler ((i64,i64,i64,i64) -> i64)
+// Compiles pure register-only ARM64 leaf functions (e.g. C++ virtual methods,
+// hash/transform/getter callbacks) with ZERO mem1 loads/stores & ZERO status checks!
+// =============================================================================
+struct FastLeafCompiled {
+    bool ok = false;
+    uint32_t readArgMask = 0;  // subset of 0x0F (x0..x3) read before written
+    uint32_t clobberMask = 0;  // subset of 0x0007FFFE (x1..x18) written
+    WasmBuf body;
+};
+
+FastLeafCompiled tryCompileFastLeaf(uint32_t funcRelOff, const uint8_t* code, uint32_t byteSize) {
+    FastLeafCompiled res{};
+    if (!code || byteSize < 4u || byteSize > 256u || (byteSize & 3u) != 0u) return res;
+    const uint32_t nInsns = byteSize >> 2;
+    std::vector<Arm64Insn> insns(nInsns);
+    for (uint32_t i = 0; i < nInsns; ++i) {
+        uint32_t raw = 0;
+        std::memcpy(&raw, code + i * 4u, 4);
+        insns[i] = decodeArm64Insn(raw, funcRelOff + i * 4u);
+    }
+    if (insns[nInsns - 1u].op != Arm64Op::kRet || insns[nInsns - 1u].rn != 30u) return res;
+
+    uint32_t writtenSoFar = 0u;
+    uint32_t readBeforeWrite = 0u;
+    uint32_t allWritten = 0u;
+    auto checkRead = [&](uint8_t r) -> bool {
+        if (r == 31u) return true; // XZR
+        uint32_t bit = 1u << r;
+        if ((writtenSoFar & bit) == 0u) {
+            if (r > 3u) return false; // reads non-arg reg (x4..x30) before writing it!
+            readBeforeWrite |= bit;
+        }
+        return true;
+    };
+    auto checkWrite = [&](uint8_t r) -> bool {
+        if (r == 31u) return true; // XZR sink
+        if (r > 18u) return false; // never allow modifying callee-saved x19..x30
+        uint32_t bit = 1u << r;
+        writtenSoFar |= bit;
+        allWritten |= bit;
+        return true;
+    };
+
+    for (uint32_t i = 0; i + 1u < nInsns; ++i) {
+        const auto& ins = insns[i];
+        if (ins.setFlags) return res;
+        switch (ins.op) {
+            case Arm64Op::kNop: break;
+            case Arm64Op::kAdr:
+            case Arm64Op::kMovz:
+            case Arm64Op::kMovn:
+                if (!checkWrite(ins.rd)) return res;
+                break;
+            case Arm64Op::kMovk:
+                if (!checkRead(ins.rd) || !checkWrite(ins.rd)) return res;
+                break;
+            case Arm64Op::kAddImm: case Arm64Op::kSubImm:
+            case Arm64Op::kAndImm: case Arm64Op::kOrrImm: case Arm64Op::kEorImm:
+            case Arm64Op::kUbfm: case Arm64Op::kSbfm:
+                if ((ins.op == Arm64Op::kAddImm || ins.op == Arm64Op::kSubImm) &&
+                    (ins.rn == 31u || ins.rd == 31u)) return res; // SP!
+                if (!checkRead(ins.rn) || !checkWrite(ins.rd)) return res;
+                break;
+            case Arm64Op::kBfm:
+                if (!checkRead(ins.rd) || !checkRead(ins.rn) || !checkWrite(ins.rd)) return res;
+                break;
+            case Arm64Op::kAddReg: case Arm64Op::kSubReg:
+            case Arm64Op::kAndReg: case Arm64Op::kOrrReg: case Arm64Op::kEorReg:
+            case Arm64Op::kLslv: case Arm64Op::kLsrv: case Arm64Op::kAsrv: case Arm64Op::kRorv:
+            case Arm64Op::kExtr:
+                if (!checkRead(ins.rn) || !checkRead(ins.rm) || !checkWrite(ins.rd)) return res;
+                break;
+            case Arm64Op::kAddExt: case Arm64Op::kSubExt:
+                if (ins.rn == 31u || ins.rd == 31u) return res; // SP!
+                if (!checkRead(ins.rn) || !checkRead(ins.rm) || !checkWrite(ins.rd)) return res;
+                break;
+            case Arm64Op::kMadd: case Arm64Op::kMsub:
+                if (!checkRead(ins.rn) || !checkRead(ins.rm) || !checkRead(ins.ra) || !checkWrite(ins.rd)) return res;
+                break;
+            default:
+                return res;
+        }
+    }
+
+    // Params 0..3 = x0..x3; allocate extra i64 locals for written scratch regs in x4..x18
+    uint32_t locMap[19];
+    for (uint32_t r = 0; r < 4u; ++r) locMap[r] = r;
+    uint32_t extraLocs = 0u;
+    for (uint32_t r = 4u; r < 19u; ++r) {
+        if (allWritten & (1u << r)) locMap[r] = 4u + extraLocs++;
+        else locMap[r] = ~0u;
+    }
+
+    WasmBuf& b = res.body;
+    if (extraLocs > 0u) {
+        b.u32(1);
+        b.u32(extraLocs); b.u8(0x7E); // i64
+    } else {
+        b.u32(0);
+    }
+
+    auto getR = [&](uint8_t r) {
+        if (r == 31u) b.i64Const(0);
+        else b.localGet(locMap[r]);
+    };
+    auto setR = [&](uint8_t r, bool is64) {
+        if (r == 31u) { b.u8(0x1A); return; }
+        if (!is64) { b.i64Const(0xFFFFFFFFLL); b.u8(0x83); }
+        b.localSet(locMap[r]);
+    };
+
+    // Track compile-time constant registers in Fast-Leaf to fold MOVZ + MOVK* into 1 i64.const!
+    bool regIsConst[19]{};
+    uint64_t regConstVal[19]{};
+    // Pre-mark MOVZ/MOVN followed by MOVK(s) on the same reg with no intervening reads of that reg
+    std::vector<uint8_t> skipConstInit(nInsns, 0u);
+    std::vector<uint8_t> emitFoldedConst(nInsns, 0u);
+    std::vector<uint64_t> foldedConstVal(nInsns, 0ULL);
+    for (uint32_t i = 0; i + 1u < nInsns; ++i) {
+        const auto& ins = insns[i];
+        if ((ins.op == Arm64Op::kMovz || ins.op == Arm64Op::kMovn) && ins.rd < 19u) {
+            uint64_t curVal = (ins.op == Arm64Op::kMovz)
+                ? (ins.imm << ins.shiftAmt)
+                : ~(ins.imm << ins.shiftAmt);
+            if (!ins.is64) curVal &= 0xFFFFFFFFULL;
+            uint8_t targetR = ins.rd;
+            uint32_t lastMovk = i;
+            bool okFold = true;
+            for (uint32_t j = i + 1u; j + 1u < nInsns; ++j) {
+                const auto& nj = insns[j];
+                if (nj.op == Arm64Op::kMovk && nj.rd == targetR) {
+                    uint64_t m = ~(0xFFFFULL << nj.shiftAmt);
+                    curVal = (curVal & m) | (nj.imm << nj.shiftAmt);
+                    if (!nj.is64) curVal &= 0xFFFFFFFFULL;
+                    lastMovk = j;
+                } else {
+                    // Stop if nj reads or writes targetR
+                    bool readsT = (nj.rn == targetR || nj.rm == targetR ||
+                                   ((nj.op == Arm64Op::kMadd || nj.op == Arm64Op::kMsub) && nj.ra == targetR) ||
+                                   ((nj.op == Arm64Op::kMovk || nj.op == Arm64Op::kBfm) && nj.rd == targetR));
+                    bool writesT = (nj.rd == targetR);
+                    if (readsT || writesT) break;
+                }
+            }
+            if (okFold && lastMovk > i) {
+                skipConstInit[i] = 1u;
+                for (uint32_t j = i + 1u; j < lastMovk; ++j) {
+                    if (insns[j].op == Arm64Op::kMovk && insns[j].rd == targetR) skipConstInit[j] = 1u;
+                }
+                emitFoldedConst[lastMovk] = 1u;
+                foldedConstVal[lastMovk] = curVal;
+            }
+        }
+    }
+    (void)regIsConst; (void)regConstVal;
+
+    for (uint32_t i = 0; i + 1u < nInsns; ++i) {
+        if (skipConstInit[i]) continue;
+        const auto& ins = insns[i];
+        const bool is64 = (ins.is64 != 0);
+        if (emitFoldedConst[i]) {
+            b.i64Const(static_cast<int64_t>(foldedConstVal[i]));
+            setR(ins.rd, true);
+            continue;
+        }
+        switch (ins.op) {
+            case Arm64Op::kNop: break;
+            case Arm64Op::kAdr:
+                emitPicAddr(b, static_cast<int64_t>(ins.imm));
+                setR(ins.rd, true);
+                break;
+            case Arm64Op::kMovz:
+                b.i64Const(static_cast<int64_t>(ins.imm << ins.shiftAmt));
+                setR(ins.rd, is64);
+                break;
+            case Arm64Op::kMovn: {
+                uint64_t v = ~(ins.imm << ins.shiftAmt);
+                if (!is64) v &= 0xFFFFFFFFULL;
+                b.i64Const(static_cast<int64_t>(v));
+                setR(ins.rd, is64);
+                break;
+            }
+            case Arm64Op::kMovk: {
+                uint64_t m = ~(0xFFFFULL << ins.shiftAmt);
+                getR(ins.rd);
+                b.i64Const(static_cast<int64_t>(m)); b.u8(0x83);
+                b.i64Const(static_cast<int64_t>(ins.imm << ins.shiftAmt)); b.u8(0x84);
+                setR(ins.rd, is64);
+                break;
+            }
+            case Arm64Op::kAddImm:
+            case Arm64Op::kSubImm:
+                getR(ins.rn);
+                b.i64Const(static_cast<int64_t>(ins.imm));
+                b.u8(ins.op == Arm64Op::kSubImm ? 0x7D : 0x7C);
+                setR(ins.rd, is64);
+                break;
+            case Arm64Op::kAndImm:
+            case Arm64Op::kOrrImm:
+            case Arm64Op::kEorImm:
+                getR(ins.rn);
+                b.i64Const(static_cast<int64_t>(ins.imm));
+                b.u8(ins.op == Arm64Op::kAndImm ? 0x83 : (ins.op == Arm64Op::kOrrImm ? 0x84 : 0x85));
+                setR(ins.rd, is64);
+                break;
+            case Arm64Op::kAddReg:
+            case Arm64Op::kSubReg:
+                getR(ins.rn);
+                getR(ins.rm);
+                emitShiftVal(b, is64, ins.shiftType, ins.shiftAmt);
+                b.u8(ins.op == Arm64Op::kSubReg ? 0x7D : 0x7C);
+                setR(ins.rd, is64);
+                break;
+            case Arm64Op::kAddExt:
+            case Arm64Op::kSubExt:
+                getR(ins.rn);
+                getR(ins.rm);
+                emitExtendVal(b, ins.extType, ins.shiftAmt);
+                b.u8(ins.op == Arm64Op::kSubExt ? 0x7D : 0x7C);
+                setR(ins.rd, is64);
+                break;
+            case Arm64Op::kAndReg:
+            case Arm64Op::kOrrReg:
+            case Arm64Op::kEorReg:
+                getR(ins.rn);
+                getR(ins.rm);
+                emitShiftVal(b, is64, ins.shiftType, ins.shiftAmt);
+                if (ins.invRm) { b.i64Const(-1); b.u8(0x85); }
+                b.u8(ins.op == Arm64Op::kAndReg ? 0x83 : (ins.op == Arm64Op::kOrrReg ? 0x84 : 0x85));
+                setR(ins.rd, is64);
+                break;
+            case Arm64Op::kMadd:
+            case Arm64Op::kMsub:
+                getR(ins.ra);
+                getR(ins.rn);
+                getR(ins.rm);
+                b.u8(0x7E);
+                b.u8(ins.op == Arm64Op::kMsub ? 0x7D : 0x7C);
+                setR(ins.rd, is64);
+                break;
+            case Arm64Op::kLslv:
+            case Arm64Op::kLsrv:
+            case Arm64Op::kAsrv:
+            case Arm64Op::kRorv:
+                getR(ins.rn);
+                if (!is64) b.u8(0xA7);
+                getR(ins.rm);
+                if (!is64) {
+                    b.u8(0xA7);
+                    if (ins.op == Arm64Op::kLslv) b.u8(0x74);
+                    else if (ins.op == Arm64Op::kLsrv) b.u8(0x76);
+                    else if (ins.op == Arm64Op::kAsrv) b.u8(0x75);
+                    else b.u8(0x78);
+                    b.u8(0xAD);
+                } else {
+                    if (ins.op == Arm64Op::kLslv) b.u8(0x86);
+                    else if (ins.op == Arm64Op::kLsrv) b.u8(0x88);
+                    else if (ins.op == Arm64Op::kAsrv) b.u8(0x87);
+                    else b.u8(0x8A);
+                }
+                setR(ins.rd, is64);
+                break;
+            case Arm64Op::kUbfm:
+            case Arm64Op::kSbfm: {
+                const bool isS = (ins.op == Arm64Op::kSbfm);
+                const uint32_t width = is64 ? 64u : 32u;
+                const uint32_t r = ins.immr;
+                const uint32_t s = ins.imms;
+                getR(ins.rn);
+                if (!is64) { b.i64Const(0xFFFFFFFFLL); b.u8(0x83); }
+                if (s >= r) {
+                    uint32_t fieldW = s - r + 1u;
+                    if (isS) {
+                        uint32_t shl = 64u - (r + fieldW);
+                        if (shl > 0) { b.i64Const(shl); b.u8(0x86); }
+                        b.i64Const(64u - fieldW); b.u8(0x87);
+                    } else {
+                        if (r > 0) { b.i64Const(r); b.u8(0x88); }
+                        if (fieldW < 64u) {
+                            b.i64Const(static_cast<int64_t>((1ULL << fieldW) - 1ULL));
+                            b.u8(0x83);
+                        }
+                    }
+                } else {
+                    uint32_t shl = width - r;
+                    uint32_t fieldW = s + 1u;
+                    if (isS) {
+                        b.i64Const(64u - fieldW); b.u8(0x86);
+                        b.i64Const(64u - fieldW - shl); b.u8(0x87);
+                    } else {
+                        if (fieldW < 64u) {
+                            b.i64Const(static_cast<int64_t>((1ULL << fieldW) - 1ULL));
+                            b.u8(0x83);
+                        }
+                        b.i64Const(shl); b.u8(0x86);
+                    }
+                }
+                setR(ins.rd, is64);
+                break;
+            }
+            case Arm64Op::kBfm: {
+                const uint32_t width = is64 ? 64u : 32u;
+                const uint32_t r = ins.immr;
+                const uint32_t s = ins.imms;
+                getR(ins.rd);
+                if (!is64) { b.i64Const(0xFFFFFFFFLL); b.u8(0x83); }
+                if (s >= r) {
+                    uint32_t fw = s - r + 1u;
+                    uint64_t m = (fw >= 64u) ? ~0ULL : ((1ULL << fw) - 1ULL);
+                    b.i64Const(static_cast<int64_t>(~m)); b.u8(0x83);
+                    getR(ins.rn);
+                    if (r > 0) { b.i64Const(r); b.u8(0x88); }
+                    b.i64Const(static_cast<int64_t>(m)); b.u8(0x83);
+                    b.u8(0x84);
+                } else {
+                    uint32_t shl = width - r;
+                    uint32_t fw = s + 1u;
+                    uint64_t m = (fw >= 64u) ? ~0ULL : ((1ULL << fw) - 1ULL);
+                    b.i64Const(static_cast<int64_t>(~(m << shl))); b.u8(0x83);
+                    getR(ins.rn);
+                    b.i64Const(static_cast<int64_t>(m)); b.u8(0x83);
+                    b.i64Const(shl); b.u8(0x86);
+                    b.u8(0x84);
+                }
+                setR(ins.rd, is64);
+                break;
+            }
+            case Arm64Op::kExtr: {
+                uint32_t sh = ins.shiftAmt;
+                if (sh == 0) {
+                    getR(ins.rm);
+                } else if (ins.rn == ins.rm) {
+                    getR(ins.rm);
+                    if (!is64) { b.u8(0xA7); b.i32Const(sh); b.u8(0x78); b.u8(0xAD); }
+                    else       { b.i64Const(sh); b.u8(0x8A); }
+                } else {
+                    uint32_t w = is64 ? 64u : 32u;
+                    getR(ins.rm);
+                    if (!is64) { b.i64Const(0xFFFFFFFFLL); b.u8(0x83); }
+                    b.i64Const(sh); b.u8(0x88);
+                    getR(ins.rn);
+                    b.i64Const(w - sh); b.u8(0x86);
+                    b.u8(0x84);
+                }
+                setR(ins.rd, is64);
+                break;
+            }
+            default:
+                return res;
+        }
+    }
+    b.localGet(0); // return x0
+    b.u8(0x0B);    // end
+    res.ok = true;
+    res.readArgMask = readBeforeWrite & 0x0Fu;
+    res.clobberMask = allWritten & ~1u;
+    return res;
 }
 
 WasmBuf buildMemcpyOrMoveHelper(const WasmAotCompileOptions& opts, const ChunkLayout& layout, bool isMove) {
@@ -1694,12 +2613,14 @@ CompiledFuncBody compileOneFunction(
             case Arm64Op::kLdrVecImm:
                 markReadG(ins.rn, true);
                 rl.writeVecMask |= (1u << ins.rd);
+                if (ins.memSize != 4) rl.nonScalarF32VecMask |= (1u << ins.rd);
                 if (ins.writeback) markWriteG(ins.rn, true);
                 hasSimd = true;
                 break;
             case Arm64Op::kStrVecImm:
                 markReadG(ins.rn, true);
                 rl.readVecMask |= (1u << ins.rd);
+                if (ins.memSize != 4) rl.nonScalarF32VecMask |= (1u << ins.rd);
                 if (ins.writeback) markWriteG(ins.rn, true);
                 hasSimd = true;
                 break;
@@ -1707,27 +2628,32 @@ CompiledFuncBody compileOneFunction(
                 markReadG(ins.rn, true);
                 markReadG(ins.rm, false);
                 rl.writeVecMask |= (1u << ins.rd);
+                if (ins.memSize != 4) rl.nonScalarF32VecMask |= (1u << ins.rd);
                 hasSimd = true;
                 break;
             case Arm64Op::kStrVecReg:
                 markReadG(ins.rn, true);
                 markReadG(ins.rm, false);
                 rl.readVecMask |= (1u << ins.rd);
+                if (ins.memSize != 4) rl.nonScalarF32VecMask |= (1u << ins.rd);
                 hasSimd = true;
                 break;
             case Arm64Op::kLdrVecLit:
                 rl.writeVecMask |= (1u << ins.rd);
+                if (ins.memSize != 4) rl.nonScalarF32VecMask |= (1u << ins.rd);
                 hasSimd = true;
                 break;
             case Arm64Op::kLdpVec:
                 markReadG(ins.rn, true);
                 rl.writeVecMask |= (1u << ins.rd) | (1u << ins.ra);
+                if (ins.memSize != 4) rl.nonScalarF32VecMask |= (1u << ins.rd) | (1u << ins.ra);
                 if (ins.writeback) markWriteG(ins.rn, true);
                 hasSimd = true;
                 break;
             case Arm64Op::kStpVec:
                 markReadG(ins.rn, true);
                 rl.readVecMask |= (1u << ins.rd) | (1u << ins.ra);
+                if (ins.memSize != 4) rl.nonScalarF32VecMask |= (1u << ins.rd) | (1u << ins.ra);
                 if (ins.writeback) markWriteG(ins.rn, true);
                 hasSimd = true;
                 break;
@@ -1738,6 +2664,7 @@ CompiledFuncBody compileOneFunction(
             case Arm64Op::kVecMov:
                 rl.readVecMask |= (1u << ins.rn);
                 rl.writeVecMask |= (1u << ins.rd);
+                rl.nonScalarF32VecMask |= (1u << ins.rn) | (1u << ins.rd);
                 hasSimd = true;
                 break;
             case Arm64Op::kFpSimd:
@@ -1747,6 +2674,7 @@ CompiledFuncBody compileOneFunction(
                     rl.writeGprMask |= fpInfos[i].writeGpr;
                     rl.readVecMask |= fpInfos[i].readVec;
                     rl.writeVecMask |= fpInfos[i].writeVec;
+                    rl.nonScalarF32VecMask |= fpInfos[i].nonScalarF32Vec;
                     if (fpInfos[i].usesSp) rl.usesSp = true;
                     if (fpInfos[i].writesSp) { rl.usesSp = true; rl.writesSp = true; }
                     hasSimd = true;
@@ -1813,6 +2741,7 @@ CompiledFuncBody compileOneFunction(
                 markWriteG(30, false);
                 uint32_t tgt32 = static_cast<uint32_t>(ins.imm);
                 auto pltIt = pltMap.find(tgt32);
+                bool willReturnHere = false;
                 if (opts.enableLeafLibcInline && pltIt != pltMap.end()) {
                     if (isInlineFpMath(pltIt->second)) {
                         rl.readVecMask |= 0x3u;
@@ -1822,18 +2751,20 @@ CompiledFuncBody compileOneFunction(
                         rl.writeGprMask |= 0x1u;
                     }
                     hasInlineLibc = true;
+                    willReturnHere = true;
                 } else if (chunkRelToWasmFnIdx.count(tgt32)) {
                     hasIntraCalls = true;
+                    willReturnHere = true;
                 } else {
                     hasSideExits = true;
+                    willReturnHere = opts.useCrossDispatchImport;
                 }
-                if (i + 1u < nInsns) isLeader[i + 1u] = 1;
+                if (!willReturnHere && i + 1u < nInsns) isLeader[i + 1u] = 1;
                 break;
             }
             case Arm64Op::kBlr:
                 markReadG(ins.rn, false);
                 markWriteG(30, false);
-                if (i + 1u < nInsns) isLeader[i + 1u] = 1;
                 break;
             case Arm64Op::kBr:
                 markReadG(ins.rn, false);
@@ -1915,11 +2846,15 @@ CompiledFuncBody compileOneFunction(
                 ended = true;
                 break;
             }
-            if (ins.op == Arm64Op::kBl || ins.op == Arm64Op::kBlr) {
-                if (i + 1u < nInsns) bb.succs.push_back(insnToBb[i + 1u]);
-                else bb.exitsToHost = true;
-                ended = true;
-                break;
+            if (ins.op == Arm64Op::kBl && !opts.useCrossDispatchImport) {
+                uint32_t tgt32 = static_cast<uint32_t>(ins.imm);
+                bool inChunkOrLibc = (opts.enableLeafLibcInline && pltMap.count(tgt32)) ||
+                                     chunkRelToWasmFnIdx.count(tgt32);
+                if (!inChunkOrLibc) {
+                    bb.exitsToHost = true;
+                    ended = true;
+                    break;
+                }
             }
         }
         if (!ended) {
@@ -1931,8 +2866,10 @@ CompiledFuncBody compileOneFunction(
     // 4. Opt 2: Iterative Backward-Liveness Dead NZCV Elimination + Compare-Branch/Select Fusion
     std::vector<uint8_t> flagNeeded(nInsns, 1);
     std::vector<uint8_t> nzcvDeadAfter(nInsns, 0);
-    std::vector<uint8_t> fusedProducer(nInsns, 0); // 1 = emit direct compare into kLocTmpI32 instead of NZCV
-    std::vector<uint8_t> fusedConsumer(nInsns, 0); // 1 = read kLocTmpI32 instead of emitCondCheck(kLocNzcv)
+    std::vector<uint8_t> fusedProducer(nInsns, 0); // 1 = emit direct compare into kLocFusedCond instead of NZCV
+    std::vector<uint8_t> fusedConsumer(nInsns, 0); // 1 = read kLocFusedCond instead of emitCondCheck(kLocNzcv)
+    std::vector<uint8_t> fusedCondArr(nInsns, 0);  // condition code for fusedProducer[i]
+    std::vector<int32_t> fusedDeferredProd(nInsns, -1); // for instructions inside (i, j) needing cold-bailout NZCV
     if (opts.enableDeadNzcvElim) {
         std::vector<uint8_t> bbUse(nBlocks, 0), bbDef(nBlocks, 0);
         for (uint32_t b = 0; b < nBlocks; ++b) {
@@ -1996,7 +2933,8 @@ CompiledFuncBody compileOneFunction(
             }
         }
 
-        // Fuse (CMP/SUBS/ADDS/ANDS + immediate B.cc or CSEL/CSINC/CSINV/CSNEG) when NZCV is dead after consumer!
+        // Fuse (CMP/SUBS/ADDS/ANDS + same-BB B.cc or CSEL/CSINC/CSINV/CSNEG) when NZCV is dead after consumer!
+        // Supports BOTH adjacent (j == i + 1) AND non-adjacent Clang-scheduled loops (j > i + 1)!
         auto canFuseCond = [](const Arm64Insn& prod, uint8_t cond) -> bool {
             uint8_t base = cond & 0xEu;
             if (prod.op == Arm64Op::kSubImm || prod.op == Arm64Op::kSubReg || prod.op == Arm64Op::kSubExt) {
@@ -2008,31 +2946,372 @@ CompiledFuncBody compileOneFunction(
             }
             return false;
         };
+        auto insnWrittenGpr = [&](uint32_t idx) -> uint32_t {
+            const auto& in = insns[idx];
+            switch (in.op) {
+                case Arm64Op::kBl: case Arm64Op::kBlr: case Arm64Op::kBr:
+                case Arm64Op::kRet: case Arm64Op::kInvalid: case Arm64Op::kSvc:
+                    return 0xFFFFFFFFu;
+                case Arm64Op::kNop: case Arm64Op::kB: case Arm64Op::kBCond:
+                case Arm64Op::kCbz: case Arm64Op::kCbnz: case Arm64Op::kTbz:
+                case Arm64Op::kTbnz: case Arm64Op::kMsr:
+                    return 0u;
+                case Arm64Op::kStrImm: case Arm64Op::kStrReg: case Arm64Op::kStp:
+                case Arm64Op::kStlr: case Arm64Op::kStrVecImm: case Arm64Op::kStrVecReg:
+                case Arm64Op::kStpVec: case Arm64Op::kLdrVecImm: case Arm64Op::kLdrVecReg:
+                case Arm64Op::kLdrVecLit: case Arm64Op::kLdpVec:
+                    return (in.writeback != 0 && in.rn < 31u) ? (1u << in.rn) : 0u;
+                case Arm64Op::kLdp: {
+                    uint32_t m = 0u;
+                    if (in.rd < 31u) m |= (1u << in.rd);
+                    if (in.ra < 31u) m |= (1u << in.ra);
+                    if (in.writeback != 0 && in.rn < 31u) m |= (1u << in.rn);
+                    return m;
+                }
+                case Arm64Op::kStxr: case Arm64Op::kCas:
+                    return (in.rm < 31u) ? (1u << in.rm) : 0u;
+                default: {
+                    if (fpInfos[idx].supported) return fpInfos[idx].writeGpr;
+                    uint32_t m = (in.rd < 31u) ? (1u << in.rd) : 0u;
+                    if (in.writeback != 0 && in.rn < 31u) m |= (1u << in.rn);
+                    return m;
+                }
+            }
+        };
+        auto insnCanBail = [&](uint32_t idx) -> bool {
+            const auto& in = insns[idx];
+            switch (in.op) {
+                case Arm64Op::kLdrImm: case Arm64Op::kStrImm: case Arm64Op::kLdrReg: case Arm64Op::kStrReg:
+                case Arm64Op::kLdrLit: case Arm64Op::kLdp: case Arm64Op::kStp:
+                case Arm64Op::kLdar: case Arm64Op::kStlr: case Arm64Op::kLdxr: case Arm64Op::kStxr:
+                case Arm64Op::kCas: case Arm64Op::kLdadd:
+                case Arm64Op::kLdrVecImm: case Arm64Op::kStrVecImm: case Arm64Op::kLdrVecReg:
+                case Arm64Op::kStrVecReg: case Arm64Op::kLdrVecLit: case Arm64Op::kLdpVec: case Arm64Op::kStpVec:
+                    return true;
+                case Arm64Op::kFpSimd:
+                    return (fpInfos[idx].usesSp || ((in.raw & 0xFFBFFC00u) == 0x4C007000u) ||
+                            ((in.raw & 0xFFBFFC00u) == 0x4C9F7000u));
+                default:
+                    return false;
+            }
+        };
         for (uint32_t b = 0; b < nBlocks; ++b) {
             for (uint32_t i = blocks[b].startIdx; i + 1u < blocks[b].endIdx; ++i) {
-                if (!insnSupported[i] || !insnSupported[i + 1u]) continue;
+                if (!insnSupported[i]) continue;
                 const auto& p = insns[i];
-                const auto& c = insns[i + 1u];
                 if (!p.setFlags || !flagNeeded[i]) continue;
-                if (!nzcvDeadAfter[i + 1u]) continue;
-                bool isCons = (c.op == Arm64Op::kBCond || c.op == Arm64Op::kCsel ||
-                               c.op == Arm64Op::kCsinc || c.op == Arm64Op::kCsinv ||
-                               c.op == Arm64Op::kCsneg);
-                if (isCons && canFuseCond(p, c.cond)) {
-                    fusedProducer[i] = 1;
-                    fusedConsumer[i + 1u] = 1;
-                    flagNeeded[i] = 0;
-                    out.flagsEliminated++;
+                // Find the unique in-BB consumer j > i with no intervening NZCV reader/writer/call/branch
+                bool isPureCmp = (p.rd == 31u) &&
+                    (p.op == Arm64Op::kSubImm || p.op == Arm64Op::kSubReg || p.op == Arm64Op::kSubExt);
+                uint32_t cmpSrcMask = 0u;
+                if (isPureCmp) {
+                    if (p.rn < 31u) cmpSrcMask |= (1u << p.rn);
+                    if ((p.op == Arm64Op::kSubReg || p.op == Arm64Op::kSubExt) && p.rm < 31u) {
+                        cmpSrcMask |= (1u << p.rm);
+                    }
+                }
+                bool sawBail = false;
+                bool cmpSrcClobbered = false;
+                for (uint32_t j = i + 1u; j < blocks[b].endIdx; ++j) {
+                    if (!insnSupported[j]) break;
+                    const auto& c = insns[j];
+                    if (insnReadsNzcv(c, fpInfos[j])) {
+                        bool isCons = (c.op == Arm64Op::kBCond || c.op == Arm64Op::kCsel ||
+                                       c.op == Arm64Op::kCsinc || c.op == Arm64Op::kCsinv ||
+                                       c.op == Arm64Op::kCsneg);
+                        bool bailSafe = (!sawBail) || (isPureCmp && !cmpSrcClobbered);
+                        if (isCons && nzcvDeadAfter[j] && canFuseCond(p, c.cond) && bailSafe) {
+                            fusedProducer[i] = 1;
+                            fusedConsumer[j] = 1;
+                            fusedCondArr[i] = c.cond;
+                            flagNeeded[i] = 0;
+                            out.flagsEliminated++;
+                            if (sawBail && isPureCmp) {
+                                for (uint32_t k = i + 1u; k < j; ++k) {
+                                    fusedDeferredProd[k] = static_cast<int32_t>(i);
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    if (insnWritesNzcv(c, fpInfos[j]) ||
+                        c.op == Arm64Op::kBl || c.op == Arm64Op::kBlr || c.op == Arm64Op::kBr ||
+                        c.op == Arm64Op::kRet || c.op == Arm64Op::kB || c.op == Arm64Op::kCbz ||
+                        c.op == Arm64Op::kCbnz || c.op == Arm64Op::kTbz || c.op == Arm64Op::kTbnz) {
+                        break;
+                    }
+                    if (insnCanBail(j)) sawBail = true;
+                    if (isPureCmp && (insnWrittenGpr(j) & cmpSrcMask) != 0u) cmpSrcClobbered = true;
                 }
             }
         }
-        // If no flag-setting instruction survived, we don't even write NZCV!
-        if (out.flagsTotal > 0 && out.flagsTotal == out.flagsEliminated) {
+        // If no flag-setting instruction survived (and no cold-bailout deferred CMP needs kLocNzcv),
+        // we don't even write NZCV!
+        bool anyDeferredCmp = false;
+        for (int32_t dp : fusedDeferredProd) { if (dp >= 0) { anyDeferredCmp = true; break; } }
+        if (out.flagsTotal > 0 && out.flagsTotal == out.flagsEliminated && !anyDeferredCmp) {
             rl.writesNzcv = false;
         }
     } else {
         for (uint32_t i = 0; i < nInsns; ++i) {
             if (insnSupported[i] && insnWritesNzcv(insns[i], fpInfos[i])) out.flagsTotal++;
+        }
+    }
+
+    // 4b. Forward reachability of written vector regs per BB so:
+    //  (1) early-return paths (e.g. cbz -> ret) never flush unwritten scalarF32 regs;
+    //  (2) prologue STR/STP D, [sp] in ANY non-loop entry block (e.g. BB 1 after cbz) is proven
+    //      to precede every write to that vector register!
+    std::vector<uint32_t> bbGenWriteVec(nBlocks, 0u);
+    std::vector<uint32_t> bbMayWriteVecIn(nBlocks, 0u);
+    std::vector<uint32_t> bbMayWriteVecOut(nBlocks, 0u);
+    for (uint32_t b = 0; b < nBlocks; ++b) {
+        uint32_t g = 0u;
+        for (uint32_t i = blocks[b].startIdx; i < blocks[b].endIdx; ++i) {
+            if (!insnSupported[i]) continue;
+            const auto& in = insns[i];
+            if (in.op == Arm64Op::kLdrVecImm || in.op == Arm64Op::kLdrVecReg ||
+                in.op == Arm64Op::kLdrVecLit || in.op == Arm64Op::kDupVec ||
+                in.op == Arm64Op::kVecMov) {
+                g |= (1u << in.rd);
+            } else if (in.op == Arm64Op::kLdpVec) {
+                g |= (1u << in.rd) | (1u << in.ra);
+            } else if (in.op == Arm64Op::kFpSimd && fpInfos[i].supported) {
+                g |= fpInfos[i].writeVec;
+            } else if (in.op == Arm64Op::kBl || in.op == Arm64Op::kBlr) {
+                g |= rl.writeVecMask;
+            }
+        }
+        bbGenWriteVec[b] = g;
+        bbMayWriteVecOut[b] = g;
+    }
+    {
+        bool ch = true;
+        while (ch) {
+            ch = false;
+            for (uint32_t b = 0; b < nBlocks; ++b) {
+                uint32_t outM = bbMayWriteVecIn[b] | bbGenWriteVec[b];
+                if (outM != bbMayWriteVecOut[b]) { bbMayWriteVecOut[b] = outM; ch = true; }
+                for (uint32_t s : blocks[b].succs) {
+                    uint32_t nIn = bbMayWriteVecIn[s] | outM;
+                    if (nIn != bbMayWriteVecIn[s]) { bbMayWriteVecIn[s] = nIn; ch = true; }
+                }
+            }
+        }
+    }
+
+    // 4c. Scalar-F32 Preservation across AAPCS64 Callee-Save `STR/STP/LDR/LDP D, [sp]`!
+    // Functions like `bench_so_fp_matrix` save d8..d12 on [sp] in prologue (even in BB 1 after
+    // an early-exit `cbz`) & restore before RET, while using s8..s12 purely as scalar f32 in loops.
+    // Handle D save/restore directly against mem1 so s8..s12 stay pure Wasm f32 locals!
+    if (nBlocks > 0u && rl.nonScalarF32VecMask != 0u) {
+        uint32_t scalarF32UseMask = 0u;
+        uint32_t badCalleeDMask = 0u;
+        std::vector<uint8_t> bbEndsInRet(nBlocks, 0u);
+        for (uint32_t b = 0; b < nBlocks; ++b) {
+            if (blocks[b].endIdx > blocks[b].startIdx &&
+                insnSupported[blocks[b].endIdx - 1u] &&
+                insns[blocks[b].endIdx - 1u].op == Arm64Op::kRet) {
+                bbEndsInRet[b] = 1u;
+            }
+        }
+        for (uint32_t b = 0; b < nBlocks; ++b) {
+            uint32_t writtenSoFar = bbMayWriteVecIn[b];
+            for (uint32_t i = blocks[b].startIdx; i < blocks[b].endIdx; ++i) {
+                if (!insnSupported[i]) continue;
+                const auto& in = insns[i];
+                if ((in.op == Arm64Op::kStrVecImm || in.op == Arm64Op::kStpVec) &&
+                    in.memSize == 8 && in.rn == 31u) {
+                    uint32_t vm = (1u << in.rd) | (in.op == Arm64Op::kStpVec ? (1u << in.ra) : 0u);
+                    if ((writtenSoFar & vm) != 0u) badCalleeDMask |= (writtenSoFar & vm);
+                } else if ((in.op == Arm64Op::kLdrVecImm || in.op == Arm64Op::kLdpVec) &&
+                           in.memSize == 8 && in.rn == 31u) {
+                    uint32_t vm = (1u << in.rd) | (in.op == Arm64Op::kLdpVec ? (1u << in.ra) : 0u);
+                    if (!bbEndsInRet[b]) {
+                        badCalleeDMask |= vm;
+                    } else {
+                        for (uint32_t k = i + 1u; k < blocks[b].endIdx; ++k) {
+                            const auto& nk = insns[k];
+                            uint32_t touch = 0u;
+                            if (nk.op == Arm64Op::kFpSimd) {
+                                touch = fpInfos[k].readVec | fpInfos[k].writeVec;
+                            } else if (nk.op == Arm64Op::kLdrVecImm || nk.op == Arm64Op::kStrVecImm ||
+                                       nk.op == Arm64Op::kLdrVecReg || nk.op == Arm64Op::kStrVecReg ||
+                                       nk.op == Arm64Op::kLdrVecLit || nk.op == Arm64Op::kDupVec) {
+                                touch = (1u << nk.rd);
+                            } else if (nk.op == Arm64Op::kLdpVec || nk.op == Arm64Op::kStpVec) {
+                                touch = (1u << nk.rd) | (1u << nk.ra);
+                            } else if (nk.op == Arm64Op::kVecMov) {
+                                touch = (1u << nk.rd) | (1u << nk.rn);
+                            }
+                            if (touch & vm) { badCalleeDMask |= (touch & vm); }
+                        }
+                    }
+                    writtenSoFar |= vm;
+                } else if (in.op == Arm64Op::kLdrVecImm || in.op == Arm64Op::kStrVecImm ||
+                           in.op == Arm64Op::kLdrVecReg || in.op == Arm64Op::kStrVecReg ||
+                           in.op == Arm64Op::kLdrVecLit) {
+                    if (in.memSize == 4) scalarF32UseMask |= (1u << in.rd);
+                    else                 badCalleeDMask |= (1u << in.rd);
+                    if (in.op != Arm64Op::kStrVecImm && in.op != Arm64Op::kStrVecReg) {
+                        writtenSoFar |= (1u << in.rd);
+                    }
+                } else if (in.op == Arm64Op::kLdpVec || in.op == Arm64Op::kStpVec) {
+                    uint32_t vm = (1u << in.rd) | (1u << in.ra);
+                    if (in.memSize == 4) scalarF32UseMask |= vm;
+                    else                 badCalleeDMask |= vm;
+                    if (in.op == Arm64Op::kLdpVec) writtenSoFar |= vm;
+                } else if (in.op == Arm64Op::kDupVec) {
+                    writtenSoFar |= (1u << in.rd);
+                } else if (in.op == Arm64Op::kVecMov) {
+                    badCalleeDMask |= (1u << in.rd) | (1u << in.rn);
+                    writtenSoFar |= (1u << in.rd);
+                } else if (in.op == Arm64Op::kFpSimd && fpInfos[i].supported) {
+                    uint32_t allV = fpInfos[i].readVec | fpInfos[i].writeVec;
+                    scalarF32UseMask |= (allV & ~fpInfos[i].nonScalarF32Vec);
+                    badCalleeDMask |= fpInfos[i].nonScalarF32Vec;
+                    writtenSoFar |= fpInfos[i].writeVec;
+                } else if (in.op == Arm64Op::kBl || in.op == Arm64Op::kBlr) {
+                    writtenSoFar |= rl.writeVecMask;
+                }
+            }
+        }
+        uint32_t promoteMask = rl.nonScalarF32VecMask & scalarF32UseMask & ~badCalleeDMask;
+        if (promoteMask != 0u) {
+            rl.calleeSaveDMask = promoteMask;
+            rl.nonScalarF32VecMask &= ~promoteMask;
+        }
+    }
+
+    // 4d. Wave 4: Backward GPR liveness for layout.fastLeafClobberMask at BLR sites!
+    // Allows BLR to dispatch pure-ALU leaf virtual methods via register-to-register table 1
+    // (ZERO mem1 spill/reload, ZERO x30 write, ZERO status check) whenever no clobbered
+    // scratch register (e.g. x8, x9) is read after the BLR before being overwritten!
+    std::vector<uint8_t> canFastLeafBlr(nInsns, 0u);
+    if (layout.numFastLeafs > 0u && rl.usesSp && (rl.writeGprMask & (1u << 30)) != 0u) {
+        bool hasAnyBlr = false;
+        for (uint32_t i = 0; i < nInsns; ++i) {
+            if (insnSupported[i] && insns[i].op == Arm64Op::kBlr) { hasAnyBlr = true; break; }
+        }
+        if (hasAnyBlr) {
+            const uint32_t clobMask = layout.fastLeafClobberMask;
+            auto getInsnRwGpr = [&](uint32_t idx, uint32_t& rM, uint32_t& wM) {
+                rM = 0u; wM = 0u;
+                const auto& in = insns[idx];
+                auto mr = [&](uint8_t r) { if (r < 31u) rM |= (1u << r); };
+                auto mw = [&](uint8_t r) { if (r < 31u) wM |= (1u << r); };
+                if (in.op == Arm64Op::kFpSimd) {
+                    rM = fpInfos[idx].readGpr; wM = fpInfos[idx].writeGpr; return;
+                }
+                switch (in.op) {
+                    case Arm64Op::kNop: case Arm64Op::kClrex: case Arm64Op::kB: case Arm64Op::kBCond:
+                        break;
+                    case Arm64Op::kAdr: case Arm64Op::kMovz: case Arm64Op::kMovn: case Arm64Op::kLdrLit:
+                    case Arm64Op::kMrs:
+                        mw(in.rd); break;
+                    case Arm64Op::kMovk: case Arm64Op::kBfm:
+                        mr(in.rd); mr(in.rn); mw(in.rd); break;
+                    case Arm64Op::kAddImm: case Arm64Op::kSubImm:
+                    case Arm64Op::kAndImm: case Arm64Op::kOrrImm: case Arm64Op::kEorImm:
+                    case Arm64Op::kUbfm: case Arm64Op::kSbfm:
+                    case Arm64Op::kRbit: case Arm64Op::kRev:
+                    case Arm64Op::kClz:
+                        mr(in.rn); mw(in.rd); break;
+                    case Arm64Op::kAddReg: case Arm64Op::kSubReg: case Arm64Op::kAddExt: case Arm64Op::kSubExt:
+                    case Arm64Op::kAdc: case Arm64Op::kSbc:
+                    case Arm64Op::kAndReg: case Arm64Op::kOrrReg: case Arm64Op::kEorReg:
+                    case Arm64Op::kUdiv: case Arm64Op::kSdiv:
+                    case Arm64Op::kLslv: case Arm64Op::kLsrv: case Arm64Op::kAsrv: case Arm64Op::kRorv:
+                    case Arm64Op::kExtr: case Arm64Op::kCsel: case Arm64Op::kCsinc: case Arm64Op::kCsinv:
+                    case Arm64Op::kCsneg: case Arm64Op::kSmulh: case Arm64Op::kUmulh:
+                        mr(in.rn); mr(in.rm); mw(in.rd); break;
+                    case Arm64Op::kMadd: case Arm64Op::kMsub: case Arm64Op::kSmaddl: case Arm64Op::kUmaddl:
+                        mr(in.rn); mr(in.rm); mr(in.ra); mw(in.rd); break;
+                    case Arm64Op::kCcmpReg: case Arm64Op::kCcmnReg:
+                        mr(in.rn); mr(in.rm); break;
+                    case Arm64Op::kCcmpImm: case Arm64Op::kCcmnImm:
+                        mr(in.rn); break;
+                    case Arm64Op::kLdrImm: case Arm64Op::kLdar: case Arm64Op::kLdxr:
+                        mr(in.rn); mw(in.rd); if (in.writeback) mw(in.rn); break;
+                    case Arm64Op::kStrImm: case Arm64Op::kStlr:
+                        mr(in.rn); mr(in.rd); if (in.writeback) mw(in.rn); break;
+                    case Arm64Op::kLdrReg:
+                        mr(in.rn); mr(in.rm); mw(in.rd); break;
+                    case Arm64Op::kStrReg:
+                        mr(in.rn); mr(in.rm); mr(in.rd); break;
+                    case Arm64Op::kLdp:
+                        mr(in.rn); mw(in.rd); mw(in.ra); if (in.writeback) mw(in.rn); break;
+                    case Arm64Op::kStp:
+                        mr(in.rn); mr(in.rd); mr(in.ra); if (in.writeback) mw(in.rn); break;
+                    case Arm64Op::kLdrVecImm: case Arm64Op::kStrVecImm: case Arm64Op::kLdpVec: case Arm64Op::kStpVec:
+                        mr(in.rn); if (in.writeback) mw(in.rn); break;
+                    case Arm64Op::kLdrVecReg: case Arm64Op::kStrVecReg:
+                        mr(in.rn); mr(in.rm); break;
+                    case Arm64Op::kLdrVecLit: case Arm64Op::kDupVec: case Arm64Op::kVecMov:
+                        break;
+                    case Arm64Op::kCbz: case Arm64Op::kCbnz: case Arm64Op::kTbz: case Arm64Op::kTbnz:
+                    case Arm64Op::kMsr:
+                        mr(in.rd); break;
+                    case Arm64Op::kRet: case Arm64Op::kBr:
+                        mr(in.rn); break;
+                    case Arm64Op::kBl:
+                        rM = 0xFFu; wM = 0x7FFFFu; break; // AAPCS64 call reads x0..x7, clobbers x0..x18
+                    case Arm64Op::kBlr:
+                        mr(in.rn); rM |= 0xFFu; wM = 0x7FFFFu; break;
+                    default:
+                        rM = clobMask; break; // conservative
+                }
+                rM &= clobMask;
+                wM &= clobMask;
+            };
+
+            std::vector<uint32_t> gUse(nBlocks, 0u), gDef(nBlocks, 0u);
+            for (uint32_t b = 0; b < nBlocks; ++b) {
+                uint32_t killed = 0u;
+                for (uint32_t i = blocks[b].startIdx; i < blocks[b].endIdx; ++i) {
+                    if (!insnSupported[i]) { gUse[b] |= (clobMask & ~killed); break; }
+                    uint32_t rM = 0u, wM = 0u;
+                    getInsnRwGpr(i, rM, wM);
+                    gUse[b] |= (rM & ~killed);
+                    gDef[b] |= wM;
+                    killed |= wM;
+                }
+            }
+            std::vector<uint32_t> gLiveIn(nBlocks, 0u), gLiveOut(nBlocks, 0u);
+            bool chg = true;
+            while (chg) {
+                chg = false;
+                for (int b = static_cast<int>(nBlocks) - 1; b >= 0; --b) {
+                    // On normal AAPCS64 RET, x8..x18 are volatile scratch regs; only x1..x7 conservatively live-out.
+                    // On non-RET side-exit, all clobMask regs are conservatively live-out.
+                    uint32_t outL = 0u;
+                    if (blocks[b].exitsToHost) {
+                        bool isRetExit = (blocks[b].endIdx > blocks[b].startIdx &&
+                                          insnSupported[blocks[b].endIdx - 1u] &&
+                                          insns[blocks[b].endIdx - 1u].op == Arm64Op::kRet);
+                        outL = isRetExit ? (clobMask & 0xFEu) : clobMask;
+                    }
+                    for (uint32_t s : blocks[b].succs) outL |= gLiveIn[s];
+                    uint32_t inL = gUse[b] | (outL & ~gDef[b]);
+                    if (outL != gLiveOut[b] || inL != gLiveIn[b]) {
+                        gLiveOut[b] = outL;
+                        gLiveIn[b] = inL;
+                        chg = true;
+                    }
+                }
+            }
+            for (uint32_t b = 0; b < nBlocks; ++b) {
+                uint32_t live = gLiveOut[b];
+                for (int i = static_cast<int>(blocks[b].endIdx) - 1; i >= static_cast<int>(blocks[b].startIdx); --i) {
+                    if (!insnSupported[i]) { live = clobMask; continue; }
+                    if (insns[i].op == Arm64Op::kBlr && (live & clobMask) == 0u) {
+                        canFastLeafBlr[i] = 1u;
+                    }
+                    uint32_t rM = 0u, wM = 0u;
+                    getInsnRwGpr(static_cast<uint32_t>(i), rM, wM);
+                    live = rM | (live & ~wM);
+                }
+            }
         }
     }
 
@@ -2043,36 +3322,43 @@ CompiledFuncBody compileOneFunction(
     rl.emitLocalDecls(body);
 
     // Load only used registers from mem1 into dense Wasm locals + pin arenaHi32 & budget in locals!
+    const bool singleBlockFast = (nBlocks == 1u && !hasLoops && !hasSideExits);
     emitLoadUsedRegs(body, opts, rl);
     body.globalGet(kGlobArenaHi32);
     body.localSet(FuncRegLayout::kLocArenaHi);
-    body.globalGet(kGlobBudget);
-    body.localSet(FuncRegLayout::kLocBudget);
-    body.i32Const(0);
-    body.localSet(FuncRegLayout::kLocBbIdx);
-
-    // Main basic-block dispatch loop $L (safepoint/budget checked on exact-PC backedges)
-    body.u8(0x03); body.u8(0x40); // loop $L
-
-    // Open (nBlocks + 1) nested blocks for br_table dispatch
-    for (uint32_t k = 0; k <= nBlocks; ++k) {
-        body.u8(0x02); body.u8(0x40);
+    body.globalGet(kGlobSoBase);
+    body.localSet(FuncRegLayout::kLocSoBase);
+    if (hasLoops) {
+        body.globalGet(kGlobBudget);
+        body.localSet(FuncRegLayout::kLocBudget);
     }
-    body.localGet(FuncRegLayout::kLocBbIdx);
-    body.u8(0x0E); // br_table
-    body.u32(nBlocks);
-    for (uint32_t b = 0; b < nBlocks; ++b) body.u32(b);
-    body.u32(nBlocks);
+    if (!singleBlockFast) {
+        body.i32Const(0);
+        body.localSet(FuncRegLayout::kLocBbIdx);
+
+        // Main basic-block dispatch loop $L (safepoint/budget checked on exact-PC backedges)
+        body.u8(0x03); body.u8(0x40); // loop $L
+
+        // Open (nBlocks + 1) nested blocks for br_table dispatch
+        for (uint32_t k = 0; k <= nBlocks; ++k) {
+            body.u8(0x02); body.u8(0x40);
+        }
+        body.localGet(FuncRegLayout::kLocBbIdx);
+        body.u8(0x0E); // br_table
+        body.u32(nBlocks);
+        for (uint32_t b = 0; b < nBlocks; ++b) body.u32(b);
+        body.u32(nBlocks);
+    }
 
     auto emitBackedgeCheck = [&](uint32_t targetRelOff) {
-        // Pure register decrement! Zero global/memory traffic except once every 1024 iterations!
+        // Pure register decrement! Zero global/memory traffic except once every 4096 iterations!
         body.localGet(FuncRegLayout::kLocBudget);
         body.i32Const(1);
         body.u8(0x6B);
         body.localTee(FuncRegLayout::kLocBudget);
-        body.i32Const(1023);
+        body.i32Const(4095);
         body.u8(0x71); // i32.and
-        body.u8(0x45); // i32.eqz -> fires every 1024 backedges
+        body.u8(0x45); // i32.eqz -> fires every 4096 backedges
         body.u8(0x04); body.u8(0x40);
         body.localGet(FuncRegLayout::kLocBudget);
         body.globalSet(kGlobBudget);
@@ -2136,7 +3422,7 @@ CompiledFuncBody compileOneFunction(
                 }
             }
         }
-        body.localSet(FuncRegLayout::kLocTmpI32);
+        body.localSet(FuncRegLayout::kLocFusedCond);
     };
 
     auto emitFusedResultCond = [&](bool is64, uint8_t cond) {
@@ -2153,7 +3439,41 @@ CompiledFuncBody compileOneFunction(
             else if (cond == 0x4u) { body.i64Const(0); body.u8(0x53); } // lt_s 0
             else                   { body.i64Const(0); body.u8(0x59); } // ge_s 0
         }
-        body.localSet(FuncRegLayout::kLocTmpI32);
+        body.localSet(FuncRegLayout::kLocFusedCond);
+    };
+
+    // Cold-path helper: materialize exact NZCV for a deferred non-adjacent CMP right before bailout!
+    auto emitDeferredCmpFlags = [&](int32_t prodIdx) {
+        if (prodIdx < 0) return;
+        const auto& p = insns[static_cast<uint32_t>(prodIdx)];
+        const bool p64 = (p.is64 != 0);
+        if (p.op == Arm64Op::kSubImm) {
+            emitGetX(body, rl, p.rn, true);
+            body.localTee(FuncRegLayout::kLocA);
+            body.i64Const(static_cast<int64_t>(p.imm));
+            body.localTee(FuncRegLayout::kLocB);
+            body.u8(0x7D);
+            body.localSet(FuncRegLayout::kLocR);
+            emitSetSubFlags(body, p64, FuncRegLayout::kLocA, FuncRegLayout::kLocB, FuncRegLayout::kLocR);
+        } else if (p.op == Arm64Op::kSubReg) {
+            emitGetX(body, rl, p.rn, false);
+            body.localTee(FuncRegLayout::kLocA);
+            emitGetX(body, rl, p.rm, false);
+            emitShiftVal(body, p64, p.shiftType, p.shiftAmt);
+            body.localTee(FuncRegLayout::kLocB);
+            body.u8(0x7D);
+            body.localSet(FuncRegLayout::kLocR);
+            emitSetSubFlags(body, p64, FuncRegLayout::kLocA, FuncRegLayout::kLocB, FuncRegLayout::kLocR);
+        } else if (p.op == Arm64Op::kSubExt) {
+            emitGetX(body, rl, p.rn, true);
+            body.localTee(FuncRegLayout::kLocA);
+            emitGetX(body, rl, p.rm, false);
+            emitExtendVal(body, p.extType, p.shiftAmt);
+            body.localTee(FuncRegLayout::kLocB);
+            body.u8(0x7D);
+            body.localSet(FuncRegLayout::kLocR);
+            emitSetSubFlags(body, p64, FuncRegLayout::kLocA, FuncRegLayout::kLocB, FuncRegLayout::kLocR);
+        }
     };
 
     auto emitInlineFpMathCall = [&](AotLeafLibcKind kind) {
@@ -2194,25 +3514,232 @@ CompiledFuncBody compileOneFunction(
         }
     };
 
-    auto emitIndirectOrCrossCall = [&](uint32_t nextRelOff, bool isCall, uint32_t locTargetVa) {
-        // Set LR for BLR/BL, flush all live regs to mem1
+    // Inline static mem2 direct-mapped hash lookup (0 function call, 0 br_table mispredict!)
+    // Input: rel32 in kLocTmpI32. Leaves resolved tableIdx (0..N-1 or -1) in kLocTmpI32 and on stack.
+    auto emitResolveLocalInline = [&]() {
+        if (layout.hasMem2Hash) {
+            const uint32_t rshift = 32u - layout.mem2HashShiftBits;
+            // slot8 = (((rel32 >>> 2) * mult) >>> rshift) << 3
+            body.localGet(FuncRegLayout::kLocTmpI32);
+            body.i32Const(2); body.u8(0x76); // i32.shr_u
+            body.i32Const(static_cast<int32_t>(layout.mem2HashMult));
+            body.u8(0x6C); // i32.mul
+            body.i32Const(static_cast<int32_t>(rshift));
+            body.u8(0x76); // i32.shr_u
+            body.i32Const(3); body.u8(0x74); // i32.shl (* 8 bytes per entry)
+            body.loadMem2I64(0);
+            body.localTee(FuncRegLayout::kLocB); // entry = (tableIdx << 32) | relOff
+            body.u8(0xA7); // (i32)entry == relOff?
+            body.localGet(FuncRegLayout::kLocTmpI32);
+            body.u8(0x46); // i32.eq
+            body.u8(0x04); body.u8(0x7F); // if (result i32)
+            body.localGet(FuncRegLayout::kLocB);
+            body.i64Const(32); body.u8(0x88); body.u8(0xA7); // tableIdx!
+            body.u8(0x05); // collision or miss -> fallback to exact fnResolveLocal
+            body.localGet(FuncRegLayout::kLocTmpI32);
+            body.call(layout.fnResolveLocal);
+            body.u8(0x0B);
+            body.localTee(FuncRegLayout::kLocTmpI32);
+        } else {
+            body.localGet(FuncRegLayout::kLocTmpI32);
+            body.call(layout.fnResolveLocal);
+            body.localTee(FuncRegLayout::kLocTmpI32);
+        }
+    };
+
+    auto emitIndirectOrCrossCall = [&](uint32_t nextRelOff, bool isCall, uint32_t locTargetVa,
+                                       bool canFastLeaf = false) {
+        if (isCall && canFastLeaf && layout.numFastLeafs > 0u) {
+            // Wave 4b Ultra-Fast Register-ABI Fast-Leaf BLR path!
+            // Uses pinned kLocSoBase (0 global.get!) + single-branch mem2 direct hit check!
+            body.localGet(locTargetVa);
+            body.localGet(FuncRegLayout::kLocSoBase);
+            body.u8(0x7D); // rel64 = targetVa - soBase
+            body.localTee(FuncRegLayout::kLocR);
+            if (layout.hasMem2Hash) {
+                const uint32_t rshift = 32u - layout.mem2HashShiftBits;
+                // Compute mem2 slot from low32(rel64) unconditionally (always in [0, M*8) < 64 KiB!)
+                body.u8(0xA7);
+                body.i32Const(2); body.u8(0x76);
+                body.i32Const(static_cast<int32_t>(layout.mem2HashMult));
+                body.u8(0x6C);
+                body.i32Const(static_cast<int32_t>(rshift));
+                body.u8(0x76);
+                body.i32Const(3); body.u8(0x74);
+                body.loadMem2I64(0);
+                body.localTee(FuncRegLayout::kLocB); // entry = (tableIdx << 32) | relOff
+                // Single combined guard: ((entry & 0xFFFFFFFF) == rel64) && ((u32)(entry >> 32) < numFastLeafs)
+                body.i64Const(0xFFFFFFFFLL); body.u8(0x83);
+                body.localGet(FuncRegLayout::kLocR);
+                body.u8(0x51); // i64.eq (simultaneously proves high32(rel64)==0 AND low32(entry)==rel32!)
+                body.localGet(FuncRegLayout::kLocB);
+                body.i64Const(32); body.u8(0x88); body.u8(0xA7);
+                body.localTee(FuncRegLayout::kLocTmpI32);
+                body.i32Const(static_cast<int32_t>(layout.numFastLeafs));
+                body.u8(0x49); // i32.lt_u
+                body.u8(0x71); // i32.and
+                body.u8(0x04); body.u8(0x40); // SINGLE fast-path branch!
+                for (uint8_t arg = 0; arg < 4u; ++arg) {
+                    if (rl.usedGprMask & (1u << arg)) {
+                        emitGetX(body, rl, arg, false);
+                    } else if (layout.fastLeafReadArgMask & (1u << arg)) {
+                        body.i32Const(0);
+                        body.loadMem1I64(opts.regXOff + arg * 8u);
+                    } else {
+                        body.i64Const(0);
+                    }
+                }
+                body.localGet(FuncRegLayout::kLocTmpI32);
+                body.callIndirect(kTypeFastLeaf, 1);
+                if (rl.usedGprMask & 1u) {
+                    emitSetXFromTop(body, rl, 0, true, false);
+                } else {
+                    body.localSet(FuncRegLayout::kLocR);
+                    body.i32Const(0); body.localGet(FuncRegLayout::kLocR);
+                    body.storeMem1I64(opts.regXOff);
+                }
+                body.u8(0x05); // cold fallback: hash collision / non-fast-leaf / cross-chunk / external
+                emitPicAddr(body, static_cast<int64_t>(nextRelOff));
+                emitSetXFromTop(body, rl, 30, true, false);
+                emitFlushRegs(body, opts, rl, false);
+                body.localGet(FuncRegLayout::kLocR);
+                body.i64Const(32); body.u8(0x88); body.u8(0x50);
+                body.u8(0x04); body.u8(0x7F);
+                body.localGet(FuncRegLayout::kLocR);
+                body.u8(0xA7);
+                body.call(layout.fnResolveLocal);
+                body.localTee(FuncRegLayout::kLocTmpI32);
+                body.i32Const(0); body.u8(0x4E);
+                body.u8(0x04); body.u8(0x7F);
+                body.localGet(FuncRegLayout::kLocTmpI32);
+                body.callIndirect(kTypeFnVoidI32, 0);
+                body.u8(0x05);
+                if (opts.useCrossDispatchImport) {
+                    body.localGet(locTargetVa);
+                    body.call(layout.fnDispatchCross);
+                } else {
+                    body.i32Const(0); body.localGet(locTargetVa); body.storeMem1I64(opts.regPcOff);
+                    body.i32Const(static_cast<int32_t>(opts.statusPaused));
+                }
+                body.u8(0x0B);
+                body.u8(0x05);
+                if (opts.useCrossDispatchImport) {
+                    body.localGet(locTargetVa);
+                    body.call(layout.fnDispatchCross);
+                } else {
+                    body.i32Const(0); body.localGet(locTargetVa); body.storeMem1I64(opts.regPcOff);
+                    body.i32Const(static_cast<int32_t>(opts.statusPaused));
+                }
+                body.u8(0x0B);
+                body.localTee(FuncRegLayout::kLocTmpI32);
+                body.i32Const(static_cast<int32_t>(opts.statusOk));
+                body.u8(0x47);
+                body.u8(0x04); body.u8(0x40);
+                body.localGet(FuncRegLayout::kLocTmpI32);
+                body.u8(0x0F);
+                body.u8(0x0B);
+                emitLoadUsedRegs(body, opts, rl);
+                body.u8(0x0B);
+                return;
+            }
+            body.i64Const(32); body.u8(0x88); body.u8(0x50); // high 32 bits == 0?
+            body.u8(0x04); body.u8(0x40); // if (in 4GiB range of soBase)
+            body.localGet(FuncRegLayout::kLocR);
+            body.u8(0xA7);
+            body.localSet(FuncRegLayout::kLocTmpI32);
+            emitResolveLocalInline(); // leaves tableIdx in kLocTmpI32 & on stack
+            body.i32Const(static_cast<int32_t>(layout.numFastLeafs));
+            body.u8(0x49); // i32.lt_u -> 0 <= tableIdx < numFastLeafs!
+            body.u8(0x04); body.u8(0x40);
+            // Push (x0, x1, x2, x3) directly from Wasm locals -> ZERO mem1 traffic!
+            for (uint8_t arg = 0; arg < 4u; ++arg) {
+                if (rl.usedGprMask & (1u << arg)) {
+                    emitGetX(body, rl, arg, false);
+                } else if (layout.fastLeafReadArgMask & (1u << arg)) {
+                    body.i32Const(0);
+                    body.loadMem1I64(opts.regXOff + arg * 8u);
+                } else {
+                    body.i64Const(0);
+                }
+            }
+            body.localGet(FuncRegLayout::kLocTmpI32);
+            body.callIndirect(kTypeFastLeaf, 1); // table 1!
+            if (rl.usedGprMask & 1u) {
+                emitSetXFromTop(body, rl, 0, true, false);
+            } else {
+                body.localSet(FuncRegLayout::kLocR);
+                body.i32Const(0); body.localGet(FuncRegLayout::kLocR);
+                body.storeMem1I64(opts.regXOff);
+            }
+            body.u8(0x05); // else: non-fast-leaf local OR cross-chunk/external
+            emitPicAddr(body, static_cast<int64_t>(nextRelOff));
+            emitSetXFromTop(body, rl, 30, true, false);
+            emitFlushRegs(body, opts, rl, false);
+            body.localGet(FuncRegLayout::kLocTmpI32);
+            body.i32Const(0);
+            body.u8(0x4E); // i32.ge_s -> local in table 0
+            body.u8(0x04); body.u8(0x7F);
+            body.localGet(FuncRegLayout::kLocTmpI32);
+            body.callIndirect(kTypeFnVoidI32, 0);
+            body.u8(0x05);
+            if (opts.useCrossDispatchImport) {
+                body.localGet(locTargetVa);
+                body.call(layout.fnDispatchCross);
+            } else {
+                body.i32Const(0); body.localGet(locTargetVa); body.storeMem1I64(opts.regPcOff);
+                body.i32Const(static_cast<int32_t>(opts.statusPaused));
+            }
+            body.u8(0x0B);
+            body.localTee(FuncRegLayout::kLocTmpI32);
+            body.i32Const(static_cast<int32_t>(opts.statusOk));
+            body.u8(0x47);
+            body.u8(0x04); body.u8(0x40);
+            body.localGet(FuncRegLayout::kLocTmpI32);
+            body.u8(0x0F);
+            body.u8(0x0B);
+            emitLoadUsedRegs(body, opts, rl);
+            body.u8(0x0B);
+            body.u8(0x05); // else: high32 != 0 -> cross-chunk/external
+            emitPicAddr(body, static_cast<int64_t>(nextRelOff));
+            emitSetXFromTop(body, rl, 30, true, false);
+            emitFlushRegs(body, opts, rl, false);
+            if (opts.useCrossDispatchImport) {
+                body.localGet(locTargetVa);
+                body.call(layout.fnDispatchCross);
+            } else {
+                body.i32Const(0); body.localGet(locTargetVa); body.storeMem1I64(opts.regPcOff);
+                body.i32Const(static_cast<int32_t>(opts.statusPaused));
+            }
+            body.localTee(FuncRegLayout::kLocTmpI32);
+            body.i32Const(static_cast<int32_t>(opts.statusOk));
+            body.u8(0x47);
+            body.u8(0x04); body.u8(0x40);
+            body.localGet(FuncRegLayout::kLocTmpI32);
+            body.u8(0x0F);
+            body.u8(0x0B);
+            emitLoadUsedRegs(body, opts, rl);
+            body.u8(0x0B);
+            return;
+        }
+
+        // Standard path: Set LR for BLR/BL, flush only modified regs to mem1
         if (isCall) {
             emitPicAddr(body, static_cast<int64_t>(nextRelOff));
             emitSetXFromTop(body, rl, 30, true, false);
         }
-        emitFlushRegs(body, opts, rl, true);
+        emitFlushRegs(body, opts, rl, false);
 
-        // Check if targetVa is inside this chunk: rel = targetVa - g_so_base
+        // Check if targetVa is inside this chunk: rel = targetVa - kLocSoBase
         body.localGet(locTargetVa);
-        body.globalGet(kGlobSoBase);
+        body.localGet(FuncRegLayout::kLocSoBase);
         body.u8(0x7D); // i64.sub
         body.localTee(FuncRegLayout::kLocR);
         body.i64Const(32); body.u8(0x88); body.u8(0x50); // high 32 bits == 0
         body.u8(0x04); body.u8(0x7F); // if (result i32) -> status
         body.localGet(FuncRegLayout::kLocR);
         body.u8(0xA7);
-        body.call(layout.fnResolveLocal);
-        body.localTee(FuncRegLayout::kLocTmpI32);
+        body.localSet(FuncRegLayout::kLocTmpI32);
+        emitResolveLocalInline();
         body.i32Const(0);
         body.u8(0x4E); // i32.ge_s -> found in this chunk!
         body.u8(0x04); body.u8(0x7F);
@@ -2255,7 +3782,9 @@ CompiledFuncBody compileOneFunction(
     };
 
     for (uint32_t b = 0; b < nBlocks; ++b) {
-        body.u8(0x0B); // end block b -> label for bb b
+        if (!singleBlockFast) {
+            body.u8(0x0B); // end block b -> label for bb b
+        }
         const uint32_t loopDepth = nBlocks - b;
         const auto& bb = blocks[b];
         bool terminated = false;
@@ -2277,14 +3806,214 @@ CompiledFuncBody compileOneFunction(
             body.u8(0x03); body.u8(0x40); // inner loop $self (0 br_table overhead!)
         }
 
+        // Wave 1: Coalesced Base-Register Span Check inside tight self-loops!
+        // Proves [rn + minOff .. rn + maxEnd) ONCE per live base segment (count >= 2),
+        // then emits raw 1-instruction unchecked mem0 loads/stores with ZERO slow_load calls!
+        struct CoalescedGuard {
+            bool valid = false;
+            uint8_t rn = 0;
+            int64_t minOff = 0;
+            int64_t maxEnd = 0;
+            uint32_t guardMin = 0;
+            uint32_t spanLocal = 0; // kLocSpan0..3 when cached, 0 otherwise
+        };
+        const uint32_t bbLen = bb.endIdx - bb.startIdx;
+        std::vector<CoalescedGuard> spanGuardAt;
+        std::vector<uint8_t> uncheckedMem;
+        std::vector<uint32_t> uncheckedSpanLoc;
+        std::vector<uint32_t> uncheckedSpanOff;
+        if (hasSelfLoop && bbLen >= 2u) {
+            spanGuardAt.resize(bbLen);
+            uncheckedMem.assign(bbLen, 0u);
+            uncheckedSpanLoc.assign(bbLen, 0u);
+            uncheckedSpanOff.assign(bbLen, 0u);
+            struct ActiveSpan {
+                bool active = false;
+                int64_t minOff = 0;
+                int64_t maxEnd = 0;
+                bool hasStore = false;
+                bool hasQ = false;
+                std::vector<uint32_t> relIndices;
+            };
+            ActiveSpan active[31]{};
+            // Track which of the 4 span locals (kLocSpan0..3) are free across non-overlapping lifetimes
+            uint32_t spanSlotEnd[4] = {0u, 0u, 0u, 0u};
+            auto flushSpan = [&](uint32_t r) {
+                auto& sp = active[r];
+                if (sp.active && sp.relIndices.size() >= 2u) {
+                    uint32_t firstRel = sp.relIndices[0];
+                    uint32_t lastRel = sp.relIndices.back();
+                    if (!spanGuardAt[firstRel].valid) {
+                        uint32_t assignedLoc = 0u;
+                        for (uint32_t s = 0; s < 4u; ++s) {
+                            if (spanSlotEnd[s] <= firstRel) {
+                                assignedLoc = FuncRegLayout::kLocSpan0 + s;
+                                spanSlotEnd[s] = lastRel + 1u;
+                                break;
+                            }
+                        }
+                        spanGuardAt[firstRel].valid = true;
+                        spanGuardAt[firstRel].rn = static_cast<uint8_t>(r);
+                        spanGuardAt[firstRel].minOff = sp.minOff;
+                        spanGuardAt[firstRel].maxEnd = sp.maxEnd;
+                        spanGuardAt[firstRel].guardMin = sp.hasStore ? 0x400000u : (sp.hasQ ? 0x240000u : 0u);
+                        spanGuardAt[firstRel].spanLocal = assignedLoc;
+                        for (uint32_t idx : sp.relIndices) {
+                            uncheckedMem[idx] = 1u;
+                            if (assignedLoc != 0u) {
+                                int64_t relOff = static_cast<int64_t>(insns[bb.startIdx + idx].imm) - sp.minOff;
+                                if (relOff >= 0 && relOff <= 0x7FFFFFFFLL) {
+                                    uncheckedSpanLoc[idx] = assignedLoc;
+                                    uncheckedSpanOff[idx] = static_cast<uint32_t>(relOff);
+                                }
+                            }
+                        }
+                    }
+                }
+                sp.active = false;
+                sp.relIndices.clear();
+            };
+            auto writtenGprMask = [&](const Arm64Insn& in, const FpSimdRegInfo& fi) -> uint32_t {
+                switch (in.op) {
+                    case Arm64Op::kBl: case Arm64Op::kBlr: case Arm64Op::kBr:
+                    case Arm64Op::kRet: case Arm64Op::kInvalid: case Arm64Op::kSvc:
+                        return 0xFFFFFFFFu;
+                    case Arm64Op::kNop: case Arm64Op::kB: case Arm64Op::kBCond:
+                    case Arm64Op::kCbz: case Arm64Op::kCbnz: case Arm64Op::kTbz:
+                    case Arm64Op::kTbnz: case Arm64Op::kMsr:
+                        return 0u;
+                    case Arm64Op::kStrImm: case Arm64Op::kStrReg: case Arm64Op::kStp:
+                    case Arm64Op::kStlr: case Arm64Op::kStrVecImm: case Arm64Op::kStrVecReg:
+                    case Arm64Op::kStpVec:
+                        return (in.writeback != 0 && in.rn < 31u) ? (1u << in.rn) : 0u;
+                    case Arm64Op::kLdrVecImm: case Arm64Op::kLdrVecReg: case Arm64Op::kLdrVecLit:
+                    case Arm64Op::kLdpVec:
+                        return (in.writeback != 0 && in.rn < 31u) ? (1u << in.rn) : 0u;
+                    case Arm64Op::kLdp: {
+                        uint32_t m = 0u;
+                        if (in.rd < 31u) m |= (1u << in.rd);
+                        if (in.ra < 31u) m |= (1u << in.ra);
+                        if (in.writeback != 0 && in.rn < 31u) m |= (1u << in.rn);
+                        return m;
+                    }
+                    case Arm64Op::kStxr: case Arm64Op::kCas:
+                        return (in.rm < 31u) ? (1u << in.rm) : 0u;
+                    default: {
+                        if (fi.supported) return fi.writeGpr;
+                        uint32_t m = (in.rd < 31u) ? (1u << in.rd) : 0u;
+                        if (in.writeback != 0 && in.rn < 31u) m |= (1u << in.rn);
+                        return m;
+                    }
+                }
+            };
+            for (uint32_t rel = 0; rel < bbLen; ++rel) {
+                uint32_t idx = bb.startIdx + rel;
+                const auto& in = insns[idx];
+                if (!insnSupported[idx]) {
+                    for (uint32_t r = 0; r < 31u; ++r) flushSpan(r);
+                    break;
+                }
+                // Check if this instruction is a fixed-offset non-writeback mem op on rn < 31
+                bool isFixedMem = false;
+                bool isStore = false;
+                bool isQ = false;
+                int64_t off = static_cast<int64_t>(in.imm);
+                int64_t sz = 0;
+                if (in.writeback == 0 && in.rn < 31u) {
+                    if (in.op == Arm64Op::kLdrImm || in.op == Arm64Op::kStrImm) {
+                        isFixedMem = true; isStore = (in.op == Arm64Op::kStrImm); sz = in.memSize;
+                    } else if (in.op == Arm64Op::kLdp || in.op == Arm64Op::kStp) {
+                        isFixedMem = true; isStore = (in.op == Arm64Op::kStp); sz = static_cast<int64_t>(in.memSize) * 2;
+                    } else if (in.op == Arm64Op::kLdrVecImm || in.op == Arm64Op::kStrVecImm) {
+                        if (in.memSize == 16 || (in.memSize == 4 && rl.isScalarF32(in.rd))) {
+                            isFixedMem = true; isStore = (in.op == Arm64Op::kStrVecImm);
+                            isQ = (in.memSize == 16); sz = in.memSize;
+                        }
+                    } else if (in.op == Arm64Op::kLdpVec || in.op == Arm64Op::kStpVec) {
+                        bool bothF32 = (in.memSize == 4 && rl.isScalarF32(in.rd) && rl.isScalarF32(in.ra));
+                        bool bothQ = (in.memSize == 16);
+                        if (bothF32 || bothQ) {
+                            isFixedMem = true; isStore = (in.op == Arm64Op::kStpVec);
+                            isQ = bothQ; sz = static_cast<int64_t>(in.memSize) * 2;
+                        }
+                    }
+                }
+                if (isFixedMem) {
+                    auto& sp = active[in.rn];
+                    if (!sp.active) {
+                        sp.active = true;
+                        sp.minOff = off;
+                        sp.maxEnd = off + sz;
+                        sp.hasStore = isStore;
+                        sp.hasQ = isQ;
+                    } else {
+                        if (off < sp.minOff) sp.minOff = off;
+                        if (off + sz > sp.maxEnd) sp.maxEnd = off + sz;
+                        sp.hasStore = sp.hasStore || isStore;
+                        sp.hasQ = sp.hasQ || isQ;
+                    }
+                    sp.relIndices.push_back(rel);
+                }
+                uint32_t wmask = writtenGprMask(in, fpInfos[idx]);
+                if (wmask == 0xFFFFFFFFu) {
+                    for (uint32_t r = 0; r < 31u; ++r) flushSpan(r);
+                } else if (wmask != 0u) {
+                    for (uint32_t r = 0; r < 31u; ++r) {
+                        if (wmask & (1u << r)) flushSpan(r);
+                    }
+                }
+            }
+            for (uint32_t r = 0; r < 31u; ++r) flushSpan(r);
+        }
+
+        auto emitUncheckedBase32 = [&](uint32_t bbRel, uint8_t rn, int64_t off, uint32_t& outWasmOff) {
+            if (!uncheckedSpanLoc.empty() && uncheckedSpanLoc[bbRel] != 0u) {
+                body.localGet(uncheckedSpanLoc[bbRel]);
+                outWasmOff = uncheckedSpanOff[bbRel];
+                return;
+            }
+            emitGetX(body, rl, rn, false);
+            body.u8(0xA7); // i32.wrap_i64
+            if (off >= 0 && off <= 0x7FFFFFFFLL) {
+                outWasmOff = static_cast<uint32_t>(off);
+            } else {
+                body.i32Const(static_cast<int32_t>(off));
+                body.u8(0x6A); // i32.add
+                outWasmOff = 0u;
+            }
+        };
+
+        uint32_t epilogueRestoredDMask = 0u;
         for (uint32_t i = bb.startIdx; i < bb.endIdx; ++i) {
+            const uint32_t bbRel = i - bb.startIdx;
             const auto& ins = insns[i];
             const uint32_t insRel = static_cast<uint32_t>(ins.pc);
             const bool is64 = (ins.is64 != 0);
             const bool wantFlags = (flagNeeded[i] != 0);
             const bool isFusedProd = (fusedProducer[i] != 0);
             const bool isFusedCons = (fusedConsumer[i] != 0);
-            const uint8_t fusedCond = (isFusedProd && i + 1u < nInsns) ? insns[i + 1u].cond : 0u;
+            const uint8_t fusedCond = isFusedProd ? fusedCondArr[i] : 0u;
+            const bool isUncheckedMem = (!uncheckedMem.empty() && uncheckedMem[bbRel] != 0u);
+            const bool allowSlowMem = !(hasSelfLoop && ins.rn != 31u);
+            const int32_t deferredCmp = fusedDeferredProd[i];
+
+            if (!spanGuardAt.empty() && spanGuardAt[bbRel].valid) {
+                const auto& g = spanGuardAt[bbRel];
+                emitCoalescedSpanGuard(body, opts, rl, insRel, g.rn, g.minOff, g.maxEnd, g.guardMin,
+                                       g.spanLocal, [&]() { emitDeferredCmpFlags(deferredCmp); });
+            }
+
+            if (deferredCmp >= 0 && !isUncheckedMem &&
+                (ins.op == Arm64Op::kLdrImm || ins.op == Arm64Op::kStrImm || ins.op == Arm64Op::kLdrReg ||
+                 ins.op == Arm64Op::kStrReg || ins.op == Arm64Op::kLdrLit || ins.op == Arm64Op::kLdp ||
+                 ins.op == Arm64Op::kStp || ins.op == Arm64Op::kLdar || ins.op == Arm64Op::kStlr ||
+                 ins.op == Arm64Op::kLdxr || ins.op == Arm64Op::kStxr || ins.op == Arm64Op::kCas ||
+                 ins.op == Arm64Op::kLdadd || ins.op == Arm64Op::kLdrVecImm || ins.op == Arm64Op::kStrVecImm ||
+                 ins.op == Arm64Op::kLdrVecReg || ins.op == Arm64Op::kStrVecReg || ins.op == Arm64Op::kLdrVecLit ||
+                 ins.op == Arm64Op::kLdpVec || ins.op == Arm64Op::kStpVec)) {
+                // Rare non-coalesced mem op inside deferred CMP window: keep NZCV exact if it bails out!
+                emitDeferredCmpFlags(deferredCmp);
+            }
 
             if (!insnSupported[i]) {
                 emitBailoutReturn(body, opts, rl, insRel, opts.statusPaused);
@@ -2777,7 +4506,7 @@ CompiledFuncBody compileOneFunction(
                     if (ins.op == Arm64Op::kCsinc)      { body.i64Const(1); body.u8(0x7C); }
                     else if (ins.op == Arm64Op::kCsinv) { body.i64Const(-1); body.u8(0x85); }
                     else if (ins.op == Arm64Op::kCsneg) { body.localSet(FuncRegLayout::kLocB); body.i64Const(0); body.localGet(FuncRegLayout::kLocB); body.u8(0x7D); }
-                    if (isFusedCons) body.localGet(FuncRegLayout::kLocTmpI32);
+                    if (isFusedCons) body.localGet(FuncRegLayout::kLocFusedCond);
                     else             emitCondCheck(body, ins.cond);
                     body.u8(0x1B); // select
                     emitSetXFromTop(body, rl, ins.rd, is64, false);
@@ -2823,6 +4552,18 @@ CompiledFuncBody compileOneFunction(
                 case Arm64Op::kLdrImm:
                 case Arm64Op::kStrImm: {
                     const int64_t off = static_cast<int64_t>(ins.imm);
+                    if (isUncheckedMem) {
+                        uint32_t woff = 0u;
+                        emitUncheckedBase32(bbRel, ins.rn, off, woff);
+                        if (ins.op == Arm64Op::kLdrImm) {
+                            emitMemLoad64Op(body, ins.memSize, ins.memSigned != 0, woff);
+                            emitSetXFromTop(body, rl, ins.rd, is64 || ins.memSize == 8, false);
+                        } else {
+                            emitGetX(body, rl, ins.rd, false);
+                            emitMemStore64Op(body, ins.memSize, woff);
+                        }
+                        break;
+                    }
                     emitGetX(body, rl, ins.rn, true);
                     if (ins.writeback == 2) {
                         body.localSet(FuncRegLayout::kLocB);
@@ -2831,11 +4572,11 @@ CompiledFuncBody compileOneFunction(
                         body.localSet(FuncRegLayout::kLocB);
                     }
                     if (ins.op == Arm64Op::kLdrImm) {
-                        emitMemLoad64(body, opts, rl, layout, insRel, ins.memSize, ins.memSigned != 0);
+                        emitMemLoad64(body, opts, rl, layout, insRel, ins.memSize, ins.memSigned != 0, allowSlowMem);
                         emitSetXFromTop(body, rl, ins.rd, is64 || ins.memSize == 8, false);
                     } else {
                         emitGetX(body, rl, ins.rd, false); body.localSet(FuncRegLayout::kLocR);
-                        emitMemStore64(body, opts, rl, layout, insRel, ins.memSize, FuncRegLayout::kLocR);
+                        emitMemStore64(body, opts, rl, layout, insRel, ins.memSize, FuncRegLayout::kLocR, allowSlowMem);
                     }
                     if (ins.writeback == 1) {
                         body.localGet(FuncRegLayout::kLocB); emitSetXFromTop(body, rl, ins.rn, true, true);
@@ -2852,11 +4593,11 @@ CompiledFuncBody compileOneFunction(
                     emitExtendVal(body, ins.extType, ins.shiftAmt);
                     body.u8(0x7C); body.localSet(FuncRegLayout::kLocB);
                     if (ins.op == Arm64Op::kLdrReg) {
-                        emitMemLoad64(body, opts, rl, layout, insRel, ins.memSize, ins.memSigned != 0);
+                        emitMemLoad64(body, opts, rl, layout, insRel, ins.memSize, ins.memSigned != 0, allowSlowMem);
                         emitSetXFromTop(body, rl, ins.rd, is64 || ins.memSize == 8, false);
                     } else {
                         emitGetX(body, rl, ins.rd, false); body.localSet(FuncRegLayout::kLocR);
-                        emitMemStore64(body, opts, rl, layout, insRel, ins.memSize, FuncRegLayout::kLocR);
+                        emitMemStore64(body, opts, rl, layout, insRel, ins.memSize, FuncRegLayout::kLocR, allowSlowMem);
                     }
                     break;
                 }
@@ -2869,34 +4610,95 @@ CompiledFuncBody compileOneFunction(
                 case Arm64Op::kLdp:
                 case Arm64Op::kStp: {
                     const int64_t off = static_cast<int64_t>(ins.imm);
+                    if (isUncheckedMem) {
+                        uint32_t woff = 0u;
+                        emitUncheckedBase32(bbRel, ins.rn, off, woff);
+                        body.localTee(FuncRegLayout::kLocTmpI32);
+                        if (ins.op == Arm64Op::kLdp) {
+                            emitMemLoad64Op(body, ins.memSize, ins.memSigned != 0, woff);
+                            body.localSet(FuncRegLayout::kLocA);
+                            body.localGet(FuncRegLayout::kLocTmpI32);
+                            emitMemLoad64Op(body, ins.memSize, ins.memSigned != 0, woff + ins.memSize);
+                            body.localSet(FuncRegLayout::kLocR);
+                            body.localGet(FuncRegLayout::kLocR);
+                            emitSetXFromTop(body, rl, ins.ra, is64 || ins.memSigned, false);
+                            body.localGet(FuncRegLayout::kLocA);
+                            emitSetXFromTop(body, rl, ins.rd, is64 || ins.memSigned, false);
+                        } else {
+                            emitGetX(body, rl, ins.rd, false);
+                            emitMemStore64Op(body, ins.memSize, woff);
+                            body.localGet(FuncRegLayout::kLocTmpI32);
+                            emitGetX(body, rl, ins.ra, false);
+                            emitMemStore64Op(body, ins.memSize, woff + ins.memSize);
+                        }
+                        break;
+                    }
                     emitGetX(body, rl, ins.rn, true);
                     if (ins.writeback == 2) body.localSet(FuncRegLayout::kLocB);
                     else { if (off != 0) { body.i64Const(off); body.u8(0x7C); } body.localSet(FuncRegLayout::kLocB); }
                     if (ins.op == Arm64Op::kLdp) {
-                        emitMemLoad64(body, opts, rl, layout, insRel, ins.memSize, ins.memSigned != 0);
-                        body.localSet(FuncRegLayout::kLocA); // keep 1st value in kLocA
-                        body.localGet(FuncRegLayout::kLocB); body.i64Const(ins.memSize); body.u8(0x7C);
-                        body.localSet(FuncRegLayout::kLocB);
-                        emitMemLoad64(body, opts, rl, layout, insRel, ins.memSize, ins.memSigned != 0);
-                        if (ins.writeback != 0) {
+                        // Single-check fast path for pair load [addr, addr + memSize)
+                        emitFastPairAddrCheck(body, FuncRegLayout::kLocB, 0u, static_cast<uint32_t>(ins.memSize) * 2u);
+                        body.u8(0x04); body.u8(0x40); // if (fast)
+                        body.localGet(FuncRegLayout::kLocTmpI32);
+                        emitMemLoad64Op(body, ins.memSize, ins.memSigned != 0, 0u);
+                        body.localSet(FuncRegLayout::kLocA);
+                        body.localGet(FuncRegLayout::kLocTmpI32);
+                        emitMemLoad64Op(body, ins.memSize, ins.memSigned != 0, ins.memSize);
+                        body.localSet(FuncRegLayout::kLocR);
+                        body.u8(0x05); // else (slow fallback or loop bailout)
+                        if (allowSlowMem) {
+                            emitMemLoad64(body, opts, rl, layout, insRel, ins.memSize, ins.memSigned != 0, true);
+                            body.localSet(FuncRegLayout::kLocA);
+                            body.localGet(FuncRegLayout::kLocB); body.i64Const(ins.memSize); body.u8(0x7C);
+                            body.localSet(FuncRegLayout::kLocB);
+                            emitMemLoad64(body, opts, rl, layout, insRel, ins.memSize, ins.memSigned != 0, true);
                             body.localSet(FuncRegLayout::kLocR);
-                            body.localGet(FuncRegLayout::kLocB); body.i64Const(ins.memSize); body.u8(0x7D);
+                            if (ins.writeback != 0) {
+                                body.localGet(FuncRegLayout::kLocB); body.i64Const(ins.memSize); body.u8(0x7D);
+                                body.localSet(FuncRegLayout::kLocB);
+                            }
+                        } else {
+                            emitBailoutReturn(body, opts, rl, insRel, opts.statusPaused);
+                        }
+                        body.u8(0x0B);
+                        if (ins.writeback != 0) {
+                            body.localGet(FuncRegLayout::kLocB);
                             if (ins.writeback == 2) { body.i64Const(off); body.u8(0x7C); }
                             emitSetXFromTop(body, rl, ins.rn, true, true);
-                            body.localGet(FuncRegLayout::kLocR);
                         }
+                        body.localGet(FuncRegLayout::kLocR);
                         emitSetXFromTop(body, rl, ins.ra, is64 || ins.memSigned, false);
                         body.localGet(FuncRegLayout::kLocA);
                         emitSetXFromTop(body, rl, ins.rd, is64 || ins.memSigned, false);
                     } else {
-                        emitGetX(body, rl, ins.rd, false); body.localSet(FuncRegLayout::kLocR);
-                        emitMemStore64(body, opts, rl, layout, insRel, ins.memSize, FuncRegLayout::kLocR);
-                        body.localGet(FuncRegLayout::kLocB); body.i64Const(ins.memSize); body.u8(0x7C);
-                        body.localSet(FuncRegLayout::kLocB);
-                        emitGetX(body, rl, ins.ra, false); body.localSet(FuncRegLayout::kLocR);
-                        emitMemStore64(body, opts, rl, layout, insRel, ins.memSize, FuncRegLayout::kLocR);
+                        // Single-check fast path for pair store [addr, addr + memSize)
+                        emitFastPairAddrCheck(body, FuncRegLayout::kLocB, 0x400000u, static_cast<uint32_t>(ins.memSize) * 2u);
+                        body.u8(0x04); body.u8(0x40);
+                        body.localGet(FuncRegLayout::kLocTmpI32);
+                        emitGetX(body, rl, ins.rd, false);
+                        emitMemStore64Op(body, ins.memSize, 0u);
+                        body.localGet(FuncRegLayout::kLocTmpI32);
+                        emitGetX(body, rl, ins.ra, false);
+                        emitMemStore64Op(body, ins.memSize, ins.memSize);
+                        body.u8(0x05);
+                        if (allowSlowMem) {
+                            emitGetX(body, rl, ins.rd, false); body.localSet(FuncRegLayout::kLocR);
+                            emitMemStore64(body, opts, rl, layout, insRel, ins.memSize, FuncRegLayout::kLocR, true);
+                            body.localGet(FuncRegLayout::kLocB); body.i64Const(ins.memSize); body.u8(0x7C);
+                            body.localSet(FuncRegLayout::kLocB);
+                            emitGetX(body, rl, ins.ra, false); body.localSet(FuncRegLayout::kLocR);
+                            emitMemStore64(body, opts, rl, layout, insRel, ins.memSize, FuncRegLayout::kLocR, true);
+                            if (ins.writeback != 0) {
+                                body.localGet(FuncRegLayout::kLocB); body.i64Const(ins.memSize); body.u8(0x7D);
+                                body.localSet(FuncRegLayout::kLocB);
+                            }
+                        } else {
+                            emitBailoutReturn(body, opts, rl, insRel, opts.statusPaused);
+                        }
+                        body.u8(0x0B);
                         if (ins.writeback != 0) {
-                            body.localGet(FuncRegLayout::kLocB); body.i64Const(ins.memSize); body.u8(0x7D);
+                            body.localGet(FuncRegLayout::kLocB);
                             if (ins.writeback == 2) { body.i64Const(off); body.u8(0x7C); }
                             emitSetXFromTop(body, rl, ins.rn, true, true);
                         }
@@ -3042,14 +4844,70 @@ CompiledFuncBody compileOneFunction(
                 case Arm64Op::kLdrVecImm:
                 case Arm64Op::kStrVecImm: {
                     const int64_t off = static_cast<int64_t>(ins.imm);
+                    if (ins.memSize == 8 && ins.rn == 31u && (rl.calleeSaveDMask & (1u << ins.rd))) {
+                        // Callee-save D prologue/epilogue directly against mem1 (preserves all 64 bits!)
+                        emitGetX(body, rl, ins.rn, true);
+                        if (ins.writeback == 2) body.localSet(FuncRegLayout::kLocB);
+                        else { if (off != 0) { body.i64Const(off); body.u8(0x7C); } body.localSet(FuncRegLayout::kLocB); }
+                        if (ins.op == Arm64Op::kStrVecImm) {
+                            body.i32Const(0); body.loadMem1I64(opts.regVOff + ins.rd * 16u);
+                            body.localSet(FuncRegLayout::kLocR);
+                            emitMemStore64(body, opts, rl, layout, insRel, 8, FuncRegLayout::kLocR, true);
+                        } else {
+                            emitMemLoad64(body, opts, rl, layout, insRel, 8, false, true);
+                            body.localSet(FuncRegLayout::kLocR);
+                            body.i32Const(0); body.localGet(FuncRegLayout::kLocR);
+                            body.storeMem1I64(opts.regVOff + ins.rd * 16u);
+                            body.i32Const(0); body.i64Const(0);
+                            body.storeMem1I64(opts.regVOff + ins.rd * 16u + 8u);
+                            epilogueRestoredDMask |= (1u << ins.rd);
+                        }
+                        if (ins.writeback == 1) {
+                            body.localGet(FuncRegLayout::kLocB); emitSetXFromTop(body, rl, ins.rn, true, true);
+                        } else if (ins.writeback == 2) {
+                            body.localGet(FuncRegLayout::kLocB); body.i64Const(off); body.u8(0x7C);
+                            emitSetXFromTop(body, rl, ins.rn, true, true);
+                        }
+                        out.simdInsns++;
+                        break;
+                    }
+                    if (isUncheckedMem) {
+                        uint32_t woff = 0u;
+                        emitUncheckedBase32(bbRel, ins.rn, off, woff);
+                        if (ins.op == Arm64Op::kLdrVecImm) {
+                            if (ins.memSize == 4 && rl.isScalarF32(ins.rd)) {
+                                body.loadMem0F32Off(woff);
+                            } else {
+                                body.loadMem0V128Off(woff);
+                            }
+                            body.localSet(rl.vecLocal[ins.rd]);
+                        } else {
+                            body.localGet(rl.vecLocal[ins.rd]);
+                            if (ins.memSize == 4 && rl.isScalarF32(ins.rd)) {
+                                body.storeMem0F32Off(woff);
+                            } else {
+                                body.storeMem0V128Off(woff);
+                            }
+                        }
+                        out.simdInsns++;
+                        break;
+                    }
                     emitGetX(body, rl, ins.rn, true);
                     if (ins.writeback == 2) body.localSet(FuncRegLayout::kLocB);
                     else { if (off != 0) { body.i64Const(off); body.u8(0x7C); } body.localSet(FuncRegLayout::kLocB); }
                     if (ins.op == Arm64Op::kLdrVecImm) {
-                        emitMemLoadVec(body, opts, rl, layout, insRel, ins.memSize);
+                        if (ins.memSize == 4 && rl.isScalarF32(ins.rd)) {
+                            emitMemLoadF32(body, opts, rl, layout, insRel, allowSlowMem);
+                        } else {
+                            emitMemLoadVec(body, opts, rl, layout, insRel, ins.memSize, allowSlowMem);
+                        }
                         body.localSet(rl.vecLocal[ins.rd]);
                     } else {
-                        emitMemStoreVec(body, opts, rl, layout, insRel, ins.memSize, rl.vecLocal[ins.rd]);
+                        if (ins.memSize == 4 && rl.isScalarF32(ins.rd)) {
+                            emitMemStoreF32(body, opts, rl, layout, insRel, rl.vecLocal[ins.rd], allowSlowMem);
+                        } else {
+                            emitMemStoreVec(body, opts, rl, layout, insRel, ins.memSize, rl.vecLocal[ins.rd], allowSlowMem);
+                        }
                     }
                     if (ins.writeback == 1) {
                         body.localGet(FuncRegLayout::kLocB); emitSetXFromTop(body, rl, ins.rn, true, true);
@@ -3067,10 +4925,18 @@ CompiledFuncBody compileOneFunction(
                     emitExtendVal(body, ins.extType, ins.shiftAmt);
                     body.u8(0x7C); body.localSet(FuncRegLayout::kLocB);
                     if (ins.op == Arm64Op::kLdrVecReg) {
-                        emitMemLoadVec(body, opts, rl, layout, insRel, ins.memSize);
+                        if (ins.memSize == 4 && rl.isScalarF32(ins.rd)) {
+                            emitMemLoadF32(body, opts, rl, layout, insRel, allowSlowMem);
+                        } else {
+                            emitMemLoadVec(body, opts, rl, layout, insRel, ins.memSize, allowSlowMem);
+                        }
                         body.localSet(rl.vecLocal[ins.rd]);
                     } else {
-                        emitMemStoreVec(body, opts, rl, layout, insRel, ins.memSize, rl.vecLocal[ins.rd]);
+                        if (ins.memSize == 4 && rl.isScalarF32(ins.rd)) {
+                            emitMemStoreF32(body, opts, rl, layout, insRel, rl.vecLocal[ins.rd], allowSlowMem);
+                        } else {
+                            emitMemStoreVec(body, opts, rl, layout, insRel, ins.memSize, rl.vecLocal[ins.rd], allowSlowMem);
+                        }
                     }
                     out.simdInsns++;
                     break;
@@ -3078,41 +4944,254 @@ CompiledFuncBody compileOneFunction(
                 case Arm64Op::kLdrVecLit:
                     emitPicAddr(body, static_cast<int64_t>(ins.imm));
                     body.localSet(FuncRegLayout::kLocB);
-                    emitMemLoadVec(body, opts, rl, layout, insRel, ins.memSize);
+                    if (ins.memSize == 4 && rl.isScalarF32(ins.rd)) {
+                        emitMemLoadF32(body, opts, rl, layout, insRel);
+                    } else {
+                        emitMemLoadVec(body, opts, rl, layout, insRel, ins.memSize);
+                    }
                     body.localSet(rl.vecLocal[ins.rd]);
                     out.simdInsns++;
                     break;
                 case Arm64Op::kLdpVec:
                 case Arm64Op::kStpVec: {
                     const int64_t off = static_cast<int64_t>(ins.imm);
+                    if (ins.memSize == 8 && ins.rn == 31u &&
+                        ((rl.calleeSaveDMask & (1u << ins.rd)) || (rl.calleeSaveDMask & (1u << ins.ra)))) {
+                        // Callee-save D pair prologue/epilogue directly against mem1 (handles mixed or both!)
+                        emitGetX(body, rl, ins.rn, true);
+                        if (ins.writeback == 2) body.localSet(FuncRegLayout::kLocB);
+                        else { if (off != 0) { body.i64Const(off); body.u8(0x7C); } body.localSet(FuncRegLayout::kLocB); }
+                        auto emitSaveOneD = [&](uint8_t r) {
+                            if (rl.calleeSaveDMask & (1u << r)) {
+                                body.i32Const(0); body.loadMem1I64(opts.regVOff + r * 16u);
+                                body.localSet(FuncRegLayout::kLocR);
+                                emitMemStore64(body, opts, rl, layout, insRel, 8, FuncRegLayout::kLocR, true);
+                            } else {
+                                emitMemStoreVec(body, opts, rl, layout, insRel, 8, rl.vecLocal[r], true);
+                            }
+                        };
+                        auto emitLoadOneD = [&](uint8_t r) {
+                            if (rl.calleeSaveDMask & (1u << r)) {
+                                emitMemLoad64(body, opts, rl, layout, insRel, 8, false, true);
+                                body.localSet(FuncRegLayout::kLocR);
+                                body.i32Const(0); body.localGet(FuncRegLayout::kLocR);
+                                body.storeMem1I64(opts.regVOff + r * 16u);
+                                body.i32Const(0); body.i64Const(0);
+                                body.storeMem1I64(opts.regVOff + r * 16u + 8u);
+                                epilogueRestoredDMask |= (1u << r);
+                            } else {
+                                emitMemLoadVec(body, opts, rl, layout, insRel, 8, true);
+                                body.localSet(rl.vecLocal[r]);
+                            }
+                        };
+                        if (ins.op == Arm64Op::kStpVec) {
+                            emitSaveOneD(ins.rd);
+                            body.localGet(FuncRegLayout::kLocB); body.i64Const(8); body.u8(0x7C);
+                            body.localSet(FuncRegLayout::kLocB);
+                            emitSaveOneD(ins.ra);
+                        } else {
+                            emitLoadOneD(ins.rd);
+                            body.localGet(FuncRegLayout::kLocB); body.i64Const(8); body.u8(0x7C);
+                            body.localSet(FuncRegLayout::kLocB);
+                            emitLoadOneD(ins.ra);
+                        }
+                        if (ins.writeback != 0) {
+                            body.localGet(FuncRegLayout::kLocB); body.i64Const(8); body.u8(0x7D);
+                            if (ins.writeback == 2) { body.i64Const(off); body.u8(0x7C); }
+                            emitSetXFromTop(body, rl, ins.rn, true, true);
+                        }
+                        out.simdInsns++;
+                        break;
+                    }
+                    const bool bothF32 = (ins.memSize == 4 && rl.isScalarF32(ins.rd) && rl.isScalarF32(ins.ra));
+                    const bool bothQ = (ins.memSize == 16);
+                    if (isUncheckedMem && (bothF32 || bothQ)) {
+                        uint32_t woff = 0u;
+                        emitUncheckedBase32(bbRel, ins.rn, off, woff);
+                        body.localTee(FuncRegLayout::kLocTmpI32);
+                        if (ins.op == Arm64Op::kLdpVec) {
+                            if (bothF32) {
+                                body.loadMem0F32Off(woff);
+                                body.localSet(FuncRegLayout::kLocTmpF32);
+                                body.localGet(FuncRegLayout::kLocTmpI32); body.loadMem0F32Off(woff + 4u);
+                                body.localSet(rl.vecLocal[ins.ra]);
+                                body.localGet(FuncRegLayout::kLocTmpF32);
+                                body.localSet(rl.vecLocal[ins.rd]);
+                            } else {
+                                body.loadMem0V128Off(woff);
+                                body.localSet(FuncRegLayout::kLocTmpV);
+                                body.localGet(FuncRegLayout::kLocTmpI32); body.loadMem0V128Off(woff + 16u);
+                                body.localSet(rl.vecLocal[ins.ra]);
+                                body.localGet(FuncRegLayout::kLocTmpV);
+                                body.localSet(rl.vecLocal[ins.rd]);
+                            }
+                        } else {
+                            if (bothF32) {
+                                body.localGet(rl.vecLocal[ins.rd]); body.storeMem0F32Off(woff);
+                                body.localGet(FuncRegLayout::kLocTmpI32);
+                                body.localGet(rl.vecLocal[ins.ra]); body.storeMem0F32Off(woff + 4u);
+                            } else {
+                                body.localGet(rl.vecLocal[ins.rd]); body.storeMem0V128Off(woff);
+                                body.localGet(FuncRegLayout::kLocTmpI32);
+                                body.localGet(rl.vecLocal[ins.ra]); body.storeMem0V128Off(woff + 16u);
+                            }
+                        }
+                        out.simdInsns++;
+                        break;
+                    }
                     emitGetX(body, rl, ins.rn, true);
                     if (ins.writeback == 2) body.localSet(FuncRegLayout::kLocB);
                     else { if (off != 0) { body.i64Const(off); body.u8(0x7C); } body.localSet(FuncRegLayout::kLocB); }
                     if (ins.op == Arm64Op::kLdpVec) {
-                        emitMemLoadVec(body, opts, rl, layout, insRel, ins.memSize);
-                        body.localSet(FuncRegLayout::kLocTmpV);
-                        body.localGet(FuncRegLayout::kLocB); body.i64Const(ins.memSize); body.u8(0x7C);
-                        body.localSet(FuncRegLayout::kLocB);
-                        emitMemLoadVec(body, opts, rl, layout, insRel, ins.memSize);
-                        body.localSet(rl.vecLocal[ins.ra]);
-                        body.localGet(FuncRegLayout::kLocTmpV);
-                        body.localSet(rl.vecLocal[ins.rd]);
+                        if (bothF32 || bothQ) {
+                            emitFastPairAddrCheck(body, FuncRegLayout::kLocB, bothQ ? 0x240000u : 0u,
+                                                  static_cast<uint32_t>(ins.memSize) * 2u);
+                            body.u8(0x04); body.u8(0x40);
+                            if (bothF32) {
+                                body.localGet(FuncRegLayout::kLocTmpI32); body.loadMem0F32Off(0u);
+                                body.localSet(FuncRegLayout::kLocTmpF32);
+                                body.localGet(FuncRegLayout::kLocTmpI32); body.loadMem0F32Off(4u);
+                                body.localSet(rl.vecLocal[ins.ra]);
+                                body.localGet(FuncRegLayout::kLocTmpF32);
+                                body.localSet(rl.vecLocal[ins.rd]);
+                            } else {
+                                body.localGet(FuncRegLayout::kLocTmpI32); body.loadMem0V128Off(0u);
+                                body.localSet(FuncRegLayout::kLocTmpV);
+                                body.localGet(FuncRegLayout::kLocTmpI32); body.loadMem0V128Off(16u);
+                                body.localSet(rl.vecLocal[ins.ra]);
+                                body.localGet(FuncRegLayout::kLocTmpV);
+                                body.localSet(rl.vecLocal[ins.rd]);
+                            }
+                            body.u8(0x05);
+                            if (allowSlowMem) {
+                                if (bothF32) {
+                                    emitMemLoadF32(body, opts, rl, layout, insRel, true);
+                                    body.localSet(FuncRegLayout::kLocTmpF32);
+                                    body.localGet(FuncRegLayout::kLocB); body.i64Const(4); body.u8(0x7C);
+                                    body.localSet(FuncRegLayout::kLocB);
+                                    emitMemLoadF32(body, opts, rl, layout, insRel, true);
+                                    body.localSet(rl.vecLocal[ins.ra]);
+                                    body.localGet(FuncRegLayout::kLocTmpF32);
+                                    body.localSet(rl.vecLocal[ins.rd]);
+                                } else {
+                                    emitMemLoadVec(body, opts, rl, layout, insRel, 16, true);
+                                    body.localSet(FuncRegLayout::kLocTmpV);
+                                    body.localGet(FuncRegLayout::kLocB); body.i64Const(16); body.u8(0x7C);
+                                    body.localSet(FuncRegLayout::kLocB);
+                                    emitMemLoadVec(body, opts, rl, layout, insRel, 16, true);
+                                    body.localSet(rl.vecLocal[ins.ra]);
+                                    body.localGet(FuncRegLayout::kLocTmpV);
+                                    body.localSet(rl.vecLocal[ins.rd]);
+                                }
+                                if (ins.writeback != 0) {
+                                    body.localGet(FuncRegLayout::kLocB); body.i64Const(ins.memSize); body.u8(0x7D);
+                                    body.localSet(FuncRegLayout::kLocB);
+                                }
+                            } else {
+                                emitBailoutReturn(body, opts, rl, insRel, opts.statusPaused);
+                            }
+                            body.u8(0x0B);
+                            if (ins.writeback != 0) {
+                                body.localGet(FuncRegLayout::kLocB);
+                                if (ins.writeback == 2) { body.i64Const(off); body.u8(0x7C); }
+                                emitSetXFromTop(body, rl, ins.rn, true, true);
+                            }
+                        } else {
+                            if (ins.memSize == 4 && rl.isScalarF32(ins.rd)) {
+                                emitMemLoadF32(body, opts, rl, layout, insRel, allowSlowMem);
+                                body.localSet(FuncRegLayout::kLocTmpF32);
+                            } else {
+                                emitMemLoadVec(body, opts, rl, layout, insRel, ins.memSize, allowSlowMem);
+                                body.localSet(FuncRegLayout::kLocTmpV);
+                            }
+                            body.localGet(FuncRegLayout::kLocB); body.i64Const(ins.memSize); body.u8(0x7C);
+                            body.localSet(FuncRegLayout::kLocB);
+                            if (ins.memSize == 4 && rl.isScalarF32(ins.ra)) {
+                                emitMemLoadF32(body, opts, rl, layout, insRel, allowSlowMem);
+                            } else {
+                                emitMemLoadVec(body, opts, rl, layout, insRel, ins.memSize, allowSlowMem);
+                            }
+                            body.localSet(rl.vecLocal[ins.ra]);
+                            if (ins.memSize == 4 && rl.isScalarF32(ins.rd)) {
+                                body.localGet(FuncRegLayout::kLocTmpF32);
+                            } else {
+                                body.localGet(FuncRegLayout::kLocTmpV);
+                            }
+                            body.localSet(rl.vecLocal[ins.rd]);
+                            if (ins.writeback != 0) {
+                                body.localGet(FuncRegLayout::kLocB); body.i64Const(ins.memSize); body.u8(0x7D);
+                                if (ins.writeback == 2) { body.i64Const(off); body.u8(0x7C); }
+                                emitSetXFromTop(body, rl, ins.rn, true, true);
+                            }
+                        }
                     } else {
-                        emitMemStoreVec(body, opts, rl, layout, insRel, ins.memSize, rl.vecLocal[ins.rd]);
-                        body.localGet(FuncRegLayout::kLocB); body.i64Const(ins.memSize); body.u8(0x7C);
-                        body.localSet(FuncRegLayout::kLocB);
-                        emitMemStoreVec(body, opts, rl, layout, insRel, ins.memSize, rl.vecLocal[ins.ra]);
-                    }
-                    if (ins.writeback != 0) {
-                        body.localGet(FuncRegLayout::kLocB); body.i64Const(ins.memSize); body.u8(0x7D);
-                        if (ins.writeback == 2) { body.i64Const(off); body.u8(0x7C); }
-                        emitSetXFromTop(body, rl, ins.rn, true, true);
+                        if (bothF32 || bothQ) {
+                            emitFastPairAddrCheck(body, FuncRegLayout::kLocB, 0x400000u,
+                                                  static_cast<uint32_t>(ins.memSize) * 2u);
+                            body.u8(0x04); body.u8(0x40);
+                            if (bothF32) {
+                                body.localGet(FuncRegLayout::kLocTmpI32); body.localGet(rl.vecLocal[ins.rd]);
+                                body.storeMem0F32Off(0u);
+                                body.localGet(FuncRegLayout::kLocTmpI32); body.localGet(rl.vecLocal[ins.ra]);
+                                body.storeMem0F32Off(4u);
+                            } else {
+                                body.localGet(FuncRegLayout::kLocTmpI32); body.localGet(rl.vecLocal[ins.rd]);
+                                body.storeMem0V128Off(0u);
+                                body.localGet(FuncRegLayout::kLocTmpI32); body.localGet(rl.vecLocal[ins.ra]);
+                                body.storeMem0V128Off(16u);
+                            }
+                            body.u8(0x05);
+                            if (allowSlowMem) {
+                                if (bothF32) {
+                                    emitMemStoreF32(body, opts, rl, layout, insRel, rl.vecLocal[ins.rd], true);
+                                    body.localGet(FuncRegLayout::kLocB); body.i64Const(4); body.u8(0x7C);
+                                    body.localSet(FuncRegLayout::kLocB);
+                                    emitMemStoreF32(body, opts, rl, layout, insRel, rl.vecLocal[ins.ra], true);
+                                } else {
+                                    emitMemStoreVec(body, opts, rl, layout, insRel, 16, rl.vecLocal[ins.rd], true);
+                                    body.localGet(FuncRegLayout::kLocB); body.i64Const(16); body.u8(0x7C);
+                                    body.localSet(FuncRegLayout::kLocB);
+                                    emitMemStoreVec(body, opts, rl, layout, insRel, 16, rl.vecLocal[ins.ra], true);
+                                }
+                                if (ins.writeback != 0) {
+                                    body.localGet(FuncRegLayout::kLocB); body.i64Const(ins.memSize); body.u8(0x7D);
+                                    body.localSet(FuncRegLayout::kLocB);
+                                }
+                            } else {
+                                emitBailoutReturn(body, opts, rl, insRel, opts.statusPaused);
+                            }
+                            body.u8(0x0B);
+                            if (ins.writeback != 0) {
+                                body.localGet(FuncRegLayout::kLocB);
+                                if (ins.writeback == 2) { body.i64Const(off); body.u8(0x7C); }
+                                emitSetXFromTop(body, rl, ins.rn, true, true);
+                            }
+                        } else {
+                            if (ins.memSize == 4 && rl.isScalarF32(ins.rd)) {
+                                emitMemStoreF32(body, opts, rl, layout, insRel, rl.vecLocal[ins.rd], allowSlowMem);
+                            } else {
+                                emitMemStoreVec(body, opts, rl, layout, insRel, ins.memSize, rl.vecLocal[ins.rd], allowSlowMem);
+                            }
+                            body.localGet(FuncRegLayout::kLocB); body.i64Const(ins.memSize); body.u8(0x7C);
+                            body.localSet(FuncRegLayout::kLocB);
+                            if (ins.memSize == 4 && rl.isScalarF32(ins.ra)) {
+                                emitMemStoreF32(body, opts, rl, layout, insRel, rl.vecLocal[ins.ra], allowSlowMem);
+                            } else {
+                                emitMemStoreVec(body, opts, rl, layout, insRel, ins.memSize, rl.vecLocal[ins.ra], allowSlowMem);
+                            }
+                            if (ins.writeback != 0) {
+                                body.localGet(FuncRegLayout::kLocB); body.i64Const(ins.memSize); body.u8(0x7D);
+                                if (ins.writeback == 2) { body.i64Const(off); body.u8(0x7C); }
+                                emitSetXFromTop(body, rl, ins.rn, true, true);
+                            }
+                        }
                     }
                     out.simdInsns++;
                     break;
                 }
                 case Arm64Op::kDupVec:
-                    body.v128ConstZero();
+                    if (rl.isScalarF32(ins.rd)) body.f32Const(0.0f);
+                    else                        body.v128ConstZero();
                     body.localSet(rl.vecLocal[ins.rd]);
                     out.simdInsns++;
                     break;
@@ -3221,7 +5300,7 @@ CompiledFuncBody compileOneFunction(
                         // Direct intra-chunk Wasm call -> native ARM64 BL via TurboFan!
                         emitPicAddr(body, static_cast<int64_t>(nextRel));
                         emitSetXFromTop(body, rl, 30, true, false);
-                        emitFlushRegs(body, opts, rl, true);
+                        emitFlushRegs(body, opts, rl, false);
                         body.call(fnIt->second);
                         body.localTee(FuncRegLayout::kLocTmpI32);
                         body.i32Const(static_cast<int32_t>(opts.statusOk)); body.u8(0x47);
@@ -3239,22 +5318,15 @@ CompiledFuncBody compileOneFunction(
                         emitPicAddr(body, static_cast<int64_t>(nextRel));
                         emitSetXFromTop(body, rl, 30, true, false);
                         emitBailoutReturn(body, opts, rl, tgt32, opts.statusPaused);
+                        terminated = true;
                     }
-                    uint32_t fallBb = (i + 1u < nInsns) ? insnToBb[i + 1u] : nBlocks;
-                    body.i32Const(static_cast<int32_t>(fallBb));
-                    body.localSet(FuncRegLayout::kLocBbIdx);
-                    terminated = true;
                     break;
                 }
                 case Arm64Op::kBlr: {
                     emitGetX(body, rl, ins.rn, false);
                     body.localSet(FuncRegLayout::kLocA);
-                    emitIndirectOrCrossCall(insRel + 4u, true, FuncRegLayout::kLocA);
+                    emitIndirectOrCrossCall(insRel + 4u, true, FuncRegLayout::kLocA, canFastLeafBlr[i] != 0u);
                     out.indirectCalls++;
-                    uint32_t fallBb = (i + 1u < nInsns) ? insnToBb[i + 1u] : nBlocks;
-                    body.i32Const(static_cast<int32_t>(fallBb));
-                    body.localSet(FuncRegLayout::kLocBbIdx);
-                    terminated = true;
                     break;
                 }
                 case Arm64Op::kBr: {
@@ -3268,7 +5340,7 @@ CompiledFuncBody compileOneFunction(
                 case Arm64Op::kBCond: {
                     uint32_t fallBb = (i + 1u < nInsns) ? insnToBb[i + 1u] : nBlocks;
                     auto emitC = [&]() {
-                        if (isFusedCons) body.localGet(FuncRegLayout::kLocTmpI32);
+                        if (isFusedCons) body.localGet(FuncRegLayout::kLocFusedCond);
                         else             emitCondCheck(body, ins.cond);
                     };
                     if (ins.imm >= funcRelOff && ins.imm < funcEndRel && ((ins.imm - funcRelOff) & 3u) == 0) {
@@ -3404,8 +5476,9 @@ CompiledFuncBody compileOneFunction(
                     terminated = true;
                     break;
                 }
-                case Arm64Op::kRet:
-                    emitFlushRegs(body, opts, rl, false);
+                case Arm64Op::kRet: {
+                    uint32_t skipVec = epilogueRestoredDMask | (rl.scalarF32VecMask & ~bbMayWriteVecOut[b]);
+                    emitFlushRegs(body, opts, rl, false, skipVec);
                     body.i32Const(0);
                     emitGetX(body, rl, ins.rn, false);
                     body.storeMem1I64(opts.regPcOff);
@@ -3413,6 +5486,7 @@ CompiledFuncBody compileOneFunction(
                     body.u8(0x0F);
                     terminated = true;
                     break;
+                }
                 default:
                     emitBailoutReturn(body, opts, rl, insRel, opts.statusPaused);
                     terminated = true;
@@ -3421,21 +5495,29 @@ CompiledFuncBody compileOneFunction(
             if (terminated) break;
         }
 
-        if (!terminated) {
-            uint32_t fallBb = (bb.endIdx < nInsns) ? insnToBb[bb.endIdx] : nBlocks;
-            body.i32Const(static_cast<int32_t>(fallBb));
-            body.localSet(FuncRegLayout::kLocBbIdx);
+        if (singleBlockFast) {
+            if (!terminated) {
+                emitBailoutReturn(body, opts, rl, funcEndRel, opts.statusPaused);
+            }
+        } else {
+            if (!terminated) {
+                uint32_t fallBb = (bb.endIdx < nInsns) ? insnToBb[bb.endIdx] : nBlocks;
+                body.i32Const(static_cast<int32_t>(fallBb));
+                body.localSet(FuncRegLayout::kLocBbIdx);
+            }
+            if (hasSelfLoop) {
+                body.u8(0x0B); // end inner loop $self
+            }
+            body.u8(0x0C); body.u32(loopDepth); // br $L
         }
-        if (hasSelfLoop) {
-            body.u8(0x0B); // end inner loop $self
-        }
-        body.u8(0x0C); body.u32(loopDepth); // br $L
     }
 
-    // Default handler (fall-off past end of function -> clean side-exit at funcEndRel)
-    body.u8(0x0B);
-    emitBailoutReturn(body, opts, rl, funcEndRel, opts.statusPaused);
-    body.u8(0x0B); // end loop $L
+    if (!singleBlockFast) {
+        // Default handler (fall-off past end of function -> clean side-exit at funcEndRel)
+        body.u8(0x0B);
+        emitBailoutReturn(body, opts, rl, funcEndRel, opts.statusPaused);
+        body.u8(0x0B); // end loop $L
+    }
     body.i32Const(static_cast<int32_t>(opts.statusPaused));
     body.u8(0x0B); // end function
 
@@ -3492,23 +5574,94 @@ AotChunkResult compileChunkToWasm(
     layout.fnExportDispatch = idx++;
     layout.fnUserBase       = idx;
 
-    // 2. First pass: filter compilable functions so table indices are dense 0..K-1
-    std::unordered_map<uint32_t, uint32_t> prelimRelToFn;
-    prelimRelToFn.reserve(slice.size() * 2);
-    std::vector<FuncSliceInput> valid;
-    valid.reserve(slice.size());
+    // 2. First pass: filter compilable functions, detect Wave 4 pure-ALU Fast-Leaf functions,
+    // and partition fast-leafs into table indices [0 .. K-1] (others in [K .. N-1]).
+    std::vector<FuncSliceInput> fastSlices;
+    std::vector<FastLeafCompiled> fastBodies;
+    std::vector<FuncSliceInput> otherSlices;
+    fastSlices.reserve(slice.size());
+    otherSlices.reserve(slice.size());
     for (const auto& f : slice) {
         if (!f.code || f.byteSize < 4 || (f.byteSize & 3u) != 0) continue;
         uint32_t raw0 = 0;
         std::memcpy(&raw0, f.code, 4);
         Arm64Insn first = decodeArm64Insn(raw0, f.relOff);
         if (first.op == Arm64Op::kInvalid || first.op == Arm64Op::kSvc) continue;
-        prelimRelToFn[f.relOff] = layout.fnUserBase + static_cast<uint32_t>(valid.size());
-        valid.push_back(f);
+        FastLeafCompiled fl = tryCompileFastLeaf(f.relOff, f.code, f.byteSize);
+        if (fl.ok) {
+            fastSlices.push_back(f);
+            fastBodies.push_back(std::move(fl));
+        } else {
+            otherSlices.push_back(f);
+        }
     }
+    std::vector<FuncSliceInput> valid;
+    valid.reserve(fastSlices.size() + otherSlices.size());
+    for (const auto& f : fastSlices) valid.push_back(f);
+    for (const auto& f : otherSlices) valid.push_back(f);
     if (valid.empty()) return chunk;
 
-    // Compile all valid functions (with intra-chunk direct call map!)
+    // Helper to build layout fast-leaf metadata + static mem2 direct-mapped hash table for `valid`
+    std::vector<uint8_t> mem2HashBytes;
+    auto rebuildDispatchMeta = [&]() {
+        layout.numFastLeafs = static_cast<uint32_t>(fastBodies.size());
+        layout.fastLeafReadArgMask = 0u;
+        layout.fastLeafClobberMask = 0u;
+        for (const auto& fl : fastBodies) {
+            layout.fastLeafReadArgMask |= fl.readArgMask;
+            layout.fastLeafClobberMask |= fl.clobberMask;
+        }
+        mem2HashBytes.clear();
+        layout.hasMem2Hash = false;
+        layout.mem2HashShiftBits = 0u;
+        layout.mem2HashMult = 0u;
+        const size_t n = valid.size();
+        if (n >= 4u && n <= 512u) {
+            uint32_t shiftBits = 7u; // M = 128 .. 2048 (1 KiB .. 16 KiB, fits in 1 Wasm page!)
+            while ((1u << shiftBits) < n * 4u && shiftBits < 11u) ++shiftBits;
+            const uint32_t M = 1u << shiftBits;
+            const uint32_t rshift = 32u - shiftBits;
+            static constexpr uint32_t kMults[8] = {
+                0x9e3779b1u, 0x85ebca6bu, 0xc2b2ae35u, 0x27d4eb2fu,
+                0x165667b1u, 0xd3a2646cu, 0xfd7046c5u, 0xb55a4f09u
+            };
+            uint32_t bestMult = kMults[0];
+            size_t bestHits = 0u;
+            std::vector<uint64_t> bestTab;
+            for (uint32_t mult : kMults) {
+                std::vector<uint64_t> tab(M, 0xFFFFFFFFFFFFFFFFULL);
+                size_t hits = 0u;
+                for (size_t k = 0; k < n; ++k) {
+                    uint32_t rel = valid[k].relOff;
+                    uint32_t h = static_cast<uint32_t>(((rel >> 2) * mult) >> rshift);
+                    if (tab[h] == 0xFFFFFFFFFFFFFFFFULL) {
+                        tab[h] = (static_cast<uint64_t>(k) << 32) | static_cast<uint64_t>(rel);
+                        hits++;
+                    }
+                }
+                if (hits > bestHits) {
+                    bestHits = hits;
+                    bestMult = mult;
+                    bestTab = std::move(tab);
+                    if (bestHits == n) break;
+                }
+            }
+            layout.hasMem2Hash = true;
+            layout.mem2HashShiftBits = shiftBits;
+            layout.mem2HashMult = bestMult;
+            mem2HashBytes.resize(M * 8u);
+            std::memcpy(mem2HashBytes.data(), bestTab.data(), M * 8u);
+        }
+    };
+
+    std::unordered_map<uint32_t, uint32_t> prelimRelToFn;
+    prelimRelToFn.reserve(valid.size() * 2);
+    for (size_t k = 0; k < valid.size(); ++k) {
+        prelimRelToFn[valid[k].relOff] = layout.fnUserBase + static_cast<uint32_t>(k);
+    }
+    rebuildDispatchMeta();
+
+    // Compile all valid functions (with intra-chunk direct call map + Wave 4 BLR fast-leaf & mem2 hash!)
     std::vector<CompiledFuncBody> compiled;
     compiled.reserve(valid.size());
     std::vector<uint32_t> sortedRels;
@@ -3520,7 +5673,10 @@ AotChunkResult compileChunkToWasm(
         sortedRels.clear();
         bool allKept = true;
         std::vector<FuncSliceInput> kept;
+        std::vector<FastLeafCompiled> keptFast;
         kept.reserve(valid.size());
+        keptFast.reserve(fastBodies.size());
+        const size_t nFast = fastBodies.size();
         for (size_t k = 0; k < valid.size(); ++k) {
             auto cf = compileOneFunction(
                 valid[k].relOff, valid[k].code, valid[k].byteSize, valid[k].name,
@@ -3529,18 +5685,24 @@ AotChunkResult compileChunkToWasm(
                 compiled.push_back(std::move(cf));
                 sortedRels.push_back(valid[k].relOff);
                 kept.push_back(valid[k]);
+                if (k < nFast) keptFast.push_back(fastBodies[k]);
             } else {
                 allKept = false;
             }
         }
         if (allKept || kept.empty()) break;
         valid = std::move(kept);
+        fastBodies = std::move(keptFast);
         prelimRelToFn.clear();
         for (size_t k = 0; k < valid.size(); ++k) {
             prelimRelToFn[valid[k].relOff] = layout.fnUserBase + static_cast<uint32_t>(k);
         }
+        rebuildDispatchMeta();
     }
     if (compiled.empty()) return chunk;
+
+    const uint32_t nFastLeafs = static_cast<uint32_t>(fastBodies.size());
+    const uint32_t fnFastLeafBase = layout.fnUserBase + static_cast<uint32_t>(compiled.size());
 
     // 3. Build internal helper bodies
     WasmBuf fnResolve  = buildResolveLocalFunc(sortedRels);
@@ -3559,7 +5721,7 @@ AotChunkResult compileChunkToWasm(
     // Section 1: Type
     {
         WasmBuf s;
-        s.u32(6);
+        s.u32(7);
         // type 0: () -> i32
         s.u8(0x60); s.u32(0); s.u32(1); s.u8(0x7F);
         // type 1: (i32, i32, i32, i32) -> i32
@@ -3572,6 +5734,8 @@ AotChunkResult compileChunkToWasm(
         s.u8(0x60); s.u32(3); s.u8(0x7E); s.u8(0x7E); s.u8(0x7F); s.u32(1); s.u8(0x7F);
         // type 5: (i64) -> i32
         s.u8(0x60); s.u32(1); s.u8(0x7E); s.u32(1); s.u8(0x7F);
+        // type 6: (i64, i64, i64, i64) -> i64  (Wave 4 Fast-Leaf register ABI)
+        s.u8(0x60); s.u32(4); s.u8(0x7E); s.u8(0x7E); s.u8(0x7E); s.u8(0x7E); s.u32(1); s.u8(0x7E);
         mod.section(1, s);
     }
 
@@ -3599,8 +5763,8 @@ AotChunkResult compileChunkToWasm(
         mod.section(2, s);
     }
 
-    // Section 3: Function
-    const uint32_t nDefined = 8u + static_cast<uint32_t>(compiled.size());
+    // Section 3: Function (8 helpers + N standard funcs + K fast-leaf funcs)
+    const uint32_t nDefined = 8u + static_cast<uint32_t>(compiled.size()) + nFastLeafs;
     {
         WasmBuf s;
         s.u32(nDefined);
@@ -3615,18 +5779,37 @@ AotChunkResult compileChunkToWasm(
         for (size_t k = 0; k < compiled.size(); ++k) {
             s.u32(kTypeFnVoidI32);
         }
+        for (uint32_t k = 0; k < nFastLeafs; ++k) {
+            s.u32(kTypeFastLeaf);
+        }
         mod.section(3, s);
     }
 
-    // Section 4: Table (1 funcref table holding compiled[0..K-1])
+    // Section 4: Table (table 0 = all N funcs; optional table 1 = K fast-leaf funcs)
     {
         WasmBuf s;
-        s.u32(1);
+        s.u32(nFastLeafs > 0u ? 2u : 1u);
         s.u8(0x70); // funcref
         s.u8(0x01); // has_max
         s.u32(static_cast<uint32_t>(compiled.size()));
         s.u32(static_cast<uint32_t>(compiled.size()));
+        if (nFastLeafs > 0u) {
+            s.u8(0x70); // funcref
+            s.u8(0x01); // has_max
+            s.u32(nFastLeafs);
+            s.u32(nFastLeafs);
+        }
         mod.section(4, s);
+    }
+
+    // Section 5: Memory (optional internal 1-page mem2 for static BLR direct-mapped hash table)
+    if (layout.hasMem2Hash) {
+        WasmBuf s;
+        s.u32(1);
+        s.u8(0x01); // has_max
+        s.u32(1);   // initial = 1 page (64 KiB)
+        s.u32(1);   // maximum = 1 page
+        mod.section(5, s);
     }
 
     // Section 6: Global ($g_so_base, $g_arena_hi32, $g_budget)
@@ -3648,15 +5831,25 @@ AotChunkResult compileChunkToWasm(
         mod.section(7, s);
     }
 
-    // Section 9: Element (active table 0 offset 0 -> [fnUserBase .. fnUserBase + K - 1])
+    // Section 9: Element (table 0 active + optional table 1 active for fast-leafs)
     {
         WasmBuf s;
-        s.u32(1);
+        s.u32(nFastLeafs > 0u ? 2u : 1u);
         s.u32(0); // table 0 active
         s.i32Const(0); s.u8(0x0B);
         s.u32(static_cast<uint32_t>(compiled.size()));
         for (size_t k = 0; k < compiled.size(); ++k) {
             s.u32(layout.fnUserBase + static_cast<uint32_t>(k));
+        }
+        if (nFastLeafs > 0u) {
+            s.u32(2); // active segment with explicit table index & elemkind
+            s.u32(1); // table 1
+            s.i32Const(0); s.u8(0x0B);
+            s.u8(0x00); // elemkind = funcref
+            s.u32(nFastLeafs);
+            for (uint32_t k = 0; k < nFastLeafs; ++k) {
+                s.u32(fnFastLeafBase + k);
+            }
         }
         mod.section(9, s);
     }
@@ -3680,10 +5873,26 @@ AotChunkResult compileChunkToWasm(
         for (const auto& cf : compiled) {
             emitFn(cf.body);
         }
+        for (const auto& fl : fastBodies) {
+            emitFn(fl.body);
+        }
         mod.section(10, s);
     }
 
+    // Section 11: Data (initialize static mem2 hash table at offset 0)
+    if (layout.hasMem2Hash && !mem2HashBytes.empty()) {
+        WasmBuf s;
+        s.u32(1);
+        s.u32(2); // active data segment with explicit memory index
+        s.u32(2); // memidx = 2 (mem2)
+        s.i32Const(0); s.u8(0x0B);
+        s.u32(static_cast<uint32_t>(mem2HashBytes.size()));
+        s.b.insert(s.b.end(), mem2HashBytes.begin(), mem2HashBytes.end());
+        mod.section(11, s);
+    }
+
     chunk.funcCount = static_cast<uint32_t>(compiled.size());
+    chunk.extraFastLeafCount = nFastLeafs;
     chunk.funcs.reserve(compiled.size());
     for (auto& cf : compiled) {
         chunk.totalInsns += cf.info.insnCount;

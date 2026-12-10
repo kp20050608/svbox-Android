@@ -121,6 +121,134 @@ static int h_crypto(uint64_t* reg, uint8_t* vregs, const SbOp* op, uint64_t nzcv
     SB_NEXT(nzcv);
 }
 
+// Fused ARMv8 Hardware Crypto Macro-Ops (Wave 2: eliminates per-insn musttail BR & vregs forwarding stalls)
+static inline uint32x4_t sbLoadQ32(const uint8_t* vregs, uint8_t r) {
+    return vld1q_u32(reinterpret_cast<const uint32_t*>(vregs + static_cast<size_t>(r) * 16u));
+}
+static inline void sbStoreQ32(uint8_t* vregs, uint8_t r, uint32x4_t v) {
+    vst1q_u32(reinterpret_cast<uint32_t*>(vregs + static_cast<size_t>(r) * 16u), v);
+}
+
+// Fused 6-op SHA-256 step: ADD.4S + MOV.16B + SHA256SU1 + SHA256H + SHA256SU0 + SHA256H2
+static int h_sha256_step6(uint64_t* reg, uint8_t* vregs, const SbOp* op, uint64_t nzcv, SbRunState* st) {
+    const uint64_t p = op->imm64;
+    const uint8_t d0 = op->rd, n0 = op->rn, m0 = op->rm;
+    const uint8_t d1 = op->ra, n1 = op->aux;
+    const uint8_t d2 = static_cast<uint8_t>(p & 0xFFu);
+    const uint8_t n2 = static_cast<uint8_t>((p >> 8) & 0xFFu);
+    const uint8_t m2 = static_cast<uint8_t>((p >> 16) & 0xFFu);
+    const uint8_t d3 = static_cast<uint8_t>((p >> 24) & 0xFFu);
+    const uint8_t n3 = static_cast<uint8_t>((p >> 32) & 0xFFu);
+    const uint8_t m3 = static_cast<uint8_t>((p >> 40) & 0xFFu);
+    const uint8_t d4 = op->aux2;
+    const uint8_t n4 = static_cast<uint8_t>(op->aux16 & 0xFFu);
+    const uint8_t d5 = static_cast<uint8_t>((p >> 48) & 0xFFu);
+    const uint8_t n5 = static_cast<uint8_t>((p >> 56) & 0xFFu);
+    const uint8_t m5 = static_cast<uint8_t>((op->aux16 >> 8) & 0xFFu);
+
+    if (__builtin_expect(d3 == d1 && m3 == d0 && n3 == d5 && n5 == n1 && m5 == d0 &&
+                         d0 != d1 && d0 != d2 && d0 != d4 && d0 != d5 &&
+                         d1 != d2 && d1 != d4 && d1 != d5 &&
+                         d2 != d4 && d2 != d5 && d4 != d5 &&
+                         n1 != d0 && n1 != d2 && n1 != d4 && d2 != n4 && d0 != n4 && d1 != n4, 1)) {
+        uint32x4_t kv = vaddq_u32(sbLoadQ32(vregs, n0), sbLoadQ32(vregs, m0));
+        sbStoreQ32(vregs, d0, kv);
+        uint32x4_t a0 = sbLoadQ32(vregs, n1);
+        sbStoreQ32(vregs, d2, vsha256su1q_u32(sbLoadQ32(vregs, d2), sbLoadQ32(vregs, n2), sbLoadQ32(vregs, m2)));
+        uint32x4_t a1 = sbLoadQ32(vregs, d5);
+        sbStoreQ32(vregs, d3, vsha256hq_u32(a0, a1, kv));
+        sbStoreQ32(vregs, d4, vsha256su0q_u32(sbLoadQ32(vregs, d4), sbLoadQ32(vregs, n4)));
+        sbStoreQ32(vregs, d5, vsha256h2q_u32(a1, a0, kv));
+        SB_NEXT(nzcv);
+    }
+    sbStoreQ32(vregs, d0, vaddq_u32(sbLoadQ32(vregs, n0), sbLoadQ32(vregs, m0)));
+    sbStoreQ32(vregs, d1, sbLoadQ32(vregs, n1));
+    sbStoreQ32(vregs, d2, vsha256su1q_u32(sbLoadQ32(vregs, d2), sbLoadQ32(vregs, n2), sbLoadQ32(vregs, m2)));
+    sbStoreQ32(vregs, d3, vsha256hq_u32(sbLoadQ32(vregs, d3), sbLoadQ32(vregs, n3), sbLoadQ32(vregs, m3)));
+    sbStoreQ32(vregs, d4, vsha256su0q_u32(sbLoadQ32(vregs, d4), sbLoadQ32(vregs, n4)));
+    sbStoreQ32(vregs, d5, vsha256h2q_u32(sbLoadQ32(vregs, d5), sbLoadQ32(vregs, n5), sbLoadQ32(vregs, m5)));
+    SB_NEXT(nzcv);
+}
+
+// Fused 5-op SHA-256 step: ADD.4S + MOV.16B + SHA256SU1 + SHA256H + SHA256H2
+static int h_sha256_step5(uint64_t* reg, uint8_t* vregs, const SbOp* op, uint64_t nzcv, SbRunState* st) {
+    const uint64_t p = op->imm64;
+    const uint8_t d0 = op->rd, n0 = op->rn, m0 = op->rm;
+    const uint8_t d1 = op->ra, n1 = op->aux;
+    const uint8_t d2 = static_cast<uint8_t>(p & 0xFFu);
+    const uint8_t n2 = static_cast<uint8_t>((p >> 8) & 0xFFu);
+    const uint8_t m2 = static_cast<uint8_t>((p >> 16) & 0xFFu);
+    const uint8_t d3 = static_cast<uint8_t>((p >> 24) & 0xFFu);
+    const uint8_t n3 = static_cast<uint8_t>((p >> 32) & 0xFFu);
+    const uint8_t m3 = static_cast<uint8_t>((p >> 40) & 0xFFu);
+    const uint8_t d4 = static_cast<uint8_t>((p >> 48) & 0xFFu);
+    const uint8_t n4 = static_cast<uint8_t>((p >> 56) & 0xFFu);
+    const uint8_t m4 = op->aux2;
+    sbStoreQ32(vregs, d0, vaddq_u32(sbLoadQ32(vregs, n0), sbLoadQ32(vregs, m0)));
+    sbStoreQ32(vregs, d1, sbLoadQ32(vregs, n1));
+    sbStoreQ32(vregs, d2, vsha256su1q_u32(sbLoadQ32(vregs, d2), sbLoadQ32(vregs, n2), sbLoadQ32(vregs, m2)));
+    sbStoreQ32(vregs, d3, vsha256hq_u32(sbLoadQ32(vregs, d3), sbLoadQ32(vregs, n3), sbLoadQ32(vregs, m3)));
+    sbStoreQ32(vregs, d4, vsha256h2q_u32(sbLoadQ32(vregs, d4), sbLoadQ32(vregs, n4), sbLoadQ32(vregs, m4)));
+    SB_NEXT(nzcv);
+}
+
+// Fused 4-op SHA-256 round: ADD.4S + MOV.16B + SHA256H + SHA256H2
+static int h_sha256_r4_mov(uint64_t* reg, uint8_t* vregs, const SbOp* op, uint64_t nzcv, SbRunState* st) {
+    const uint64_t p = op->imm64;
+    const uint8_t d0 = op->rd, n0 = op->rn, m0 = op->rm;
+    const uint8_t d1 = op->ra, n1 = op->aux;
+    const uint8_t d2 = static_cast<uint8_t>(p & 0xFFu);
+    const uint8_t n2 = static_cast<uint8_t>((p >> 8) & 0xFFu);
+    const uint8_t m2 = static_cast<uint8_t>((p >> 16) & 0xFFu);
+    const uint8_t d3 = static_cast<uint8_t>((p >> 24) & 0xFFu);
+    const uint8_t n3 = static_cast<uint8_t>((p >> 32) & 0xFFu);
+    const uint8_t m3 = static_cast<uint8_t>((p >> 40) & 0xFFu);
+    sbStoreQ32(vregs, d0, vaddq_u32(sbLoadQ32(vregs, n0), sbLoadQ32(vregs, m0)));
+    sbStoreQ32(vregs, d1, sbLoadQ32(vregs, n1));
+    sbStoreQ32(vregs, d2, vsha256hq_u32(sbLoadQ32(vregs, d2), sbLoadQ32(vregs, n2), sbLoadQ32(vregs, m2)));
+    sbStoreQ32(vregs, d3, vsha256h2q_u32(sbLoadQ32(vregs, d3), sbLoadQ32(vregs, n3), sbLoadQ32(vregs, m3)));
+    SB_NEXT(nzcv);
+}
+
+// Fused 3-op SHA-256 round: ADD.4S + SHA256H + SHA256H2
+static int h_sha256_r3(uint64_t* reg, uint8_t* vregs, const SbOp* op, uint64_t nzcv, SbRunState* st) {
+    const uint64_t p = op->imm64;
+    const uint8_t d0 = op->rd, n0 = op->rn, m0 = op->rm;
+    const uint8_t d1 = op->ra, n1 = op->aux, m1 = op->aux2;
+    const uint8_t d2 = static_cast<uint8_t>(p & 0xFFu);
+    const uint8_t n2 = static_cast<uint8_t>((p >> 8) & 0xFFu);
+    const uint8_t m2 = static_cast<uint8_t>((p >> 16) & 0xFFu);
+    sbStoreQ32(vregs, d0, vaddq_u32(sbLoadQ32(vregs, n0), sbLoadQ32(vregs, m0)));
+    sbStoreQ32(vregs, d1, vsha256hq_u32(sbLoadQ32(vregs, d1), sbLoadQ32(vregs, n1), sbLoadQ32(vregs, m1)));
+    sbStoreQ32(vregs, d2, vsha256h2q_u32(sbLoadQ32(vregs, d2), sbLoadQ32(vregs, n2), sbLoadQ32(vregs, m2)));
+    SB_NEXT(nzcv);
+}
+
+// Fused 2-op AES round: AESE+AESMC (Enc=true) or AESD+AESIMC (Enc=false)
+template <bool Enc>
+static int h_aes_round_pair(uint64_t* reg, uint8_t* vregs, const SbOp* op, uint64_t nzcv, SbRunState* st) {
+    uint8_t* vd0 = vregs + static_cast<size_t>(op->rd) * 16u;
+    const uint8_t* vn0 = vregs + static_cast<size_t>(op->rn) * 16u;
+    uint8_t* vd1 = vregs + static_cast<size_t>(op->rm) * 16u;
+    uint8x16_t s = Enc ? vaeseq_u8(vld1q_u8(vd0), vld1q_u8(vn0))
+                       : vaesdq_u8(vld1q_u8(vd0), vld1q_u8(vn0));
+    if (vd1 == vd0) {
+        s = Enc ? vaesmcq_u8(s) : vaesimcq_u8(s);
+        vst1q_u8(vd1, s);
+    } else {
+        vst1q_u8(vd0, s);
+        vst1q_u8(vd1, Enc ? vaesmcq_u8(s) : vaesimcq_u8(s));
+    }
+    SB_NEXT(nzcv);
+}
+
+// Fused 2-op ADD.4S + ADD.4S
+static int h_vadd4s_pair(uint64_t* reg, uint8_t* vregs, const SbOp* op, uint64_t nzcv, SbRunState* st) {
+    sbStoreQ32(vregs, op->rd, vaddq_u32(sbLoadQ32(vregs, op->rn), sbLoadQ32(vregs, op->rm)));
+    sbStoreQ32(vregs, op->ra, vaddq_u32(sbLoadQ32(vregs, op->aux), sbLoadQ32(vregs, op->aux2)));
+    SB_NEXT(nzcv);
+}
+
 // ============================================================================
 // 2b. Hearthstone Top-Fallback NEON Ops: 64-bit ADD/SUB/MUL, REV64/32/16, EXT
 // ============================================================================

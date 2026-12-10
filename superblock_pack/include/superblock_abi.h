@@ -150,6 +150,12 @@ typedef struct SvboxSbHostApiV1 {
     void (*log_event)(const char* tag, const char* path, uint64_t a, uint64_t b);
     const char* ota_rules_path; /* e.g. "/data/storage/el2/base/files/superblocks/rules.sbpack" */
     SvboxSbOpIdsV1 ops;
+    /* Wave 3: Fast in-place native libc/allocator call directly from musttail (zero engine exit!) */
+    int (*fast_native_call)(uint64_t target_pc, uint64_t* reg, uint8_t* vregs);
+    /* Wave 4: Direct specialized PLT allocator dispatch (zero lookupNativeFast / ldar!) */
+    uint8_t (*resolve_fast_native)(uint64_t target_pc); /* 1=arena_malloc, 2=arena_free, 0=generic */
+    int (*fast_arena_malloc)(uint64_t* reg);
+    int (*fast_arena_free)(uint64_t* reg);
 } SvboxSbHostApiV1;
 
 /* Exported interface table returned by _start_superblocks() */

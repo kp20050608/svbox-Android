@@ -308,6 +308,86 @@ static int h_chain_b(uint64_t* reg, uint8_t* vregs, const SbOp* op,
     return SVBOX_SB_EXEC_BRANCH_PC;
 }
 
+static int h_plt_arena_malloc(uint64_t* reg, uint8_t* vregs, const SbOp* op,
+                              uint64_t nzcv, SbRunState* st) {
+    st->insnsExec += op->aux16;
+    uint64_t retOff = (static_cast<uint64_t>(op->aux) << 8) | static_cast<uint64_t>(op->aux2);
+    uint64_t retPc = st->pageBase + retOff;
+    reg[30] = retPc;
+    if (__builtin_expect(g_host.fast_arena_malloc(reg) != 0, 1)) {
+        if (__builtin_expect(op->chainTgt != nullptr, 1)) {
+            const SbOp* nxt = op->chainTgt;
+            [[clang::musttail]] return nxt->fn(reg, vregs, nxt, nzcv, st);
+        }
+        if (const SbOp* nxt = tryChainGlobal(retPc, st)) {
+            [[clang::musttail]] return nxt->fn(reg, vregs, nxt, nzcv, st);
+        }
+        st->nzcv = nzcv;
+        st->exitPc = retPc;
+        return SVBOX_SB_EXEC_BRANCH_PC;
+    }
+    uint64_t targetPc = *reinterpret_cast<const uint64_t*>(op->imm64);
+    reg[16] = op->imm64;
+    reg[17] = targetPc;
+    st->nzcv = nzcv;
+    st->exitPc = targetPc;
+    return SVBOX_SB_EXEC_RETARGET;
+}
+
+static int h_plt_arena_free(uint64_t* reg, uint8_t* vregs, const SbOp* op,
+                            uint64_t nzcv, SbRunState* st) {
+    st->insnsExec += op->aux16;
+    uint64_t retOff = (static_cast<uint64_t>(op->aux) << 8) | static_cast<uint64_t>(op->aux2);
+    uint64_t retPc = st->pageBase + retOff;
+    reg[30] = retPc;
+    if (__builtin_expect(g_host.fast_arena_free(reg) != 0, 1)) {
+        if (__builtin_expect(op->chainTgt != nullptr, 1)) {
+            const SbOp* nxt = op->chainTgt;
+            [[clang::musttail]] return nxt->fn(reg, vregs, nxt, nzcv, st);
+        }
+        if (const SbOp* nxt = tryChainGlobal(retPc, st)) {
+            [[clang::musttail]] return nxt->fn(reg, vregs, nxt, nzcv, st);
+        }
+        st->nzcv = nzcv;
+        st->exitPc = retPc;
+        return SVBOX_SB_EXEC_BRANCH_PC;
+    }
+    uint64_t targetPc = *reinterpret_cast<const uint64_t*>(op->imm64);
+    reg[16] = op->imm64;
+    reg[17] = targetPc;
+    st->nzcv = nzcv;
+    st->exitPc = targetPc;
+    return SVBOX_SB_EXEC_RETARGET;
+}
+
+static int h_plt_fast_bl(uint64_t* reg, uint8_t* vregs, const SbOp* op,
+                         uint64_t nzcv, SbRunState* st) {
+    st->insnsExec += op->aux16;
+    uint64_t retOff = (static_cast<uint64_t>(op->aux) << 8) | static_cast<uint64_t>(op->aux2);
+    uint64_t retPc = st->pageBase + retOff;
+    reg[30] = retPc;
+    uint64_t targetPc = *reinterpret_cast<const uint64_t*>(op->imm64);
+    if (__builtin_expect(g_host.fast_native_call != nullptr &&
+                         g_host.fast_native_call(targetPc, reg, vregs) != 0, 1)) {
+        if (op->chainTgt != nullptr) {
+            const SbOp* nxt = op->chainTgt;
+            [[clang::musttail]] return nxt->fn(reg, vregs, nxt, nzcv, st);
+        }
+        if (const SbOp* nxt = tryChainGlobal(retPc, st)) {
+            [[clang::musttail]] return nxt->fn(reg, vregs, nxt, nzcv, st);
+        }
+        st->nzcv = nzcv;
+        st->exitPc = retPc;
+        return SVBOX_SB_EXEC_BRANCH_PC;
+    }
+    // Non-fast-libc PLT call (e.g. fopen, pthread_create, unresolved lazy PLT): preserve x16/x17 ABI
+    reg[16] = op->imm64;
+    reg[17] = targetPc;
+    st->nzcv = nzcv;
+    st->exitPc = targetPc;
+    return SVBOX_SB_EXEC_RETARGET;
+}
+
 static int h_chain_bl(uint64_t* reg, uint8_t* vregs, const SbOp* op,
                       uint64_t nzcv, SbRunState* st) {
     st->insnsExec += op->aux16;
@@ -1650,6 +1730,7 @@ static int decodeFpMemKind(uint32_t size, uint32_t opc, uint32_t& scaleOut) {
 }
 
 static DecodeResult decodeRawToSbOp(uint32_t w, uint64_t pc, uint16_t idxInPage,
+                                    uint64_t rangeLo, uint64_t rangeHi,
                                     SbOp& out, bool& isFpOrRareOut) {
     sb_memset(&out, 0, sizeof(out));
     isFpOrRareOut = false;
@@ -1950,12 +2031,45 @@ static DecodeResult decodeRawToSbOp(uint32_t w, uint64_t pc, uint16_t idxInPage,
         out.imm64 = pc + static_cast<uint64_t>(sb_sext(w & 0x03FFFFFFu, 26) << 2);
         return kDecBranchTerm;
     }
-    if ((w & 0xFC000000u) == 0x94000000u) { // BL imm26 (direct call chaining!)
-        out.fn = h_chain_bl;
-        out.imm64 = pc + static_cast<uint64_t>(sb_sext(w & 0x03FFFFFFu, 26) << 2);
+    if ((w & 0xFC000000u) == 0x94000000u) { // BL imm26 (direct call chaining + Wave 3 PLT fast bypass!)
+        uint64_t targetPc = pc + static_cast<uint64_t>(sb_sext(w & 0x03FFFFFFu, 26) << 2);
         uint32_t retOff = (static_cast<uint32_t>(idxInPage) + 1u) << 2;
         out.aux = static_cast<uint8_t>(retOff >> 8);
         out.aux2 = static_cast<uint8_t>(retOff & 0xFFu);
+        // Recognize standard AArch64 LLD/BFD PLT stub: [BTI c;] ADRP x16; LDR x17, [x16, #off]; ADD x16; BR x17
+        if (g_host.fast_native_call != nullptr &&
+            targetPc >= rangeLo && targetPc + 16ULL <= rangeHi && (targetPc & 3ULL) == 0ULL) {
+            const auto* p = reinterpret_cast<const uint32_t*>(targetPc);
+            uint64_t adrpPc = targetPc;
+            if (p[0] == 0xD503245Fu && targetPc + 20ULL <= rangeHi) {
+                ++p;
+                adrpPc += 4ULL;
+            }
+            if ((p[0] & 0x9F00001Fu) == 0x90000010u && // ADRP x16, #pg
+                (p[1] & 0xFFC003FFu) == 0xF9400211u && // LDR  x17, [x16, #imm12*8]
+                (p[2] & 0xFF8003FFu) == 0x91000210u && // ADD  x16, x16, #imm12
+                p[3] == 0xD61F0220u) {                 // BR   x17
+                uint64_t immlo = (p[0] >> 29) & 3ULL;
+                uint64_t immhi = (p[0] >> 5) & 0x7FFFFULL;
+                int64_t pgOff = sb_sext((immhi << 2) | immlo, 21) << 12;
+                uint64_t ldrOff = static_cast<uint64_t>((p[1] >> 10) & 0xFFFu) << 3;
+                uint64_t gotAddr = static_cast<uint64_t>(static_cast<int64_t>(adrpPc & ~4095ULL) + pgOff) + ldrOff;
+                out.fn = h_plt_fast_bl;
+                if (g_host.resolve_fast_native != nullptr &&
+                    g_host.fast_arena_malloc != nullptr &&
+                    g_host.fast_arena_free != nullptr) {
+                    uint64_t resolvedPc = *reinterpret_cast<const uint64_t*>(gotAddr);
+                    uint8_t rk = g_host.resolve_fast_native(resolvedPc);
+                    if (rk == 1u)      out.fn = h_plt_arena_malloc;
+                    else if (rk == 2u) out.fn = h_plt_arena_free;
+                }
+                out.imm64 = gotAddr;
+                isFpOrRareOut = true;
+                return kDecBranchTerm;
+            }
+        }
+        out.fn = h_chain_bl;
+        out.imm64 = targetPc;
         return kDecBranchTerm;
     }
     if ((w & 0xFFFFFC1Fu) == 0xD65F0000u) { // RET [Xn] (direct return chaining!)
@@ -2599,7 +2713,7 @@ static DecodeResult decodeRawToSbOp(uint32_t w, uint64_t pc, uint16_t idxInPage,
 } // namespace
 
 void musttailOptimizePage(SvboxSbIrInsn* insns, uint32_t count,
-                          uint64_t pageVa, uint64_t /*rangeLo*/, uint64_t /*rangeHi*/) {
+                          uint64_t pageVa, uint64_t rangeLo, uint64_t rangeHi) {
     if (!insns || count == 0) return;
     const auto* raw = reinterpret_cast<const uint32_t*>(pageVa);
     const uint16_t opExt = g_host.ops.op_ext_superblock;
@@ -2660,7 +2774,7 @@ void musttailOptimizePage(SvboxSbIrInsn* insns, uint32_t count,
         }
     }
 
-    SbOp tmpOps[66]; // max 64 guest insns + 2 terminator ops
+    SbOp tmpOps[130]; // max 128 guest insns + 2 terminator ops
     uint32_t createdIdxList[1024];
     uint32_t createdCount = 0u;
 
@@ -2673,12 +2787,13 @@ void musttailOptimizePage(SvboxSbIrInsn* insns, uint32_t count,
         bool hasFallbackAccel = false;
         bool endedWithBranch = false;
 
-        while (i + runInsns < count && runInsns < 64u) {
+        while (i + runInsns < count && runInsns < 128u) {
             uint32_t idx = i + runInsns;
             if (runInsns > 0u && (skipMask[idx] || isLeader[idx])) break;
             bool isRare = false;
             DecodeResult dr = decodeRawToSbOp(raw[idx], pageVa + (static_cast<uint64_t>(idx) << 2),
-                                              static_cast<uint16_t>(idx), tmpOps[runOps], isRare);
+                                              static_cast<uint16_t>(idx), rangeLo, rangeHi,
+                                              tmpOps[runOps], isRare);
             if (dr == kDecUnsup) break;
             if (insns[idx].asmOp == opFallback || isRare) hasFallbackAccel = true;
             runOps++;
@@ -2693,12 +2808,148 @@ void musttailOptimizePage(SvboxSbIrInsn* insns, uint32_t count,
         // OR (c) >=2 insns ending in a chainable branch/call/ret, OR (d) 1-insn branch/ret at a leader!
         if (runInsns > 0u && (hasFallbackAccel || runInsns >= minRun ||
                               (endedWithBranch && (runInsns >= 2u || isLeader[i])))) {
+            // Wave 2 Peephole Crypto/NEON Macro-Op Fusion (100% instruction-exact, zero mem/branch ops!)
+            {
+                const uint32_t bodyOps = endedWithBranch ? (runOps - 1u) : runOps;
+                if (bodyOps >= 2u) {
+                    SbOp fused[130];
+                    uint32_t fCnt = 0u;
+                    uint32_t k = 0u;
+                    auto isMov16b = [](const SbOp& o) -> bool {
+                        return o.fn == h_vint_16b<1> && o.rn == o.rm;
+                    };
+                    while (k < bodyOps) {
+                        if (k + 6u <= bodyOps &&
+                            tmpOps[k].fn == h_vint_16b<5> &&
+                            isMov16b(tmpOps[k + 1]) &&
+                            tmpOps[k + 2].fn == h_crypto<9> &&
+                            tmpOps[k + 3].fn == h_crypto<6> &&
+                            tmpOps[k + 4].fn == h_crypto<8> &&
+                            tmpOps[k + 5].fn == h_crypto<7>) {
+                            SbOp m{};
+                            m.fn = h_sha256_step6;
+                            m.rd = tmpOps[k].rd; m.rn = tmpOps[k].rn; m.rm = tmpOps[k].rm;
+                            m.ra = tmpOps[k + 1].rd; m.aux = tmpOps[k + 1].rn;
+                            m.aux2 = tmpOps[k + 4].rd;
+                            m.aux16 = static_cast<uint16_t>(tmpOps[k + 4].rn) |
+                                      (static_cast<uint16_t>(tmpOps[k + 5].rm) << 8);
+                            m.imm64 = static_cast<uint64_t>(tmpOps[k + 2].rd) |
+                                      (static_cast<uint64_t>(tmpOps[k + 2].rn) << 8) |
+                                      (static_cast<uint64_t>(tmpOps[k + 2].rm) << 16) |
+                                      (static_cast<uint64_t>(tmpOps[k + 3].rd) << 24) |
+                                      (static_cast<uint64_t>(tmpOps[k + 3].rn) << 32) |
+                                      (static_cast<uint64_t>(tmpOps[k + 3].rm) << 40) |
+                                      (static_cast<uint64_t>(tmpOps[k + 5].rd) << 48) |
+                                      (static_cast<uint64_t>(tmpOps[k + 5].rn) << 56);
+                            fused[fCnt++] = m;
+                            k += 6u;
+                            continue;
+                        }
+                        if (k + 5u <= bodyOps &&
+                            tmpOps[k].fn == h_vint_16b<5> &&
+                            isMov16b(tmpOps[k + 1]) &&
+                            tmpOps[k + 2].fn == h_crypto<9> &&
+                            tmpOps[k + 3].fn == h_crypto<6> &&
+                            tmpOps[k + 4].fn == h_crypto<7>) {
+                            SbOp m{};
+                            m.fn = h_sha256_step5;
+                            m.rd = tmpOps[k].rd; m.rn = tmpOps[k].rn; m.rm = tmpOps[k].rm;
+                            m.ra = tmpOps[k + 1].rd; m.aux = tmpOps[k + 1].rn;
+                            m.aux2 = tmpOps[k + 4].rm;
+                            m.imm64 = static_cast<uint64_t>(tmpOps[k + 2].rd) |
+                                      (static_cast<uint64_t>(tmpOps[k + 2].rn) << 8) |
+                                      (static_cast<uint64_t>(tmpOps[k + 2].rm) << 16) |
+                                      (static_cast<uint64_t>(tmpOps[k + 3].rd) << 24) |
+                                      (static_cast<uint64_t>(tmpOps[k + 3].rn) << 32) |
+                                      (static_cast<uint64_t>(tmpOps[k + 3].rm) << 40) |
+                                      (static_cast<uint64_t>(tmpOps[k + 4].rd) << 48) |
+                                      (static_cast<uint64_t>(tmpOps[k + 4].rn) << 56);
+                            fused[fCnt++] = m;
+                            k += 5u;
+                            continue;
+                        }
+                        if (k + 4u <= bodyOps &&
+                            tmpOps[k].fn == h_vint_16b<5> &&
+                            isMov16b(tmpOps[k + 1]) &&
+                            tmpOps[k + 2].fn == h_crypto<6> &&
+                            tmpOps[k + 3].fn == h_crypto<7>) {
+                            SbOp m{};
+                            m.fn = h_sha256_r4_mov;
+                            m.rd = tmpOps[k].rd; m.rn = tmpOps[k].rn; m.rm = tmpOps[k].rm;
+                            m.ra = tmpOps[k + 1].rd; m.aux = tmpOps[k + 1].rn;
+                            m.imm64 = static_cast<uint64_t>(tmpOps[k + 2].rd) |
+                                      (static_cast<uint64_t>(tmpOps[k + 2].rn) << 8) |
+                                      (static_cast<uint64_t>(tmpOps[k + 2].rm) << 16) |
+                                      (static_cast<uint64_t>(tmpOps[k + 3].rd) << 24) |
+                                      (static_cast<uint64_t>(tmpOps[k + 3].rn) << 32) |
+                                      (static_cast<uint64_t>(tmpOps[k + 3].rm) << 40);
+                            fused[fCnt++] = m;
+                            k += 4u;
+                            continue;
+                        }
+                        if (k + 3u <= bodyOps &&
+                            tmpOps[k].fn == h_vint_16b<5> &&
+                            tmpOps[k + 1].fn == h_crypto<6> &&
+                            tmpOps[k + 2].fn == h_crypto<7>) {
+                            SbOp m{};
+                            m.fn = h_sha256_r3;
+                            m.rd = tmpOps[k].rd; m.rn = tmpOps[k].rn; m.rm = tmpOps[k].rm;
+                            m.ra = tmpOps[k + 1].rd; m.aux = tmpOps[k + 1].rn; m.aux2 = tmpOps[k + 1].rm;
+                            m.imm64 = static_cast<uint64_t>(tmpOps[k + 2].rd) |
+                                      (static_cast<uint64_t>(tmpOps[k + 2].rn) << 8) |
+                                      (static_cast<uint64_t>(tmpOps[k + 2].rm) << 16);
+                            fused[fCnt++] = m;
+                            k += 3u;
+                            continue;
+                        }
+                        if (k + 2u <= bodyOps &&
+                            tmpOps[k].fn == h_crypto<0> && tmpOps[k + 1].fn == h_crypto<2> &&
+                            tmpOps[k].rd == tmpOps[k + 1].rn) {
+                            SbOp m{};
+                            m.fn = h_aes_round_pair<true>;
+                            m.rd = tmpOps[k].rd; m.rn = tmpOps[k].rn; m.rm = tmpOps[k + 1].rd;
+                            fused[fCnt++] = m;
+                            k += 2u;
+                            continue;
+                        }
+                        if (k + 2u <= bodyOps &&
+                            tmpOps[k].fn == h_crypto<1> && tmpOps[k + 1].fn == h_crypto<3> &&
+                            tmpOps[k].rd == tmpOps[k + 1].rn) {
+                            SbOp m{};
+                            m.fn = h_aes_round_pair<false>;
+                            m.rd = tmpOps[k].rd; m.rn = tmpOps[k].rn; m.rm = tmpOps[k + 1].rd;
+                            fused[fCnt++] = m;
+                            k += 2u;
+                            continue;
+                        }
+                        if (k + 2u <= bodyOps &&
+                            tmpOps[k].fn == h_vint_16b<5> && tmpOps[k + 1].fn == h_vint_16b<5>) {
+                            SbOp m{};
+                            m.fn = h_vadd4s_pair;
+                            m.rd = tmpOps[k].rd; m.rn = tmpOps[k].rn; m.rm = tmpOps[k].rm;
+                            m.ra = tmpOps[k + 1].rd; m.aux = tmpOps[k + 1].rn; m.aux2 = tmpOps[k + 1].rm;
+                            fused[fCnt++] = m;
+                            k += 2u;
+                            continue;
+                        }
+                        fused[fCnt++] = tmpOps[k++];
+                    }
+                    if (fCnt < bodyOps) {
+                        if (endedWithBranch) {
+                            fused[fCnt++] = tmpOps[runOps - 1u];
+                        }
+                        sb_memcpy(tmpOps, fused, static_cast<size_t>(fCnt) * sizeof(SbOp));
+                        runOps = fCnt;
+                    }
+                }
+            }
             uint64_t endPc = pageVa + (static_cast<uint64_t>(i + runInsns) << 2);
             if (endedWithBranch) {
                 // Attach instruction count to the branch op; append fallthrough exit op for cond branches
                 SbHandler termFn = tmpOps[runOps - 1u].fn;
                 tmpOps[runOps - 1u].aux16 = static_cast<uint16_t>(runInsns);
-                if (termFn != h_chain_b && termFn != h_chain_bl && termFn != h_chain_ret) {
+                if (termFn != h_chain_b && termFn != h_chain_bl && termFn != h_chain_ret &&
+                    termFn != h_plt_fast_bl && termFn != h_plt_arena_malloc && termFn != h_plt_arena_free) {
                     SbOp& ft = tmpOps[runOps++];
                     sb_memset(&ft, 0, sizeof(ft));
                     ft.fn = h_exit;
@@ -2782,6 +3033,14 @@ void musttailOptimizePage(SvboxSbIrInsn* insns, uint32_t count,
                 const SbOp* bTgt = tryLookupPageTarget(lastOp.imm64);
                 if (bTgt != nullptr) {
                     lastOp.chainTgt = bTgt;
+                }
+            } else if (lastOp.fn == h_plt_fast_bl ||
+                       lastOp.fn == h_plt_arena_malloc ||
+                       lastOp.fn == h_plt_arena_free) {
+                uint64_t retOff = (static_cast<uint64_t>(lastOp.aux) << 8) | static_cast<uint64_t>(lastOp.aux2);
+                const SbOp* retTgt = tryLookupPageTarget(blk.pageBase + retOff);
+                if (retTgt != nullptr) {
+                    lastOp.chainTgt = retTgt;
                 }
             }
 

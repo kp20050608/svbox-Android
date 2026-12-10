@@ -25,7 +25,7 @@
 
 namespace arm64_jit {
 
-constexpr uint32_t kWasmAotCompilerAbiVersion = 0x50494303u; // "PIC\x03" (NZCV live at RET/BL for LLVM -moutline)
+constexpr uint32_t kWasmAotCompilerAbiVersion = 0x50494309u; // "PIC\x09" (Wave 4b: BB-general calleeSaveDMask + kDupVec f32 + pinned soBase + MOVZ/MOVK fold)
 
 struct WasmAotCompileOptions {
     uint32_t regXOff = 0;               // HybridGuestRegs::x offset in mem1
@@ -103,6 +103,7 @@ struct AotChunkResult {
     uint32_t chunkId = 0;
     std::string cacheKeyHex;    // SHA256(abi_ver || so_sha256 || chunk_id)
     uint32_t funcCount = 0;
+    uint32_t extraFastLeafCount = 0; // Wave 4: parallel register-ABI fast-leaf functions in table 1
     uint32_t totalInsns = 0;
     uint32_t totalBlocks = 0;
     uint32_t flagsTotal = 0;
@@ -146,6 +147,7 @@ struct AotLibraryMeta {
         std::string cacheKeyHex;
         uint32_t wasmSize = 0;
         uint32_t funcCount = 0;
+    uint32_t extraFastLeafCount = 0; // Wave 4: parallel register-ABI fast-leaf functions in table 1
     };
     struct FuncEntry {
         uint32_t relOff = 0;
