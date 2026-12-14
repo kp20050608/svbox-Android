@@ -156,10 +156,13 @@ typedef struct SvboxSbHostApiV1 {
     uint8_t (*resolve_fast_native)(uint64_t target_pc); /* 1=arena_malloc, 2=arena_free, 0=generic */
     int (*fast_arena_malloc)(uint64_t* reg);
     int (*fast_arena_free)(uint64_t* reg);
-    /* Wave 5: Query whether a cross-page BL/BLR target is a live FORT AOT compute kernel.
-     * Returns: 1 = live kernel (retarget to FORT AOT), 2 = cold chunk skip (chain this call),
-     *          0 = permanently not a live AOT kernel (cache direct musttail chain!). */
+    /* Wave 5: Query whether a cross-page BL/BLR target is a live FORT AOT/L3v2 kernel.
+     * Returns: 1 = live kernel (retarget to FORT AOT/L3v2), 2 = cold chunk/compiling (chain this call),
+     *          0 = permanently not a live kernel (cache direct musttail chain!). */
     int (*is_live_aot_kernel)(uint64_t target_pc);
+    /* Stage 3: MT-SB hot-target promotion to async FORT L3v2 Wasm JIT (SIMD128 + mem1 stack):
+     * Returns: 1 = L3v2 ready now (clear chainTgt & retarget), 0 = async compiling, -1 = permanently skip. */
+    int (*promote_hot_func)(uint64_t target_pc);
 } SvboxSbHostApiV1;
 
 /* Exported interface table returned by _start_superblocks() */

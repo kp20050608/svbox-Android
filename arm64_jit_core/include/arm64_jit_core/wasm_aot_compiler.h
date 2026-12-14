@@ -52,6 +52,7 @@ struct WasmAotCompileOptions {
     bool enableAtomics = true;          // 1:1 Wasm shared Atomics codegen
     bool enableLeafLibcInline = true;   // inline memcpy/memset/memmove/strlen/libm
     bool allowStraightLine = true;      // compile whole library (not just loop-only functions)
+    bool enableMem1StackWin = false;    // Stage 3: direct mem1[0x4000..0x6FFF] stack + mem1[0x8000..0x8FFF] TLS window
     uint32_t maxChunks = 0;             // 0 = unlimited; >0 caps chunk count for bounded precompile
     uint32_t hotChunkMaxFuncs = 512;    // Top-N hot functions aggregated into Chunk 0 (0 = disabled)
     uint32_t minFuncBytesForLargeLib = 0; // If >0 and discoveredFuncs > 65536, skip tiny leaf getters (<N bytes)

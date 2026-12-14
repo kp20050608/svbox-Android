@@ -504,31 +504,78 @@ static inline bool guestSafeReadBytes(int32_t selfPid, uint64_t va, void* dst, s
     return nr == static_cast<long>(len);
 }
 
-static void guestStageSpAndTls(HybridSpscAux* aux, int32_t selfPid, uint64_t sp, uint64_t tpidr) {
+struct alignas(32) ThreadSpCache {
+    uint64_t tpidr;
+    uint64_t verifiedLo;
+    uint64_t verifiedHi;
+    uint64_t pad;
+};
+static ThreadSpCache g_sp_cache[64];
+
+static void guestStageSpAndTls(HybridSpscAux* aux, int32_t selfPid, uint64_t sp, uint64_t tpidr,
+                               bool fullStackWin = false) {
     if (!aux) return;
-    (void)selfPid;
     aux->write_count = 0u;
+    aux->sp_dirty = 0u;
     const uint64_t aLo = g_arena_base + 0x400000ULL;
     const uint64_t aHi = g_arena_base + g_arena_size;
-    // Direct user-space copy of the running thread's own live SP & TLS pages (ZERO kernel syscalls!):
-    // both spPage and tlsPage are guaranteed mapped readable for the active calling thread.
+    // Legacy AOT stages 1 page (4 KiB); Stage 3 L3v2 (enableMem1StackWin) stages 8 KiB [spPage-4096..spPage+4096).
     if (sp >= 0x100000ULL && (sp & 15ULL) == 0ULL && (sp < aLo || sp >= aHi)) {
-        uint64_t spPage = sp & ~4095ULL;
-        b_memcpy(aux->sp_page, reinterpret_cast<const void*>(static_cast<uintptr_t>(spPage)), 4096u);
-        aux->sp_page_base = spPage;
+        const uint64_t spPage = sp & ~4095ULL;
+        uint64_t winLo = spPage;
+        uint64_t winHi = spPage + 4096ULL;
+        if (fullStackWin) {
+            const uint64_t wantLo = spPage - 4096ULL;
+            uint32_t slot = static_cast<uint32_t>((tpidr >> 6) ^ (tpidr >> 12)) & 63u;
+            ThreadSpCache& sc = g_sp_cache[slot];
+            if (sc.tpidr == tpidr && wantLo >= sc.verifiedLo && winHi <= sc.verifiedHi) {
+                winLo = wantLo;
+            } else if (selfPid > 0) {
+                uint8_t probe[8];
+                if (guestSafeReadBytes(selfPid, wantLo, probe, sizeof(probe))) {
+                    winLo = wantLo;
+                }
+                sc.tpidr = tpidr;
+                sc.verifiedLo = winLo;
+                sc.verifiedHi = winHi;
+            }
+        }
+        uint32_t winSz = static_cast<uint32_t>(winHi - winLo);
+        if (winSz > kHybridSpWinCap) winSz = kHybridSpWinCap;
+        b_memcpy(aux->sp_page, reinterpret_cast<const void*>(static_cast<uintptr_t>(winLo)), winSz);
+        aux->sp_page_base = winLo;
+        aux->sp_win_size = winSz;
     } else {
         aux->sp_page_base = 0ULL;
+        aux->sp_win_size = 0u;
     }
     if (tpidr >= 0x100000ULL && (tpidr < aLo || tpidr >= aHi)) {
         uint64_t tlsPage = tpidr & ~4095ULL;
-        if (tlsPage == aux->sp_page_base && tlsPage != 0ULL) {
-            aux->tls_page_base = 0ULL; // already covered by sp_page
+        if (aux->sp_page_base != 0ULL && tlsPage >= aux->sp_page_base &&
+            tlsPage < aux->sp_page_base + aux->sp_win_size) {
+            aux->tls_page_base = 0ULL; // already covered by direct stack window
         } else {
             b_memcpy(aux->tls_page, reinterpret_cast<const void*>(static_cast<uintptr_t>(tlsPage)), 4096u);
             aux->tls_page_base = tlsPage;
         }
     } else {
         aux->tls_page_base = 0ULL;
+    }
+}
+
+static inline void guestCommitSpWin(HybridSpscAux* aux, uint64_t newSp) {
+    if (!aux || aux->sp_dirty == 0u) return;
+    const uint64_t winLo = aux->sp_page_base;
+    const uint32_t winSz = aux->sp_win_size;
+    aux->sp_dirty = 0u;
+    if (winLo < 0x100000ULL || winSz < 4096u || winSz > kHybridSpWinCap) return;
+    const uint64_t winHi = winLo + winSz;
+    // Write back live stack region [max(winLo, newSp & ~15) .. winHi) directly (0 syscalls, <150ns!)
+    uint64_t wbLo = (newSp >= winLo && newSp < winHi) ? (newSp & ~15ULL) : winLo;
+    if (wbLo < winHi) {
+        b_memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(wbLo)),
+                 aux->sp_page + (wbLo - winLo),
+                 static_cast<size_t>(winHi - wbLo));
     }
 }
 
@@ -564,6 +611,7 @@ static bool guestCommitPendingWrites(HybridSpscAux* aux, int32_t selfPid) {
     // Fast path: writes targeting the calling thread's own live stack page need ZERO syscalls!
     // Non-stack writes are batched via self process_vm_writev (fault-safe on EFAULT, 0 EPERM).
     const uint64_t spBase = aux->sp_page_base;
+    const uint64_t spEnd = spBase + aux->sp_win_size;
     k_iovec loc[32];
     k_iovec rem[32];
     uint32_t batch = 0u;
@@ -584,7 +632,7 @@ static bool guestCommitPendingWrites(HybridSpscAux* aux, int32_t selfPid) {
             aux->write_count = 0u;
             return false;
         }
-        if (spBase != 0ULL && (pw.va & ~4095ULL) == spBase && (pw.va & 4095ULL) + pw.sz <= 4096u) {
+        if (spBase != 0ULL && pw.va >= spBase && pw.va + pw.sz <= spEnd) {
             if (!flushBatch()) { aux->write_count = 0u; return false; }
             b_memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(pw.va)), &pw.val, pw.sz);
             continue;
@@ -1237,13 +1285,57 @@ static bool lookupMountedAotEntry(uint64_t entryPc, bool requireKernel, uint32_t
     return true;
 }
 
-// Wave 5: Fast lock-free query for musttail h_chain_bl / h_chain_blr!
+// Dynamic MT-SB / trampoline -> cross-process SPSC L3v2 promotion is gated off by default:
+// Empirical Petit Planet 3D profiling proved Unity/IL2CPP functions side-exit on BL every 1-15us
+// (< cross-process SPSC round-trip ~15-40us), so in-process MT-SB Wave 6 + verified .wcache AOT
+// achieves higher FPS (10.35 vs 9.98 FPS) and 100% compatibility with GC/SDK coroutine stacks.
+static constexpr bool kEnableDynamicMtsbL3v2 = false;
+
+static uint32_t g_l3v2_promoted_count = 0u;
+static uint32_t g_l3v2_total_submits = 0u;
+static constexpr uint32_t kMaxL3v2Promotions = 384u;
+static constexpr uint32_t kMaxL3v2TotalSubmits = 512u;
+
+static inline void markHotSlotDeadLocked(uint32_t slotIdx, uint64_t pc) {
+    if (g_hot_funcs[slotIdx].pc == pc) {
+        uint8_t prev = g_hot_funcs[slotIdx].state;
+        g_hot_funcs[slotIdx].state = 3u;
+        if (prev == 1u || prev == 2u || prev == 4u) {
+            uint32_t cur = __atomic_load_n(&g_l3v2_promoted_count, __ATOMIC_RELAXED);
+            if (cur > 0u) __atomic_fetch_sub(&g_l3v2_promoted_count, 1u, __ATOMIC_RELAXED);
+        }
+    }
+}
+
+// Lock-free 4-way probe in g_hot_funcs[] for Stage 3 L3v2 status:
+// returns state (2/4=ready, 1=compiling, 3=unsupported/demoted, 0=not found)
+static inline uint32_t probeHotFuncLockFree(uint64_t pc, uint32_t* outSlot = nullptr, uint64_t* outHash = nullptr) {
+    uint32_t baseSlot = static_cast<uint32_t>((pc >> 2) ^ (pc >> 11) ^ (pc >> 20)) & (kHotSlots - 1u);
+    for (uint32_t p = 0u; p < 4u; ++p) {
+        uint32_t idx = (baseSlot + p) & (kHotSlots - 1u);
+        uint64_t spc = __atomic_load_n(&g_hot_funcs[idx].pc, __ATOMIC_ACQUIRE);
+        if (spc == pc) {
+            if (outSlot) *outSlot = idx;
+            if (outHash) *outHash = __atomic_load_n(&g_hot_funcs[idx].hash, __ATOMIC_RELAXED);
+            return __atomic_load_n(&g_hot_funcs[idx].state, __ATOMIC_ACQUIRE);
+        }
+        if (spc == 0ULL) break;
+    }
+    return 0u;
+}
+
+// Wave 5 + Stage 3: Fast lock-free query for musttail h_chain_bl / h_chain_blr!
 // Returns:
-//   1 = live FORT AOT compute kernel ready to dispatch (exit musttail -> retarget)
-//   2 = unloaded cold chunk currently in backoff (chain in MT-SB this call, re-check later)
-//   0 = permanently not a live AOT kernel (not in table, non-kernel, or demoted 0xFFFF -> cache direct chain!)
+//   1 = live FORT L3v2 or AOT compute kernel ready to dispatch (exit musttail -> retarget)
+//   2 = unloaded cold chunk or L3v2 async compiling (chain in MT-SB this call, re-check later)
+//   0 = permanently not a live kernel (cache direct chain!)
 static int isLiveAotKernel_impl(uint64_t targetPc) {
     if (!g_fort_ready) return 0;
+    // Stage 3: Check dynamically promoted L3v2 SIMD128+mem1-stack functions FIRST!
+    uint32_t l3st = probeHotFuncLockFree(targetPc);
+    if (l3st == 2u || l3st == 4u) return 1;
+    if (l3st == 1u) return 2;
+
     uint32_t nLibs = __atomic_load_n(&g_aot_lib_count, __ATOMIC_ACQUIRE);
     if (nLibs == 0u) return 0;
     GuestAotLib* hitLib = nullptr;
@@ -1351,6 +1443,7 @@ static int execMountedAotEntry(HybridGuestRegs* regs, GuestAotLib* hitLib, uint3
         if (sl->status == kHybridStOk ||
             (sl->status == kHybridStNativeCall && sl->regs.pc != entryPc)) {
             if (guestCommitPendingWrites(aux, selfPid)) {
+                guestCommitSpWin(aux, sl->regs.sp);
                 *regs = sl->regs;
                 if ((regs->pc >> 48) != 0ULL) regs->pc &= 0x0000FFFFFFFFFFFFULL;
                 result = (sl->status == kHybridStOk) ? 1 : 2;
@@ -1386,11 +1479,279 @@ static int tryExecMountedAot(HybridGuestRegs* regs, const hybrid_exec_range* ran
     return execMountedAotEntry(regs, hitLib, foundIdx);
 }
 
-// Zero-copy-on-miss inner-call FORT Wasm AOT re-entry from MT-SB / svbox_hr_asm_retarget!
-// Strictly promotes loop/SIMD compute kernels (chunk_id bit 15) so SPSC stays net-positive.
+// Execute an already-compiled Stage 3 L3v2 function over lock-free SPSC with 12 KiB mem1 stack window!
+static int execReadyL3v2Slot(HybridGuestRegs* regs, uint32_t slotIdx, uint64_t fhash,
+                             const hybrid_exec_range* range) {
+    if (!regs || !range || !fhash) return 0;
+    const uint64_t entryPc = regs->pc;
+    const uint64_t origSp = regs->sp;
+    uint64_t curTpidr = 0ULL;
+    __asm__ volatile("mrs %0, tpidr_el0" : "=r"(curTpidr));
+
+    int32_t spscIdx = acquireSpscLease(curTpidr);
+    if (spscIdx < 0) return 0;
+
+    HybridSpscSlot* sl = getSpscSlotPtr(static_cast<uint32_t>(spscIdx));
+    HybridSpscAux* aux = getSpscAuxPtr(static_cast<uint32_t>(spscIdx));
+    int32_t selfPid = g_rpc_self_pid;
+    guestStageSpAndTls(aux, selfPid, origSp, curTpidr, true);
+
+    sl->cmd = kHybridCmdExecL3Dbt;
+    sl->func_pc = entryPc;
+    sl->func_hash = fhash;
+    sl->range_lo = range->lo;
+    sl->range_hi = range->hi;
+    sl->arena_guest_base = g_arena_base;
+    sl->interp_calls_delta = __atomic_exchange_n(&g_interp_calls_unsynced, 0ULL, __ATOMIC_RELAXED);
+    sl->regs = *regs;
+    sl->regs.tpidr_el0 = curTpidr;
+
+    int result = 0;
+    bool rtOk = spscRoundTrip(sl, static_cast<uint32_t>(spscIdx), aux, selfPid);
+    if (rtOk) {
+        if (sl->status == kHybridStOk ||
+            (sl->status == kHybridStNativeCall && sl->regs.pc != entryPc)) {
+            if (guestCommitPendingWrites(aux, selfPid)) {
+                guestCommitSpWin(aux, sl->regs.sp);
+                *regs = sl->regs;
+                if ((regs->pc >> 48) != 0ULL) regs->pc &= 0x0000FFFFFFFFFFFFULL;
+                result = (sl->status == kHybridStOk) ? 1 : 2;
+                if (sl->regs.pause_flag == 2u ||
+                    (result == 2 && regs->pc > entryPc && regs->pc <= entryPc + 24ULL)) {
+                    lock_acquire(&g_hot_lock);
+                    markHotSlotDeadLocked(slotIdx, entryPc);
+                    lock_release(&g_hot_lock);
+                }
+            }
+        } else if (sl->status == kHybridStUnsupported ||
+                   (sl->status == kHybridStNativeCall && sl->regs.pc == entryPc)) {
+            lock_acquire(&g_hot_lock);
+            markHotSlotDeadLocked(slotIdx, entryPc);
+            lock_release(&g_hot_lock);
+        }
+    } else {
+        lock_acquire(&g_hot_lock);
+        markHotSlotDeadLocked(slotIdx, entryPc);
+        lock_release(&g_hot_lock);
+    }
+    releaseSpscLease(spscIdx, rtOk);
+    return result;
+}
+
+// Stage 3: Non-blocking promotion of hot MT-SB BL/BLR target into async FORT L3v2 Wasm JIT!
+// Returns: 1 = ready now, 0 = async compiling, -1 = permanently skip.
+static int promoteHotFunc_impl(uint64_t targetPc) {
+    if (!kEnableDynamicMtsbL3v2) return -1;
+    if (!g_fort_ready || !g_api || !g_api->find_range || !ensureRpcConnected()) return -1;
+    if ((targetPc & 3ULL) != 0ULL) return -1;
+
+    uint32_t existingSlot = 0u;
+    uint64_t existingHash = 0ULL;
+    uint32_t curSt = probeHotFuncLockFree(targetPc, &existingSlot, &existingHash);
+    if (curSt == 2u || curSt == 4u) return 1;
+    if (curSt == 3u) return -1;
+
+    hybrid_exec_range rng{};
+    if (!g_api->find_range(static_cast<uintptr_t>(targetPc), &rng) ||
+        targetPc < rng.lo || targetPc >= rng.hi) {
+        return -1;
+    }
+    // Mounted AOT libraries already have verified .wcache compute kernels; skip dynamic L3v2
+    // re-promotion on them so GC/unwind/demoted functions stay in MT-SB and don't steal compile CPU!
+    if (hasMountedAotInRange_impl(rng.lo, rng.hi)) {
+        return -1;
+    }
+    // Never run L3v2 on real apps' ART .odex/.oat/.vdex or crash-dumper handlers
+    if (rng.path[0] &&
+        (pathEndsWithIgnoreCase(rng.path, ".odex") ||
+         pathEndsWithIgnoreCase(rng.path, ".oat") ||
+         pathEndsWithIgnoreCase(rng.path, ".vdex") ||
+         pathEndsWithIgnoreCase(rng.path, "libxcrash.so"))) {
+        return -1;
+    }
+
+    uint32_t baseSlot = static_cast<uint32_t>((targetPc >> 2) ^ (targetPc >> 11) ^ (targetPc >> 20)) & (kHotSlots - 1u);
+    uint32_t slotIdx = existingSlot;
+    uint64_t fhash = existingHash;
+
+    if (curSt == 0u) {
+        if (__atomic_load_n(&g_l3v2_promoted_count, __ATOMIC_RELAXED) >= kMaxL3v2Promotions ||
+            __atomic_load_n(&g_l3v2_total_submits, __ATOMIC_RELAXED) >= kMaxL3v2TotalSubmits) {
+            return -1;
+        }
+        uint64_t avail = rng.hi - targetPc;
+        uint32_t ehSz = lookupEhFuncSize(targetPc);
+        if (ehSz > 0u && ehSz < 64u) return -1; // tiny leaf getter: MT-SB is faster than SPSC!
+        uint64_t wantBytes = (ehSz >= 64u && ehSz <= avail) ? ehSz : (avail > 4096ULL ? 4096ULL : avail);
+        if (wantBytes > kHybridRpcCodeBufCap) wantBytes = kHybridRpcCodeBufCap;
+        uint32_t entryBytes = static_cast<uint32_t>(wantBytes) & ~3u;
+        if (entryBytes < 64u) return -1;
+        // Fast 50ns guest-side loop & PLT filter: ONLY loop functions beat in-process MT-SB!
+        const auto* probeWords = reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(targetPc));
+        const uint32_t scanInsns = (entryBytes > 4096u ? 4096u : entryBytes) >> 2;
+        bool hasBackBranch = false;
+        for (uint32_t k = 0u; k < scanInsns; ++k) {
+            uint32_t w = probeWords[k];
+            if (k < 4u && ((w & 0xFC000000u) == 0x14000000u || // B imm26
+                           (w & 0xFFFFFC1Fu) == 0xD61F0000u || // BR Xn (PLT stub!)
+                           (w & 0xFFFFFC1Fu) == 0xD65F0000u || // RET (tiny leaf!)
+                           (w & 0xFFE0001Fu) == 0xD4000001u)) { // SVC
+                return -1;
+            }
+            if ((w & 0xFC000000u) == 0x14000000u) { // B imm26
+                if ((w & 0x02000000u) != 0u) { hasBackBranch = true; break; }
+            } else if ((w & 0xFF000010u) == 0x54000000u || // B.cond imm19
+                       (w & 0x7E000000u) == 0x34000000u) { // CBZ/CBNZ imm19
+                if ((w & 0x00800000u) != 0u) { hasBackBranch = true; break; }
+            } else if ((w & 0x7E000000u) == 0x36000000u) { // TBZ/TBNZ imm14
+                if ((w & 0x00040000u) != 0u) { hasBackBranch = true; break; }
+            } else if (ehSz == 0u && k >= 8u && (w & 0xFFFFFC1Fu) == 0xD65F0000u) {
+                break;
+            }
+        }
+        if (!hasBackBranch) return -1;
+
+        uint32_t codeBytes = entryBytes;
+        if (codeBytes < 64u || codeBytes > kHybridRpcCodeBufCap) return -1;
+
+        fhash = fnv1a_bytes(reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(targetPc)),
+                            entryBytes > 4096u ? 4096u : entryBytes);
+        fhash ^= targetPc * 0x9E3779B97F4A7C15ULL;
+        fhash ^= (fhash >> 30);
+        fhash *= 0xBF58476D1CE4E5B9ULL;
+        if (!fhash) fhash = 1ULL;
+
+        lock_acquire(&g_hot_lock);
+        uint32_t emptySlot = ~0u;
+        bool found = false;
+        for (uint32_t p = 0u; p < 4u; ++p) {
+            uint32_t idx = (baseSlot + p) & (kHotSlots - 1u);
+            if (g_hot_funcs[idx].pc == targetPc) {
+                slotIdx = idx;
+                curSt = g_hot_funcs[idx].state;
+                fhash = g_hot_funcs[idx].hash ? g_hot_funcs[idx].hash : fhash;
+                found = true;
+                break;
+            }
+            if (g_hot_funcs[idx].pc == 0ULL && emptySlot == ~0u) emptySlot = idx;
+        }
+        if (!found) {
+            if (emptySlot == ~0u) {
+                lock_release(&g_hot_lock);
+                return -1;
+            }
+            slotIdx = emptySlot;
+            g_hot_funcs[slotIdx].hits = 1024u;
+            g_hot_funcs[slotIdx].state = 1u;
+            g_hot_funcs[slotIdx].hash = fhash;
+            __atomic_store_n(&g_hot_funcs[slotIdx].pc, targetPc, __ATOMIC_RELEASE);
+            __atomic_fetch_add(&g_l3v2_promoted_count, 1u, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&g_l3v2_total_submits, 1u, __ATOMIC_RELAXED);
+        } else {
+            if (curSt == 2u || curSt == 4u) { lock_release(&g_hot_lock); return 1; }
+            if (curSt == 3u) { lock_release(&g_hot_lock); return -1; }
+            g_hot_funcs[slotIdx].state = 1u;
+            g_hot_funcs[slotIdx].hash = fhash;
+        }
+        lock_release(&g_hot_lock);
+
+        // Non-blocking submit of exact function slice [targetPc .. targetPc + codeBytes) to TurboFan worker
+        lock_acquire(&g_rpc_lock);
+        auto* hdr = reinterpret_cast<HybridRpcHeader*>(g_arena_base);
+        b_memcpy(reinterpret_cast<void*>(g_arena_base + kHybridRpcCodeBufOff),
+                 reinterpret_cast<const void*>(static_cast<uintptr_t>(targetPc)), codeBytes);
+        hdr->cmd = kHybridCmdAsyncCompileL3;
+        hdr->func_pc = targetPc;
+        hdr->func_hash = fhash;
+        hdr->range_lo = rng.lo;
+        hdr->range_hi = rng.hi;
+        hdr->code_len = codeBytes;
+        hdr->arena_guest_base = g_arena_base;
+        hdr->args[0] = 0ULL;
+        hdr->args[1] = entryBytes;
+        hdr->interp_calls_delta = __atomic_exchange_n(&g_interp_calls_unsynced, 0ULL, __ATOMIC_RELAXED);
+        uint32_t st = kHybridStError;
+        if (rpcRoundTrip(hdr)) st = hdr->status;
+        lock_release(&g_rpc_lock);
+
+        if (st == kHybridStOk) {
+            lock_acquire(&g_hot_lock);
+            if (g_hot_funcs[slotIdx].pc == targetPc) g_hot_funcs[slotIdx].state = 2u;
+            lock_release(&g_hot_lock);
+            return 1;
+        }
+        if (st == kHybridStPending) return 0;
+        lock_acquire(&g_hot_lock);
+        markHotSlotDeadLocked(slotIdx, targetPc);
+        lock_release(&g_hot_lock);
+        return -1;
+    }
+
+    // curSt == 1u: non-blocking poll to see if background TurboFan compile finished!
+    lock_acquire(&g_rpc_lock);
+    auto* hdr = reinterpret_cast<HybridRpcHeader*>(g_arena_base);
+    hdr->cmd = kHybridCmdAsyncCompileL3;
+    hdr->func_pc = targetPc;
+    hdr->func_hash = fhash;
+    hdr->range_lo = rng.lo;
+    hdr->range_hi = rng.hi;
+    hdr->code_len = 0u; // poll only
+    hdr->arena_guest_base = g_arena_base;
+    hdr->args[0] = 0ULL;
+    hdr->interp_calls_delta = __atomic_exchange_n(&g_interp_calls_unsynced, 0ULL, __ATOMIC_RELAXED);
+    uint32_t st = kHybridStError;
+    if (rpcRoundTrip(hdr)) st = hdr->status;
+    lock_release(&g_rpc_lock);
+
+    if (st == kHybridStOk) {
+        lock_acquire(&g_hot_lock);
+        if (g_hot_funcs[slotIdx].pc == targetPc) g_hot_funcs[slotIdx].state = 2u;
+        lock_release(&g_hot_lock);
+        return 1;
+    }
+    if (st == kHybridStPending) return 0;
+    lock_acquire(&g_hot_lock);
+    markHotSlotDeadLocked(slotIdx, targetPc);
+    lock_release(&g_hot_lock);
+    return -1;
+}
+
+// Zero-copy-on-miss inner-call FORT L3v2 / AOT re-entry from MT-SB / svbox_hr_asm_retarget!
 static int dispatchMountedAotInner_impl(uint64_t* reg, uint64_t& curPc, uint64_t& nzcv,
                                         arm64_jit::Arm64CpuState& cpu, AsyncSigGuard& sigGuard) {
     if (!g_fort_ready) return 0;
+
+    // Stage 3 Fast Path: Dispatch ready L3v2 SIMD128+mem1-stack functions FIRST!
+    uint32_t l3Slot = 0u;
+    uint64_t l3Hash = 0ULL;
+    uint32_t l3St = probeHotFuncLockFree(curPc, &l3Slot, &l3Hash);
+    if ((l3St == 2u || l3St == 4u) && l3Hash != 0ULL && g_api && g_api->find_range) {
+        hybrid_exec_range rng{};
+        if (g_api->find_range(static_cast<uintptr_t>(curPc), &rng)) {
+            sigGuard.ensureUnblocked();
+            HybridGuestRegs g;
+            b_memcpy(g.x, reg, sizeof(g.x));
+            g.sp = reg[31];
+            g.pc = curPc;
+            g.nzcv = static_cast<uint32_t>(nzcv);
+            g.fpsr = cpu.fpsr;
+            g.fpcr = cpu.fpcr;
+            g.tpidr_el0 = 0ULL;
+            b_memcpy(g.v, cpu.v, sizeof(g.v));
+            int rc = execReadyL3v2Slot(&g, l3Slot, l3Hash, &rng);
+            if (rc != 0) {
+                b_memcpy(reg, g.x, sizeof(g.x));
+                reg[31] = g.sp;
+                curPc = g.pc;
+                nzcv = g.nzcv;
+                cpu.fpsr = g.fpsr;
+                cpu.fpcr = g.fpcr;
+                b_memcpy(cpu.v, g.v, sizeof(g.v));
+                return rc;
+            }
+        }
+    }
+
     GuestAotLib* hitLib = nullptr;
     uint32_t foundIdx = 0u;
     if (!lookupMountedAotEntry(curPc, true, 0u, &hitLib, &foundIdx)) return 0;
@@ -1462,7 +1823,8 @@ static int tryExecL3Dbt(HybridGuestRegs* regs, const hybrid_exec_range* range,
     // Wave 4/5: When this library is a bench .odex or already has a mounted PIC Wasm AOT module,
     // any function skipped by tryExecMountedAot MUST stay in-process instead of falling through
     // to legacy single-function L3 DBT over slow cross-process IPC!
-    if (isBenchOdex || (range && hasMountedAotInRange_impl(range->lo, range->hi))) {
+    if (!kEnableDynamicMtsbL3v2 || isBenchOdex ||
+        (range && hasMountedAotInRange_impl(range->lo, range->hi))) {
         if (outNeverL3) *outNeverL3 = true;
         return 0;
     }
@@ -1643,10 +2005,12 @@ static int tryExecL3Dbt(HybridGuestRegs* regs, const hybrid_exec_range* range,
             if (sl->status == kHybridStOk ||
                 (sl->status == kHybridStNativeCall && sl->regs.pc != entryPc)) {
                 if (guestCommitPendingWrites(aux, selfPid)) {
+                    guestCommitSpWin(aux, sl->regs.sp);
                     *regs = sl->regs;
                     if ((regs->pc >> 48) != 0ULL) regs->pc &= 0x0000FFFFFFFFFFFFULL;
                     result = (sl->status == kHybridStOk) ? 1 : 2;
-                    if (result == 2 && sl->regs.pc <= entryPc + 16ULL) {
+                    if (sl->regs.pause_flag == 2u ||
+                        (result == 2 && sl->regs.pc <= entryPc + 16ULL)) {
                         lock_acquire(&g_hot_lock);
                         if (g_hot_funcs[slotIdx].pc == entryPc) g_hot_funcs[slotIdx].state = 3u;
                         lock_release(&g_hot_lock);
@@ -3773,8 +4137,12 @@ void ensureRangeScanned(const hybrid_exec_range* r) { ensureRangeScanned_impl(r)
 bool dispatchL2bFromCpu(uint32_t symId, arm64_jit::Arm64CpuState& cpu) { return dispatchL2bFromCpu_impl(symId, cpu); }
 void maybeMountAotForRange(const hybrid_exec_range* range) { maybeMountAotForRange_impl(range); }
 bool hasMountedAotInRange(uintptr_t lo, uintptr_t hi) { return hasMountedAotInRange_impl(lo, hi); }
+bool isFortReady() { return g_fort_ready != 0u; }
 int svboxHrIsLiveAotKernel(uint64_t targetPc) {
     return isLiveAotKernel_impl(targetPc);
+}
+int svboxHrPromoteHotFunc(uint64_t targetPc) {
+    return promoteHotFunc_impl(targetPc);
 }
 
 int dispatchMountedAotInner(uint64_t* reg, uint64_t& curPc, uint64_t& nzcv,

@@ -70,7 +70,7 @@ constexpr uint32_t kMemL2bPages = 1024u;  // 64 MiB non-shared alias for L2-B co
 constexpr uint32_t kMem1Pages   = 1u;     // 64 KiB HybridGuestRegs
 constexpr uint32_t kExecWorkerCount = 4u; // 4 concurrent FORT OH_JSVM isolates
 constexpr uint64_t kL2bSchemaSeed = 0x5356484A4C324201ULL; // "SVHJL2B1"
-constexpr uint64_t kL3SchemaSeed  = 0x5356484A4C334409ULL; // "SVHJL3D9" (Phase 3 shared 4GiB mem0!)
+constexpr uint64_t kL3SchemaSeed  = 0x5356484A4C335636ULL; // "SVHJL3V6" (Stage 3: 100% Coherent mem1 Stack + RoPages TLS!)
 
 inline void cpuYield() {
 #if defined(__aarch64__)
@@ -122,34 +122,91 @@ bool readFileBytes(const std::string& path, std::vector<uint8_t>& out) {
     return static_cast<bool>(in.read(reinterpret_cast<char*>(out.data()), sz));
 }
 
-// Unified ARM64 -> Wasm32 DBT compilation delegated to arm64_jit_core::compileArm64FuncToWasm
-// Phase 4+: partial-CFG side-exits, MRS TPIDR_EL0, 4 KiB RO page cache, + pause_flag safepoint.
-bool compileArm64FuncToWasm(uint64_t funcPc, const uint8_t* code, uint32_t codeLen,
-                            std::vector<uint8_t>& outWasm, bool* spEscapesOut = nullptr,
+struct L3RegionCompileOut {
+    std::vector<uint8_t> wasmBytes;
+    uint64_t soBase = 0;
+    uint32_t entryTableIdx = 0;
+    uint32_t totalWasmFuncs = 14u;
+    std::vector<std::pair<uint64_t, uint32_t>> funcEntries; // {va, tableIdx}
+};
+
+// Stage 3f L3v2 Multi-Function Region-JIT: Full SIMD128 + FP32/FP64 + Atomics + Direct mem1 8 KiB Stack/TLS
+// + Intra-Region direct Wasm BL callees!
+bool compileArm64FuncToWasm(uint64_t funcPc, uint64_t winLo, uint32_t entryLen,
+                            const uint8_t* code, uint32_t codeLen,
+                            L3RegionCompileOut& outRes, bool* spEscapesOut = nullptr,
                             bool sharedMem0 = false) {
-    arm64_jit::WasmDbtCompileOptions opts{};
-    opts.regXOff = static_cast<uint32_t>(offsetof(HybridGuestRegs, x));
-    opts.regSpOff = static_cast<uint32_t>(offsetof(HybridGuestRegs, sp));
-    opts.regPcOff = static_cast<uint32_t>(offsetof(HybridGuestRegs, pc));
-    opts.regNzcvOff = static_cast<uint32_t>(offsetof(HybridGuestRegs, nzcv));
-    opts.pauseFlagOff = static_cast<uint32_t>(offsetof(HybridGuestRegs, pause_flag));
-    opts.regTpidrOff = static_cast<uint32_t>(offsetof(HybridGuestRegs, tpidr_el0));
-    opts.statusOk = kHybridStOk;
-    opts.statusUnsupported = kHybridStUnsupported;
-    opts.statusPaused = kHybridStNativeCall;
-    opts.stepBudget = 250000;
-    opts.useSlowMemImports = true;
-    opts.sharedMem0 = sharedMem0;
-    opts.mem0Pages = kMem0Pages;
-    auto res = arm64_jit::compileArm64FuncToWasm(funcPc, code, codeLen, opts);
-    // Only promote functions containing at least one clean supported loop (short straight-line
-    // leaf functions run in ~5-50ns directly in in-process MT-SB, faster than cross-process RPC!).
-    if (!res.ok || !res.hasLoops) return false;
-    HJ_LOGW("L3 compiled pc=0x%{public}llx insns=%{public}u blocks=%{public}u sideExits=%{public}d spEsc=%{public}d wasm=%{public}zuB",
-            static_cast<unsigned long long>(funcPc), res.insnCount, res.blockCount,
-            res.hasSideExits ? 1 : 0, res.spEscapes ? 1 : 0, res.wasmBytes.size());
-    if (spEscapesOut) *spEscapesOut = res.spEscapes;
-    outWasm = std::move(res.wasmBytes);
+    if (!code || codeLen < 4u) return false;
+    const uint64_t soBase = (winLo >= 0x10000ULL && winLo <= funcPc && (funcPc - winLo) < codeLen)
+        ? (winLo & ~4095ULL)
+        : (funcPc & ~4095ULL);
+    if (funcPc < soBase) return false;
+    const uint32_t baseRel = (winLo >= 0x10000ULL && winLo <= funcPc && (funcPc - winLo) < codeLen)
+        ? static_cast<uint32_t>(winLo - soBase)
+        : static_cast<uint32_t>(funcPc - soBase);
+    const uint32_t entryRel = static_cast<uint32_t>(funcPc - soBase);
+    if (entryRel < baseRel || (entryRel - baseRel) >= codeLen) return false;
+    const uint32_t entryAvail = codeLen - (entryRel - baseRel);
+    const uint32_t effEntryLen = (entryLen >= 4u && entryLen <= entryAvail) ? (entryLen & ~3u) : entryAvail;
+
+    arm64_jit::WasmAotCompileOptions aopts{};
+    aopts.regXOff = static_cast<uint32_t>(offsetof(HybridGuestRegs, x));
+    aopts.regSpOff = static_cast<uint32_t>(offsetof(HybridGuestRegs, sp));
+    aopts.regPcOff = static_cast<uint32_t>(offsetof(HybridGuestRegs, pc));
+    aopts.regNzcvOff = static_cast<uint32_t>(offsetof(HybridGuestRegs, nzcv));
+    aopts.pauseFlagOff = static_cast<uint32_t>(offsetof(HybridGuestRegs, pause_flag));
+    aopts.regTpidrOff = static_cast<uint32_t>(offsetof(HybridGuestRegs, tpidr_el0));
+    aopts.regVOff = static_cast<uint32_t>(offsetof(HybridGuestRegs, v));
+    aopts.statusOk = kHybridStOk;
+    aopts.statusUnsupported = kHybridStUnsupported;
+    aopts.statusPaused = kHybridStNativeCall;
+    aopts.maxFuncsPerChunk = 16u;
+    aopts.maxChunkArm64Bytes = 64u * 1024u;
+    aopts.sharedMem0 = sharedMem0;
+    aopts.mem0Pages = kMem0Pages;
+    aopts.useSlowMemImports = true;
+    aopts.useCrossDispatchImport = true;
+    aopts.enableDeadNzcvElim = true;
+    aopts.enableSimd128 = true;
+    aopts.enableAtomics = sharedMem0;
+    aopts.enableLeafLibcInline = false; // preserve 100% mem1 stack-window coherence!
+    aopts.allowStraightLine = true;
+    aopts.enableMem1StackWin = true;
+    aopts.maxChunks = 1u;
+    aopts.hotChunkMaxFuncs = 0u;
+
+    std::vector<std::pair<uint32_t, uint32_t>> ranges{{entryRel, effEntryLen}};
+    auto libRes = arm64_jit::compileRawCodeToPicWasmChunks(code, codeLen, baseRel, ranges, {}, aopts);
+    if (!libRes.ok || libRes.chunks.empty()) return false;
+
+    const arm64_jit::AotChunkResult* hitChunk = nullptr;
+    const arm64_jit::AotFuncInfo* entryFi = nullptr;
+    for (const auto& ch : libRes.chunks) {
+        if (ch.wasmBytes.empty()) continue;
+        for (const auto& f : ch.funcs) {
+            if (f.relOff == entryRel) {
+                hitChunk = &ch;
+                entryFi = &f;
+                break;
+            }
+        }
+        if (hitChunk) break;
+    }
+    if (!hitChunk || !entryFi) return false;
+    // Stage 3 L3v2 profitability gate: ONLY loop kernels can amortize cross-process SPSC overhead
+    if (!entryFi->hasLoops) return false;
+
+    outRes.soBase = soBase;
+    outRes.entryTableIdx = entryFi->tableIdx;
+    outRes.totalWasmFuncs = 3u + 9u + hitChunk->funcCount + hitChunk->extraFastLeafCount;
+    outRes.funcEntries.clear();
+    outRes.funcEntries.emplace_back(funcPc, entryFi->tableIdx);
+    HJ_LOGW("L3v2 compiled pc=0x%{public}llx insns=%{public}u blocks=%{public}u loops=1 simd=%{public}d sideExits=%{public}d wasm=%{public}zuB",
+            static_cast<unsigned long long>(funcPc), entryFi->insnCount, entryFi->blockCount,
+            entryFi->hasSimd ? 1 : 0, entryFi->hasSideExits ? 1 : 0,
+            hitChunk->wasmBytes.size());
+    if (spEscapesOut) *spEscapesOut = false;
+    outRes.wasmBytes = hitChunk->wasmBytes;
     return true;
 }
 
@@ -164,6 +221,10 @@ struct L3CompiledEntry {
     L3CompileState state = L3CompileState::kNone;
     bool spEscapes = false;
     uint64_t wHash = 0;
+    uint64_t soBase = 0;
+    uint32_t entryTableIdx = 0;
+    uint32_t totalWasmFuncs = 14u;
+    std::vector<std::pair<uint64_t, uint32_t>> funcEntries;
     std::vector<uint8_t> wasmBytes;
 };
 
@@ -175,6 +236,8 @@ struct L3CompileRegistry {
 struct CompileTask {
     uint64_t funcPc = 0;
     uint64_t funcHash = 0;
+    uint64_t winLo = 0;
+    uint32_t entryLen = 0;
     std::vector<uint8_t> code;
 };
 
@@ -577,33 +640,33 @@ public:
                              bool sharedMem0) {
         diskCacheHit = false;
         if (!fortReady_ || task.code.size() < 4 ||
-            (task.code.size() < 96u && !codeHasBackwardBranch(task.code.data(), task.code.size()))) {
+            (task.code.size() < 64u && !codeHasBackwardBranch(task.code.data(), task.code.size()))) {
             std::lock_guard<std::mutex> lk(reg.mu);
             reg.entries[task.funcHash].state = L3CompileState::kUnsupported;
             return false;
         }
-        std::vector<uint8_t> wasmBytes;
+        L3RegionCompileOut regOut{};
         bool spEsc = false;
-        if (!compileArm64FuncToWasm(task.funcPc, task.code.data(),
-                                    static_cast<uint32_t>(task.code.size()), wasmBytes, &spEsc,
-                                    sharedMem0)) {
+        if (!compileArm64FuncToWasm(task.funcPc, task.winLo, task.entryLen,
+                                    task.code.data(), static_cast<uint32_t>(task.code.size()),
+                                    regOut, &spEsc, sharedMem0)) {
             std::lock_guard<std::mutex> lk(reg.mu);
             reg.entries[task.funcHash].state = L3CompileState::kUnsupported;
             return false;
         }
 
-        uint64_t wHash = arm64_jit::WasmDiskCache::hashBytes(wasmBytes.data(), wasmBytes.size(),
+        uint64_t wHash = arm64_jit::WasmDiskCache::hashBytes(regOut.wasmBytes.data(), regOut.wasmBytes.size(),
                                                              kL3SchemaSeed ^ task.funcPc);
         std::vector<uint8_t> cachedBlob;
         bool diskHit = diskCache_.isEnabled() &&
-                       diskCache_.load(wHash, static_cast<uint32_t>(wasmBytes.size()), cachedBlob);
+                       diskCache_.load(wHash, static_cast<uint32_t>(regOut.wasmBytes.size()), cachedBlob);
 
         JSVM_HandleScope hs = nullptr;
         api_.OpenHandleScope(env_, &hs);
         JSVM_Value mod = nullptr;
         bool cacheRejected = false;
         JSVM_Status st = api_.CompileWasmModule(
-            env_, wasmBytes.data(), wasmBytes.size(),
+            env_, regOut.wasmBytes.data(), regOut.wasmBytes.size(),
             diskHit ? cachedBlob.data() : nullptr,
             diskHit ? cachedBlob.size() : 0,
             &cacheRejected, &mod);
@@ -615,13 +678,14 @@ public:
             return false;
         }
         if (!diskHit || cacheRejected) {
-            // func index 2 is exported "run" (0 = slow_load, 1 = slow_store)
-            api_.CompileWasmFunction(env_, mod, 2, JSVM_WASM_OPT_HIGH);
+            for (uint32_t fi = 3u; fi < regOut.totalWasmFuncs; ++fi) {
+                api_.CompileWasmFunction(env_, mod, fi, JSVM_WASM_OPT_HIGH);
+            }
             if (diskCache_.isEnabled()) {
                 const uint8_t* cData = nullptr;
                 size_t cLen = 0;
                 if (api_.CreateWasmCache(env_, mod, &cData, &cLen) == JSVM_OK && cData && cLen > 0) {
-                    diskCache_.store(wHash, static_cast<uint32_t>(wasmBytes.size()), cData, cLen);
+                    diskCache_.store(wHash, static_cast<uint32_t>(regOut.wasmBytes.size()), cData, cLen);
                     api_.ReleaseCache(env_, cData, JSVM_CACHE_TYPE_WASM);
                 }
             }
@@ -634,7 +698,11 @@ public:
         auto& ent = reg.entries[task.funcHash];
         ent.wHash = wHash;
         ent.spEscapes = spEsc;
-        ent.wasmBytes = std::move(wasmBytes);
+        ent.soBase = regOut.soBase;
+        ent.entryTableIdx = regOut.entryTableIdx;
+        ent.totalWasmFuncs = regOut.totalWasmFuncs;
+        ent.funcEntries = std::move(regOut.funcEntries);
+        ent.wasmBytes = std::move(regOut.wasmBytes);
         ent.state = L3CompileState::kReady;
         return true;
     }
@@ -739,27 +807,37 @@ public:
         if (!fortReady_ || !mem0Ptr_ || !mem1Ptr_) return kHybridStFortDisabled;
 
         JSVM_Ref fnRef = nullptr;
+        uint64_t entrySoBase = funcPc & ~4095ULL;
+        uint32_t entryTableIdx = 0u;
         auto it = l3Refs_.find(funcHash);
         if (it != l3Refs_.end()) {
-            fnRef = it->second;
+            fnRef = it->second.fnRef;
+            entrySoBase = it->second.soBase;
+            entryTableIdx = it->second.tableIdx;
             if (!fnRef) return kHybridStUnsupported;
             cacheHit = true; // hot in-RAM compiled FORT function
         } else {
             // Check shared registry first (populated by background compiler isolate!)
             std::vector<uint8_t> wasmBytes;
             uint64_t wHash = 0;
+            uint32_t totalWasmFuncs = 14u;
+            std::vector<std::pair<uint64_t, uint32_t>> funcEntries;
             bool haveWasm = false;
             {
                 std::lock_guard<std::mutex> lk(sharedReg.mu);
                 auto sit = sharedReg.entries.find(funcHash);
                 if (sit != sharedReg.entries.end()) {
                     if (sit->second.state == L3CompileState::kUnsupported) {
-                        l3Refs_[funcHash] = nullptr;
+                        l3Refs_[funcHash] = L3InstRef{};
                         return kHybridStUnsupported;
                     }
                     if (sit->second.state == L3CompileState::kReady && !sit->second.wasmBytes.empty()) {
                         wasmBytes = sit->second.wasmBytes;
                         wHash = sit->second.wHash;
+                        entrySoBase = sit->second.soBase;
+                        entryTableIdx = sit->second.entryTableIdx;
+                        totalWasmFuncs = sit->second.totalWasmFuncs;
+                        funcEntries = sit->second.funcEntries;
                         haveWasm = true;
                     }
                 }
@@ -767,17 +845,24 @@ public:
 
             if (!haveWasm) {
                 if (codeLen < 4 || codeLen > kHybridRpcCodeBufCap) {
-                    l3Refs_[funcHash] = nullptr;
+                    l3Refs_[funcHash] = L3InstRef{};
                     return kHybridStUnsupported;
                 }
                 const uint8_t* codePtr = static_cast<const uint8_t*>(mem0Ptr_) + kHybridRpcCodeBufOff;
+                L3RegionCompileOut regOut{};
                 bool spEsc = false;
-                if (!compileArm64FuncToWasm(funcPc, codePtr, codeLen, wasmBytes, &spEsc, mem0Shared_)) {
-                    l3Refs_[funcHash] = nullptr;
+                if (!compileArm64FuncToWasm(funcPc, funcPc & ~4095ULL, codeLen,
+                                            codePtr, codeLen, regOut, &spEsc, mem0Shared_)) {
+                    l3Refs_[funcHash] = L3InstRef{};
                     std::lock_guard<std::mutex> lk(sharedReg.mu);
                     sharedReg.entries[funcHash].state = L3CompileState::kUnsupported;
                     return kHybridStUnsupported;
                 }
+                wasmBytes = std::move(regOut.wasmBytes);
+                entrySoBase = regOut.soBase;
+                entryTableIdx = regOut.entryTableIdx;
+                totalWasmFuncs = regOut.totalWasmFuncs;
+                funcEntries = std::move(regOut.funcEntries);
                 wHash = arm64_jit::WasmDiskCache::hashBytes(wasmBytes.data(), wasmBytes.size(),
                                                             kL3SchemaSeed ^ funcPc);
                 {
@@ -803,12 +888,13 @@ public:
             if (st != JSVM_OK || !mod) {
                 (void)drainException();
                 api_.CloseHandleScope(env_, hs);
-                l3Refs_[funcHash] = nullptr;
+                l3Refs_[funcHash] = L3InstRef{};
                 return kHybridStUnsupported;
             }
             if (!diskHit || cacheRejected) {
-                // func index 2 is exported "run" (0 = slow_load, 1 = slow_store)
-                api_.CompileWasmFunction(env_, mod, 2, JSVM_WASM_OPT_HIGH);
+                for (uint32_t fi = 3u; fi < totalWasmFuncs; ++fi) {
+                    api_.CompileWasmFunction(env_, mod, fi, JSVM_WASM_OPT_HIGH);
+                }
                 if (diskCache_.isEnabled()) {
                     const uint8_t* cData = nullptr;
                     size_t cLen = 0;
@@ -827,26 +913,38 @@ public:
                 auto& ent = sharedReg.entries[funcHash];
                 if (ent.state != L3CompileState::kReady) {
                     ent.wHash = wHash;
+                    ent.soBase = entrySoBase;
+                    ent.entryTableIdx = entryTableIdx;
+                    ent.totalWasmFuncs = totalWasmFuncs;
+                    ent.funcEntries = funcEntries;
                     ent.wasmBytes = wasmBytes;
                     ent.state = L3CompileState::kReady;
                 }
             }
 
-            JSVM_Value glob = nullptr, makeL3 = nullptr, runFn = nullptr;
+            JSVM_Value glob = nullptr, makeAot = nullptr, runFn = nullptr;
             api_.GetReferenceValue(env_, globalRef_, &glob);
-            api_.GetReferenceValue(env_, makeL3Ref_, &makeL3);
-            if (api_.CallFunction(env_, glob, makeL3, 1, &mod, &runFn) != JSVM_OK || !runFn) {
+            api_.GetReferenceValue(env_, makeAotRef_, &makeAot);
+            if (api_.CallFunction(env_, glob, makeAot, 1, &mod, &runFn) != JSVM_OK || !runFn) {
                 (void)drainException();
                 api_.CloseHandleScope(env_, hs);
-                l3Refs_[funcHash] = nullptr;
+                l3Refs_[funcHash] = L3InstRef{};
                 return kHybridStUnsupported;
             }
             api_.CreateReference(env_, runFn, 1, &fnRef);
-            l3Refs_[funcHash] = fnRef;
+            L3InstRef iref{fnRef, entrySoBase, entryTableIdx};
+            l3Refs_[funcHash] = iref;
+            // Register ALL functions in this Region-JIT Wasm module for direct L3v2<->L3v2 cross-dispatch!
+            l3ByPc_[funcPc] = iref;
+            for (const auto& fe : funcEntries) {
+                if (l3ByPc_.find(fe.first) == l3ByPc_.end()) {
+                    l3ByPc_[fe.first] = L3InstRef{fnRef, entrySoBase, fe.second};
+                }
+            }
             api_.CloseHandleScope(env_, hs);
         }
 
-        // Copy HybridGuestRegs into Memory 1, reset RO page cache & transactional write buffer, run FORT Wasm
+        // Copy HybridGuestRegs + Stage 3 Direct mem1 8 KiB Stack & 4 KiB TLS Window!
         guestRegs.pause_flag = 0u;
         std::memcpy(mem1Ptr_, &guestRegs, sizeof(HybridGuestRegs));
         slowFaulted_ = false;
@@ -859,8 +957,17 @@ public:
         activeAux_ = spscAux;
         if (activeAux_) {
             activeAux_->write_count = 0u;
+            activeAux_->sp_dirty = 0u;
             seedPrestagedAuxPages();
         }
+        stageMem1WinFromAux();
+
+        const uint64_t soBase = entrySoBase;
+        activeAotLib_.reset();
+        activeSoBase_ = soBase;
+        activeArenaHi32_ = static_cast<uint32_t>(arenaGuestBase >> 32);
+        crossDepth_ = 0u;
+        crossCallCounter_ = 0u;
 
         JSVM_HandleScope hs = nullptr;
         api_.OpenHandleScope(env_, &hs);
@@ -868,14 +975,16 @@ public:
         api_.GetReferenceValue(env_, globalRef_, &glob);
         api_.GetReferenceValue(env_, fnRef, &fn);
 
-        JSVM_Value jargs[3]{};
-        api_.CreateInt32(env_, static_cast<int32_t>(arenaGuestBase & 0xFFFFFFFFULL), &jargs[0]);
-        api_.CreateInt32(env_, static_cast<int32_t>(arenaGuestBase >> 32), &jargs[1]);
-        uint32_t arenaClamp32 = (arenaBytes > 0xFFFF0000ULL) ? 0xFFFF0000u : static_cast<uint32_t>(arenaBytes);
-        api_.CreateInt32(env_, static_cast<int32_t>(arenaClamp32), &jargs[2]);
+        JSVM_Value jargs[4]{};
+        api_.CreateInt32(env_, static_cast<int32_t>(entryTableIdx), &jargs[0]);
+        api_.CreateInt32(env_, static_cast<int32_t>(soBase & 0xFFFFFFFFULL), &jargs[1]);
+        api_.CreateInt32(env_, static_cast<int32_t>(soBase >> 32), &jargs[2]);
+        api_.CreateInt32(env_, static_cast<int32_t>(activeArenaHi32_), &jargs[3]);
 
         uint32_t status = kHybridStError;
-        if (api_.CallFunction(env_, glob, fn, 3, jargs, &resVal) == JSVM_OK) {
+        uint64_t execStartNs = nowNs();
+        if (api_.CallFunction(env_, glob, fn, 4, jargs, &resVal) == JSVM_OK) {
+            uint64_t execDurNs = nowNs() - execStartNs;
             int32_t rv = 0;
             api_.GetValueInt32(env_, resVal, &rv);
             status = static_cast<uint32_t>(rv);
@@ -884,7 +993,35 @@ public:
                 std::memcpy(&outRegs, mem1Ptr_, sizeof(HybridGuestRegs));
                 bool zeroProgress = (status == kHybridStNativeCall && outRegs.pc == funcPc);
                 if (!zeroProgress) {
+                    flushMem1WinBeforeCommit();
                     if (writeCount_ == 0u || commitPendingWrites()) {
+                        // Stage 3 profitability gate: keep ONLY genuinely heavy >18us/35us loop kernels in L3v2!
+                        const uint64_t rawNetNs = (execDurNs > slowMemNs_) ? (execDurNs - slowMemNs_) : 0ULL;
+                        const uint64_t cbOverheadNs = static_cast<uint64_t>(slowCbCount_) * 3500ULL;
+                        const uint64_t netWasmNs = (rawNetNs > cbOverheadNs) ? (rawNetNs - cbOverheadNs) : 0ULL;
+                        bool shouldDemote = slowFaulted_ ||
+                                            (slowMemCount_ > 8u) ||
+                                            (slowCbCount_ > 16u && rawNetNs < static_cast<uint64_t>(slowCbCount_) * 5000ULL) ||
+                                            (status == kHybridStNativeCall && netWasmNs < 35000ULL) ||
+                                            (status == kHybridStOk && netWasmNs < 18000ULL);
+                        static std::atomic<uint32_t> sDemoteLogs{0u};
+                        static std::atomic<uint32_t> sKeepLogs{0u};
+                        if (shouldDemote) {
+                            if (sDemoteLogs.fetch_add(1u, std::memory_order_relaxed) < 16u) {
+                                HJ_LOGW("L3v2 demote pc=0x%{public}llx st=%{public}u dur=%{public}lluns net=%{public}lluns slowMem=%{public}u outPc=0x%{public}llx",
+                                        static_cast<unsigned long long>(funcPc), status,
+                                        static_cast<unsigned long long>(execDurNs),
+                                        static_cast<unsigned long long>(netWasmNs),
+                                        slowMemCount_, static_cast<unsigned long long>(outRegs.pc));
+                            }
+                        } else if (sKeepLogs.fetch_add(1u, std::memory_order_relaxed) < 20u) {
+                            HJ_LOGW("L3v2 KEEP pc=0x%{public}llx st=%{public}u dur=%{public}lluns net=%{public}lluns slowMem=%{public}u outPc=0x%{public}llx",
+                                    static_cast<unsigned long long>(funcPc), status,
+                                    static_cast<unsigned long long>(execDurNs),
+                                    static_cast<unsigned long long>(netWasmNs),
+                                    slowMemCount_, static_cast<unsigned long long>(outRegs.pc));
+                        }
+                        outRegs.pause_flag = shouldDemote ? 2u : 0u;
                         guestRegs = outRegs;
                     } else {
                         status = kHybridStError;
@@ -902,6 +1039,7 @@ public:
         writeCount_ = 0u;
         if (status != kHybridStOk && status != kHybridStNativeCall && activeAux_) {
             activeAux_->write_count = 0u;
+            activeAux_->sp_dirty = 0u;
         }
         activeSlot_ = nullptr;
         activeAux_ = nullptr;
@@ -1242,8 +1380,11 @@ public:
         activeAux_ = spscAux;
         if (activeAux_) {
             activeAux_->write_count = 0u;
+            activeAux_->sp_dirty = 0u;
             seedPrestagedAuxPages();
         }
+        // Legacy .wcache AOT uses exact byte-granular writeBuf_ (not mem1 stack window).
+        clearMem1Win();
 
         activeAotLib_ = lib;
         activeSoBase_ = soBase;
@@ -1276,23 +1417,18 @@ public:
                 bool zeroProgress = (status == kHybridStNativeCall && outRegs.pc == entryPc);
                 if (!zeroProgress) {
                     if (writeCount_ == 0u || commitPendingWrites()) {
-                        // Adaptive self-tuning: measure NET Wasm compute time excluding both:
-                        // 1. Out-of-arena SPSC sub-RPC read latency (slowMemNs_)
-                        // 2. Wasm<->JSVM BigInt callback overhead (~2us per slowLoad/slowStore callback even on roPages_ hit!)
-                        // 3. Cross-chunk JSVM dispatch boundary overhead (~15us per crossCall)
-                        // Otherwise non-arena stack/heap functions making 50-150 JSVM BigInt callbacks (200-350us)
-                        // masquerade as heavy compute kernels and run 30-50x SLOWER than in-process MT-SB!
+                        // Adaptive self-tuning: measure NET Wasm compute time excluding slow-mem & JSVM callback overhead.
                         const uint64_t rawNetNs = (execDurNs > slowMemNs_) ? (execDurNs - slowMemNs_) : 0ULL;
                         const uint64_t cbOverheadNs = static_cast<uint64_t>(slowCbCount_) * 3500ULL +
                                                       crossCallCounter_ * 15000ULL;
                         const uint64_t netWasmNs = (rawNetNs > cbOverheadNs) ? (rawNetNs - cbOverheadNs) : 0ULL;
                         bool shouldDemote = slowFaulted_ ||
-                                            (slowMemCount_ > 4u) ||
-                                            (slowCbCount_ > 8u && rawNetNs < static_cast<uint64_t>(slowCbCount_) * 6000ULL) ||
-                                            (slowMemCount_ > 0u && netWasmNs < 25000ULL) ||
+                                            (slowMemCount_ > 6u) ||
+                                            (slowCbCount_ > 12u && rawNetNs < static_cast<uint64_t>(slowCbCount_) * 5500ULL) ||
+                                            (slowMemCount_ > 0u && netWasmNs < 20000ULL) ||
                                             (status == kHybridStNativeCall &&
-                                             (slowMemCount_ > 0u || slowCbCount_ > 16u || netWasmNs < 150000ULL)) ||
-                                            (status == kHybridStOk && crossCallCounter_ == 0u && netWasmNs < 10000ULL);
+                                             (slowMemCount_ > 0u || slowCbCount_ > 16u || netWasmNs < 20000ULL)) ||
+                                            (status == kHybridStOk && crossCallCounter_ == 0u && netWasmNs < 2500ULL);
                         outRegs.pause_flag = shouldDemote ? 2u : 0u;
                         guestRegs = outRegs;
                     } else {
@@ -1349,9 +1485,11 @@ public:
             if (l2bFnRefs_[i]) { api_.DeleteReference(env_, l2bFnRefs_[i]); l2bFnRefs_[i] = nullptr; }
         }
         for (auto& kv : l3Refs_) {
-            if (kv.second) api_.DeleteReference(env_, kv.second);
+            if (kv.second.fnRef) api_.DeleteReference(env_, kv.second.fnRef);
         }
         l3Refs_.clear();
+        l3ByPc_.clear();
+        l3Perf_.clear();
         clearAotChunkRefs();
         if (makeL2bRef_) { api_.DeleteReference(env_, makeL2bRef_); makeL2bRef_ = nullptr; }
         if (makeL3Ref_) { api_.DeleteReference(env_, makeL3Ref_); makeL3Ref_ = nullptr; }
@@ -1461,9 +1599,26 @@ private:
         uint64_t raw = 0;
         bool ok = false;
         if (self->activePid_ > 0 && va >= 0x10000ULL && (sz == 1 || sz == 2 || sz == 4 || sz == 8)) {
+            // Stage 3 Coherence: if va lies inside the active mem1 stack window, read directly from mem1!
+            if (isSigned != 2 && self->activeAux_ && self->mem1Ptr_ &&
+                self->activeAux_->sp_page_base >= 0x10000ULL &&
+                self->activeAux_->sp_win_size >= 4096u && self->activeAux_->sp_win_size <= kHybridSpWinCap &&
+                va >= self->activeAux_->sp_page_base &&
+                va + static_cast<uint64_t>(sz) <= self->activeAux_->sp_page_base + self->activeAux_->sp_win_size) {
+                uint32_t m1SpSz = 0u;
+                std::memcpy(&m1SpSz, static_cast<const uint8_t*>(self->mem1Ptr_) + kMem1SpWinSizeOff, sizeof(m1SpSz));
+                if (m1SpSz == self->activeAux_->sp_win_size) {
+                    const uint64_t off = va - self->activeAux_->sp_page_base;
+                    std::memcpy(&raw, static_cast<const uint8_t*>(self->mem1Ptr_) + kMem1SpWinDataOff + off,
+                                static_cast<size_t>(sz));
+                    ok = true;
+                }
+            }
             uint64_t pageBase = va & ~4095ULL;
             uint32_t pageOff = static_cast<uint32_t>(va & 4095ULL);
-            if (isSigned == 2 && sz == 8) {
+            if (ok) {
+                // satisfied directly from coherent mem1 stack window
+            } else if (isSigned == 2 && sz == 8) {
                 // Volatile uncached ART x21 suspend-check read: always read live guest RAM,
                 // bypass roPages_ cache and do NOT increment slowMemCount_ (prevents demotion!).
                 if (self->activeAux_ && self->activeSlot_) {
@@ -1580,6 +1735,25 @@ private:
         // process_vm_writev on success, with instant store-to-load forwarding into roPages_!).
         if (self->activePid_ > 0 && va >= 0x10000ULL &&
             (sz == 1 || sz == 2 || sz == 4 || sz == 8)) {
+            // Stage 3 Coherence: if va lies inside the active mem1 stack window, write directly into mem1!
+            if (self->activeAux_ && self->mem1Ptr_ &&
+                self->activeAux_->sp_page_base >= 0x10000ULL &&
+                self->activeAux_->sp_win_size >= 4096u && self->activeAux_->sp_win_size <= kHybridSpWinCap &&
+                va >= self->activeAux_->sp_page_base &&
+                va + static_cast<uint64_t>(sz) <= self->activeAux_->sp_page_base + self->activeAux_->sp_win_size) {
+                auto* m1 = static_cast<uint8_t*>(self->mem1Ptr_);
+                uint32_t m1SpSz = 0u;
+                std::memcpy(&m1SpSz, m1 + kMem1SpWinSizeOff, sizeof(m1SpSz));
+                if (m1SpSz == self->activeAux_->sp_win_size) {
+                    const uint64_t off = va - self->activeAux_->sp_page_base;
+                    std::memcpy(m1 + kMem1SpWinDataOff + off, &val, static_cast<size_t>(sz));
+                    uint32_t one = 1u;
+                    std::memcpy(m1 + kMem1SpDirtyOff, &one, sizeof(one));
+                    JSVM_Value ret = nullptr;
+                    self->api_.CreateInt32(env, 0, &ret);
+                    return ret;
+                }
+            }
             bool coalesced = false;
             const uint64_t newEnd = va + static_cast<uint64_t>(sz);
             for (uint32_t i = self->writeCount_; i > 0u; --i) {
@@ -1651,6 +1825,84 @@ private:
         return static_cast<uint32_t>((pageBase >> 12) ^ (pageBase >> 18)) & (kRoPageSlots - 1u);
     }
 
+    void clearMem1Win() {
+        if (!mem1Ptr_ || mem1Len_ < (kMem1TlsWinDataOff + 4096u)) return;
+        auto* m1 = static_cast<uint8_t*>(mem1Ptr_);
+        uint64_t zero64 = 0ULL;
+        uint32_t zero32 = 0u;
+        std::memcpy(m1 + kMem1SpWinBaseOff, &zero64, sizeof(zero64));
+        std::memcpy(m1 + kMem1SpWinSizeOff, &zero32, sizeof(zero32));
+        std::memcpy(m1 + kMem1SpDirtyOff, &zero32, sizeof(zero32));
+        std::memcpy(m1 + kMem1TlsWinBaseOff, &zero64, sizeof(zero64));
+    }
+
+    void stageMem1WinFromAux() {
+        if (!mem1Ptr_ || mem1Len_ < (kMem1TlsWinDataOff + 4096u)) return;
+        auto* m1 = static_cast<uint8_t*>(mem1Ptr_);
+        uint64_t spBase = 0ULL;
+        uint32_t spSize = 0u;
+        uint32_t zero = 0u;
+        uint64_t tlsBase = 0ULL;
+        if (activeAux_) {
+            if (activeAux_->sp_page_base >= 0x10000ULL && (activeAux_->sp_page_base & 4095ULL) == 0ULL &&
+                activeAux_->sp_win_size >= 4096u && activeAux_->sp_win_size <= kHybridSpWinCap) {
+                spBase = activeAux_->sp_page_base;
+                spSize = activeAux_->sp_win_size;
+                std::memcpy(m1 + kMem1SpWinDataOff, activeAux_->sp_page, spSize);
+            }
+            // Keep TLS page on coherent roPages_+writeBuf_ (never stale read-only mem1[0x8000]!)
+            tlsBase = 0ULL;
+        }
+        std::memcpy(m1 + kMem1SpWinBaseOff, &spBase, sizeof(spBase));
+        std::memcpy(m1 + kMem1SpWinSizeOff, &spSize, sizeof(spSize));
+        std::memcpy(m1 + kMem1SpDirtyOff, &zero, sizeof(zero));
+        std::memcpy(m1 + kMem1TlsWinBaseOff, &tlsBase, sizeof(tlsBase));
+    }
+
+    void flushMem1WinBeforeCommit() {
+        if (!activeAux_ || !mem1Ptr_ || mem1Len_ < (kMem1SpWinDataOff + kHybridSpWinCap)) return;
+        const auto* m1 = static_cast<const uint8_t*>(mem1Ptr_);
+        uint32_t dirty = 0u;
+        std::memcpy(&dirty, m1 + kMem1SpDirtyOff, sizeof(dirty));
+        activeAux_->sp_dirty = 0u;
+        if (dirty == 0u || activeAux_->sp_page_base < 0x10000ULL ||
+            activeAux_->sp_win_size < 4096u || activeAux_->sp_win_size > kHybridSpWinCap) {
+            return;
+        }
+        // Diff mem1 stack window against the untouched pre-call snapshot in activeAux_->sp_page
+        // at 8-byte granularity so untouched stack words (e.g. concurrent worker pthread args)
+        // are NEVER clobbered by a coarse whole-page memcpy writeback!
+        const uint32_t winSz = activeAux_->sp_win_size;
+        const uint64_t baseVa = activeAux_->sp_page_base;
+        const uint8_t* newBuf = m1 + kMem1SpWinDataOff;
+        const uint8_t* origBuf = activeAux_->sp_page;
+        uint32_t diffQwords = 0u;
+        for (uint32_t off = 0u; off + 8u <= winSz; off += 8u) {
+            uint64_t nv = 0ULL, ov = 0ULL;
+            std::memcpy(&nv, newBuf + off, 8u);
+            std::memcpy(&ov, origBuf + off, 8u);
+            if (nv != ov) ++diffQwords;
+        }
+        if (diffQwords == 0u) return;
+        if (writeCount_ + diffQwords <= kMaxPendingWrites) {
+            for (uint32_t off = 0u; off + 8u <= winSz; off += 8u) {
+                uint64_t nv = 0ULL, ov = 0ULL;
+                std::memcpy(&nv, newBuf + off, 8u);
+                std::memcpy(&ov, origBuf + off, 8u);
+                if (nv != ov) {
+                    auto& pw = writeBuf_[writeCount_++];
+                    pw.va = baseVa + off;
+                    pw.val = nv;
+                    pw.sz = 8u;
+                }
+            }
+        } else {
+            // Fallback only if >kMaxPendingWrites qwords changed in one call
+            std::memcpy(activeAux_->sp_page, newBuf, winSz);
+            activeAux_->sp_dirty = 1u;
+        }
+    }
+
     void seedPrestagedAuxPages() {
         if (!activeAux_) return;
         auto seedOne = [&](uint64_t pageBase, const uint8_t* data) {
@@ -1661,7 +1913,12 @@ private:
             pe.gen = roCacheGen_;
             std::memcpy(pe.data, data, 4096u);
         };
-        seedOne(activeAux_->sp_page_base, activeAux_->sp_page);
+        if (activeAux_->sp_page_base >= 0x10000ULL && activeAux_->sp_win_size >= 4096u &&
+            activeAux_->sp_win_size <= kHybridSpWinCap) {
+            for (uint32_t off = 0u; off < activeAux_->sp_win_size; off += 4096u) {
+                seedOne(activeAux_->sp_page_base + off, activeAux_->sp_page + off);
+            }
+        }
         seedOne(activeAux_->tls_page_base, activeAux_->tls_page);
     }
 
@@ -1881,7 +2138,19 @@ private:
     static constexpr uint64_t kEvictCooldownNs = 30ULL * 1000000000ULL;
     static constexpr uint64_t kEvictRateLimitNs = 3ULL * 1000000000ULL;
     static constexpr size_t   kMaxPendingChunkLoads = 24u;
-    std::unordered_map<uint64_t, JSVM_Ref> l3Refs_;
+    struct L3InstRef {
+        JSVM_Ref fnRef = nullptr;
+        uint64_t soBase = 0;
+        uint32_t tableIdx = 0;
+    };
+    struct L3RuntimePerf {
+        uint32_t calls = 0;
+        uint32_t shortStreak = 0;
+        uint64_t totalNetNs = 0;
+    };
+    std::unordered_map<uint64_t, L3InstRef> l3Refs_;
+    std::unordered_map<uint64_t, L3InstRef> l3ByPc_;
+    std::unordered_map<uint64_t, L3RuntimePerf> l3Perf_;
     std::unordered_map<uint64_t, LoadedAotChunk> aotChunkRefs_;
     std::unordered_map<uint64_t, uint32_t> aotChunkHits_;
     std::unordered_map<uint64_t, uint64_t> aotEvictedCooldown_;
@@ -4080,6 +4349,11 @@ void HybridJitServer::RunServerLoop(int listenFd, HybridJitConfig cfg, HybridJit
                                     CompileTask task;
                                     task.funcPc = hdr->func_pc;
                                     task.funcHash = hdr->func_hash;
+                                    task.winLo = (hdr->args[0] >= 0x10000ULL && hdr->args[0] <= hdr->func_pc &&
+                                                  (hdr->func_pc - hdr->args[0]) < hdr->code_len)
+                                        ? (hdr->args[0] & ~4095ULL)
+                                        : (hdr->func_pc & ~4095ULL);
+                                    task.entryLen = static_cast<uint32_t>(hdr->args[1]);
                                     task.code.resize(hdr->code_len);
                                     ssize_t pr = pread(sess->memfd, task.code.data(), hdr->code_len, kHybridRpcCodeBufOff);
                                     if (pr == static_cast<ssize_t>(hdr->code_len)) {

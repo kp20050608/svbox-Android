@@ -93,6 +93,36 @@
 
 ---
 
+## 三-B、P0-GPU 级优化：原生 WCM 模式高画质“类着色器编译卡顿”根治专项（2026-12-14 实测定位，PC 端上架重点）
+
+> **现象实录**：PC 原生 WCM 模式下运行《Petit Planet》等高画质 3D Unity Vulkan 游戏时，稳态可轻松跑满 **30 FPS（游戏锁帧）**，CPU 算力无瓶颈；但转动视角、进入新区域或触发新材质/特效时会出现明显的瞬间顿挫，体感与“编译着色器卡顿”几乎完全一致。
+> **已排除因素**：原生 WCM 模式在 `.so` 加载阶段即已完成一次性内联补丁（[`dispatch.c:717-721`](file:///storage/Users/currentUser/Workspace/svbox/src/payload/logic/dispatch.c#L717-L721)），运行期 CPU 近似 1.0× 原生，问题根源完全集中在 **`gfxstream` Vulkan 转发链路**。
+
+- [ ] **P0-GPU-1（主因，收益最大）：解除 `vkCreateGraphicsPipelines` / `vkCreateComputePipelines` / `vkCreateShaderModule` 的进程全局 `seqno` 串行阻塞**
+  - **根因证据**：
+    - 启用 `VULKAN_STREAM_FEATURE_QUEUE_SUBMIT_WITH_COMMANDS_BIT` 后，客体 [`VkEncoder.cpp:5415`](file:///storage/Users/currentUser/Workspace/svbox-Android/gpu/third_party/goldfish-opengl-r/system/vulkan_enc/VkEncoder.cpp#L5415) 给**同一进程所有线程**分配同一个全局递增 `seqno`；
+    - 宿主 [`VkDecoder.cpp:173-207`](file:///storage/Users/currentUser/Workspace/svbox-Android/gpu/third_party/gfxstream/host/vulkan/VkDecoder.cpp#L173-L207) 在执行每条 Vulkan 命令前强制自旋/让出等待 `seqno == *seqnoPtr`（`wait:vkSeqno`），而 `OP_vkCreateGraphicsPipelines` 必须**等宿主 Maleoon 916 驱动将整套着色器/管线编译完毕（高画质复杂 PBR/阴影变体常耗 20–150 ms）后**，才在 [`VkDecoder.cpp:4638-4639`](file:///storage/Users/currentUser/Workspace/svbox-Android/gpu/third_party/gfxstream/host/vulkan/VkDecoder.cpp#L4638-L4639) 执行 `seqnoPtr->fetch_add(1)`；
+    - 结果：Unity 原本专门放在后台工作线程异步编译的 PSO（拿到 `seqno = N`）会直接卡死主渲染线程紧随其后的 `vkQueueSubmit`（拿到 `seqno = N+1`），把异步后台编译强行变成 **100% 同步冻住主画面的大顿挫**；高画质下着色器变体成倍增多，卡顿感随之放大。
+  - **优化方案**：
+    - 对 `OP_vkCreateGraphicsPipelines`、`OP_vkCreateComputePipelines`、`OP_vkCreateShaderModule` 等纯创建且长耗时的命令：在 `VkDecoder` 校验/解包输入句柄（确保所依赖的 `VkShaderModule` / `VkRenderPass` / `VkPipelineLayout` / `VkPipelineCache` 均已由前面 `seqno` 创建完毕）后，**立即提前 `seqnoPtr->fetch_add(1)` 放行其他线程（尤其是主渲染线程的 `vkQueueSubmit`）**，再并发调用宿主 `deviceDispatch->vkCreateGraphicsPipelines(...)`；
+    - 注意：仅对客体侧同步等待返回句柄的创建调用成立（因调用线程在收到新 `VkPipeline` 句柄前不可能把它编码进任何后续 `vkCmdBindPipeline`，且需做好对应 `VkShaderModule`/`VkPipelineLayout` 在异步销毁时的引用/保活或延后销毁保护）。
+
+- [ ] **P0-GPU-2（次因）：暴露现代管线缓存控制扩展 + 宿主持久化磁盘 `VkPipelineCache` 兜底**
+  - **根因证据**：
+    - 客体 [`ResourceTracker.cpp:1376-1410`](file:///storage/Users/currentUser/Workspace/svbox-Android/gpu/third_party/goldfish-opengl-r/system/vulkan_enc/ResourceTracker.cpp#L1376-L1410) 扩展白名单未暴露 `VK_EXT_pipeline_creation_cache_control` 与 `VK_EXT_graphics_pipeline_library`，Unity 无法通过 `VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT` 检测缓存未命中并退回占位/异步路径，只能同步硬等每次未命中编译的完整 RPC 往返（[`VkDecoderGlobalState.cpp:4254`](file:///storage/Users/currentUser/Workspace/svbox-Android/gpu/third_party/gfxstream/host/vulkan/VkDecoderGlobalState.cpp#L4254)）。
+  - **优化方案**：
+    - 探测宿主 Maleoon 916 Vulkan 驱动对 `VK_EXT_pipeline_creation_cache_control` / `VK_EXT_graphics_pipeline_library` 的实际支持情况并透传给客体；
+    - 在宿主 `VkDecoderGlobalState` 为每个应用维护兜底持久化磁盘 `VkPipelineCache`（即使游戏传 `VK_NULL_HANDLE` 或跨重启重建，也能命中本地二进制缓存，大幅压低二次进图/重开游戏的首次编译顿挫）。
+
+- [ ] **P0-GPU-3（辅因，高画质流式加载贴图/网格放大顿挫）：用共享 `memfd` 替代 `AF_UNIX` 影子显存逐页 `memcmp` + Socket 拷贝**
+  - **根因证据**：
+    - 无 `goldfish_address_space`（`!GlDirectMem`）时，[`apply_guest_patches.py:230-334`](file:///storage/Users/currentUser/Workspace/svbox-Android/gpu/android_guest/apply_guest_patches.py#L230-L334) 使用匿名 `mmap` 影子缓冲模拟 `HOST_VISIBLE` 显存，每次 `vkUnmapMemory` / `vkQueueSubmit` 需逐 4 KiB 页 `memcmp` 扫描脏页再经 `AF_UNIX` Socket 传给宿主 `vkFlushMappedMemoryRanges`；
+    - 稳态 UBO 变动仅几十 KB 不影响 30 帧，但高画质流式加载 4–16 MB 贴图/光照贴图/网格 Staging Buffer 时，单帧内叠加 `memcmp + memcpy + Socket 传输` 会造成额外 10–50 ms 尖刺。
+  - **优化方案**：
+    - 针对 `HOST_VISIBLE` 内存分配（尤其是 `>= 256 KiB` 的 Staging Buffer），通过 `SCM_RIGHTS` 传递共享 `memfd` 实现客体与宿主零拷贝映射，消除大块贴图上传时的逐页扫描与 Socket 搬运峰值。
+
+---
+
 ## 四、P2 级优化：单游戏独立移植包（Standalone HAP）专项（规划预留）
 
 > 等主体兼容性稳定后，在模拟器内附带「导出单游戏独立运行环境 HAP」功能时同步落地：

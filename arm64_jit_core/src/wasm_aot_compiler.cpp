@@ -87,7 +87,7 @@ struct WasmBuf {
         u8(0x11); u32(typeIdx); u32(tableIdx);
     }
 
-    // Memory 1 (HybridGuestRegs, memidx=1)
+    // Memory 1 (HybridGuestRegs + Stage 3 12 KiB direct stack window @0x4000 + 4 KiB TLS @0x8000, memidx=1)
     void loadMem1I64(uint32_t off)  { u8(0x29); u8(0x43); u8(0x01); u32(off); }
     void storeMem1I64(uint32_t off) { u8(0x37); u8(0x43); u8(0x01); u32(off); }
     void loadMem1I32(uint32_t off)  { u8(0x28); u8(0x42); u8(0x01); u32(off); }
@@ -96,6 +96,25 @@ struct WasmBuf {
     void loadMem1F64(uint32_t off)  { u8(0x2B); u8(0x43); u8(0x01); u32(off); }
     void loadMem1V128(uint32_t off) { u8(0xFD); u32(0x00); u8(0x44); u8(0x01); u32(off); }
     void storeMem1V128(uint32_t off){ u8(0xFD); u32(0x0B); u8(0x44); u8(0x01); u32(off); }
+    // Unaligned (align=0, memidx=1) typed loads/stores for direct mem1 stack/TLS window:
+    void loadMem1IntU(uint8_t sz, bool isSigned, uint32_t off) {
+        if (sz == 1)      { u8(isSigned ? 0x30 : 0x31); u8(0x40); u8(0x01); u32(off); }
+        else if (sz == 2) { u8(isSigned ? 0x32 : 0x33); u8(0x40); u8(0x01); u32(off); }
+        else if (sz == 4) { u8(isSigned ? 0x34 : 0x35); u8(0x40); u8(0x01); u32(off); }
+        else              { u8(0x29);                   u8(0x40); u8(0x01); u32(off); }
+    }
+    void storeMem1IntU(uint8_t sz, uint32_t off) {
+        if (sz == 1)      { u8(0x3C); u8(0x40); u8(0x01); u32(off); }
+        else if (sz == 2) { u8(0x3D); u8(0x40); u8(0x01); u32(off); }
+        else if (sz == 4) { u8(0x3E); u8(0x40); u8(0x01); u32(off); }
+        else              { u8(0x37); u8(0x40); u8(0x01); u32(off); }
+    }
+    void loadMem1F32U(uint32_t off)  { u8(0x2A); u8(0x40); u8(0x01); u32(off); }
+    void storeMem1F32U(uint32_t off) { u8(0x38); u8(0x40); u8(0x01); u32(off); }
+    void loadMem1F64U(uint32_t off)  { u8(0x2B); u8(0x40); u8(0x01); u32(off); }
+    void storeMem1F64U(uint32_t off) { u8(0x39); u8(0x40); u8(0x01); u32(off); }
+    void loadMem1V128U(uint32_t off) { u8(0xFD); u32(0x00); u8(0x40); u8(0x01); u32(off); }
+    void storeMem1V128U(uint32_t off){ u8(0xFD); u32(0x0B); u8(0x40); u8(0x01); u32(off); }
 
     // Memory 2 (Static flat direct-mapped BLR hash table, memidx=2)
     void loadMem2I64(uint32_t off)  { u8(0x29); u8(0x43); u8(0x02); u32(off); }
@@ -187,18 +206,22 @@ struct FuncRegLayout {
     static constexpr uint32_t kLocSpan1     = 7;
     static constexpr uint32_t kLocSpan2     = 8;
     static constexpr uint32_t kLocSpan3     = 9;
-    static constexpr uint32_t kLocBailPc    = 10; // shared cold bailout relOff (i32)
-    static constexpr uint32_t kLocA         = 11;
-    static constexpr uint32_t kLocB         = 12;
-    static constexpr uint32_t kLocR         = 13;
-    static constexpr uint32_t kLocExclAddr  = 14;
-    static constexpr uint32_t kLocExclVal   = 15;
-    static constexpr uint32_t kLocSoBase    = 16; // register-pinned g_so_base (i64)
-    static constexpr uint32_t kLocArenaBase = 17; // register-pinned (u64)g_arena_hi32 << 32 (i64)
-    static constexpr uint32_t kLocTmpF32    = 18;
-    static constexpr uint32_t kLocTmpF64    = 19;
-    static constexpr uint32_t kLocTmpV      = 20;
-    static constexpr uint32_t kFixedLocals  = 21;
+    static constexpr uint32_t kLocBailPc     = 10; // shared cold bailout relOff (i32)
+    static constexpr uint32_t kLocSpWinSize  = 11; // Stage 3: mem1 direct stack window byte size (i32)
+    static constexpr uint32_t kLocA          = 12;
+    static constexpr uint32_t kLocB          = 13;
+    static constexpr uint32_t kLocR          = 14;
+    static constexpr uint32_t kLocExclAddr   = 15;
+    static constexpr uint32_t kLocExclVal    = 16;
+    static constexpr uint32_t kLocSoBase     = 17; // register-pinned g_so_base (i64)
+    static constexpr uint32_t kLocArenaBase  = 18; // register-pinned (u64)g_arena_hi32 << 32 (i64)
+    static constexpr uint32_t kLocSpWinBase  = 19; // Stage 3: mem1 direct stack window base VA (i64)
+    static constexpr uint32_t kLocTlsWinBase = 20; // Stage 3: mem1 direct TLS window base VA (i64)
+    static constexpr uint32_t kLocWinOff     = 21; // Stage 3: scratch window offset (i64)
+    static constexpr uint32_t kLocTmpF32     = 22;
+    static constexpr uint32_t kLocTmpF64     = 23;
+    static constexpr uint32_t kLocTmpV       = 24;
+    static constexpr uint32_t kFixedLocals   = 25;
 
     uint32_t readGprMask = 0;
     uint32_t writeGprMask = 0;
@@ -282,11 +305,11 @@ struct FuncRegLayout {
         uint32_t groups = 5 + (numDynI64 > 0 ? 1 : 0) + (numDynF32 > 0 ? 1 : 0) +
                           (numDynF64 > 0 ? 1 : 0) + (numDynV128 > 0 ? 1 : 0);
         fn.u32(groups);
-        fn.u32(11); fn.u8(0x7F);                 // 0..10: bbIdx, nzcv, tmpI32, budget, arenaHi, fusedCond, span0..3, bailPc
-        fn.u32(7); fn.u8(0x7E);                  // 11..17: tmpA, tmpB, tmpR, exclAddr, exclVal, soBase, arenaBase
-        fn.u32(1); fn.u8(0x7D);                  // 18: f32
-        fn.u32(1); fn.u8(0x7C);                  // 19: f64
-        fn.u32(1); fn.u8(0x7B);                  // 20: v128
+        fn.u32(12); fn.u8(0x7F);                 // 0..11: bbIdx, nzcv, tmpI32, budget, arenaHi, fusedCond, span0..3, bailPc, spWinSize
+        fn.u32(10); fn.u8(0x7E);                 // 12..21: tmpA, tmpB, tmpR, exclAddr, exclVal, soBase, arenaBase, spWinBase, tlsWinBase, winOff
+        fn.u32(1); fn.u8(0x7D);                  // 22: f32
+        fn.u32(1); fn.u8(0x7C);                  // 23: f64
+        fn.u32(1); fn.u8(0x7B);                  // 24: v128
         if (numDynI64 > 0)  { fn.u32(numDynI64);  fn.u8(0x7E); }
         if (numDynF32 > 0)  { fn.u32(numDynF32);  fn.u8(0x7D); }
         if (numDynF64 > 0)  { fn.u32(numDynF64);  fn.u8(0x7C); }
@@ -418,7 +441,7 @@ void emitBailoutReturn(WasmBuf& c, const WasmAotCompileOptions& opts, const Func
                        uint32_t exitRelOff, uint32_t status) {
     emitFlushRegs(c, opts, rl, false);
     c.i32Const(0);
-    emitPicAddr(c, static_cast<int64_t>(exitRelOff));
+    emitPicAddr(c, static_cast<int64_t>(static_cast<int32_t>(exitRelOff)));
     c.storeMem1I64(opts.regPcOff);
     c.i32Const(static_cast<int32_t>(status));
     c.u8(0x0F); // return
@@ -617,18 +640,62 @@ void emitMemStore64Op(WasmBuf& c, uint8_t memSize, uint32_t off) {
     else                   { c.u8(0x37); c.u8(0); c.u32(off); }
 }
 
+// Stage 3: Zero-callback direct mem1 stack/TLS window bounds checks!
+void emitMem1StackCheck(WasmBuf& c, uint32_t memSize) {
+    c.localGet(FuncRegLayout::kLocB);
+    c.localGet(FuncRegLayout::kLocSpWinBase);
+    c.u8(0x7D); // i64.sub
+    c.localTee(FuncRegLayout::kLocWinOff);
+    c.localGet(FuncRegLayout::kLocSpWinSize);
+    c.u8(0xAD); // i64.extend_i32_u
+    c.u8(0x54); // i64.lt_u (always 0 when spWinSize == 0)
+    if (memSize > 1u) {
+        c.localGet(FuncRegLayout::kLocWinOff);
+        c.u8(0xA7); // i32.wrap_i64
+        c.i32Const(static_cast<int32_t>(memSize));
+        c.u8(0x6A); // i32.add
+        c.localGet(FuncRegLayout::kLocSpWinSize);
+        c.u8(0x4D); // i32.le_u
+        c.u8(0x71); // i32.and
+    }
+}
+
+void emitMem1TlsCheck(WasmBuf& c, uint32_t memSize) {
+    c.localGet(FuncRegLayout::kLocTlsWinBase);
+    c.i64Const(0);
+    c.u8(0x52); // i64.ne
+    c.localGet(FuncRegLayout::kLocB);
+    c.localGet(FuncRegLayout::kLocTlsWinBase);
+    c.u8(0x7D); // i64.sub
+    c.localTee(FuncRegLayout::kLocWinOff);
+    c.i64Const(static_cast<int64_t>(4096u - memSize));
+    c.u8(0x58); // i64.le_u
+    c.u8(0x71); // i32.and
+}
+
 // Fast direct f32 load from address in kLocB -> leaves f32 on stack
 void emitMemLoadF32(WasmBuf& c, const WasmAotCompileOptions& opts, const FuncRegLayout& rl,
                     const ChunkLayout& layout, uint32_t insRelOff, bool allowSlowCall = true,
                     uint32_t bailDepth = ~0u) {
-    const uint32_t b1 = (bailDepth != ~0u) ? (bailDepth + 1u) : ~0u;
-    const uint32_t b2 = (bailDepth != ~0u) ? (bailDepth + 2u) : ~0u;
+    const uint32_t extra = opts.enableMem1StackWin ? 2u : 0u;
+    const uint32_t b1 = (bailDepth != ~0u) ? (bailDepth + 1u + extra) : ~0u;
+    const uint32_t b2 = (bailDepth != ~0u) ? (bailDepth + 2u + extra) : ~0u;
     emitFastAddrCheck(c, FuncRegLayout::kLocB, 0u);
     c.u8(0x04); c.u8(0x7D); // if (result f32)
     c.localGet(FuncRegLayout::kLocB);
     c.u8(0xA7);
     c.loadMem0F32Off(0);
     c.u8(0x05);
+    if (opts.enableMem1StackWin) {
+        emitMem1StackCheck(c, 4u);
+        c.u8(0x04); c.u8(0x7D);
+        c.localGet(FuncRegLayout::kLocWinOff); c.u8(0xA7); c.loadMem1F32U(0x4000u);
+        c.u8(0x05);
+        emitMem1TlsCheck(c, 4u);
+        c.u8(0x04); c.u8(0x7D);
+        c.localGet(FuncRegLayout::kLocWinOff); c.u8(0xA7); c.loadMem1F32U(0x8000u);
+        c.u8(0x05);
+    }
     if (opts.useSlowMemImports && allowSlowCall) {
         c.localGet(FuncRegLayout::kLocB);
         c.i32Const(4); c.i32Const(0);
@@ -644,6 +711,7 @@ void emitMemLoadF32(WasmBuf& c, const WasmAotCompileOptions& opts, const FuncReg
         emitFastBail(c, opts, rl, insRelOff, b1);
         if (b1 == ~0u) c.f32Const(0.0f);
     }
+    if (opts.enableMem1StackWin) { c.u8(0x0B); c.u8(0x0B); }
     c.u8(0x0B);
 }
 
@@ -651,14 +719,24 @@ void emitMemLoadF32(WasmBuf& c, const WasmAotCompileOptions& opts, const FuncReg
 void emitMemStoreF32(WasmBuf& c, const WasmAotCompileOptions& opts, const FuncRegLayout& rl,
                      const ChunkLayout& layout, uint32_t insRelOff, uint32_t locF32,
                      bool allowSlowCall = true, uint32_t bailDepth = ~0u) {
-    const uint32_t b1 = (bailDepth != ~0u) ? (bailDepth + 1u) : ~0u;
-    const uint32_t b2 = (bailDepth != ~0u) ? (bailDepth + 2u) : ~0u;
+    const uint32_t extra = opts.enableMem1StackWin ? 1u : 0u;
+    const uint32_t b1 = (bailDepth != ~0u) ? (bailDepth + 1u + extra) : ~0u;
+    const uint32_t b2 = (bailDepth != ~0u) ? (bailDepth + 2u + extra) : ~0u;
     emitFastAddrCheck(c, FuncRegLayout::kLocB, 0x400000u);
     c.u8(0x04); c.u8(0x40);
     c.localGet(FuncRegLayout::kLocTmpI32);
     c.localGet(locF32);
     c.storeMem0F32Off(0);
     c.u8(0x05);
+    if (opts.enableMem1StackWin) {
+        emitMem1StackCheck(c, 4u);
+        c.u8(0x04); c.u8(0x40);
+        c.localGet(FuncRegLayout::kLocWinOff); c.u8(0xA7);
+        c.localGet(locF32);
+        c.storeMem1F32U(0x4000u);
+        c.i32Const(0); c.i32Const(1); c.storeMem1I32(0x040Cu);
+        c.u8(0x05);
+    }
     if (opts.useSlowMemImports && allowSlowCall) {
         c.localGet(FuncRegLayout::kLocB);
         c.localGet(locF32); c.u8(0xBC); c.u8(0xAD); // f32 -> i32 -> i64
@@ -670,6 +748,7 @@ void emitMemStoreF32(WasmBuf& c, const WasmAotCompileOptions& opts, const FuncRe
     } else {
         emitFastBail(c, opts, rl, insRelOff, b1);
     }
+    if (opts.enableMem1StackWin) { c.u8(0x0B); }
     c.u8(0x0B);
 }
 
@@ -677,14 +756,25 @@ void emitMemStoreF32(WasmBuf& c, const WasmAotCompileOptions& opts, const FuncRe
 void emitMemLoadF64(WasmBuf& c, const WasmAotCompileOptions& opts, const FuncRegLayout& rl,
                     const ChunkLayout& layout, uint32_t insRelOff, bool allowSlowCall = true,
                     uint32_t bailDepth = ~0u) {
-    const uint32_t b1 = (bailDepth != ~0u) ? (bailDepth + 1u) : ~0u;
-    const uint32_t b2 = (bailDepth != ~0u) ? (bailDepth + 2u) : ~0u;
+    const uint32_t extra = opts.enableMem1StackWin ? 2u : 0u;
+    const uint32_t b1 = (bailDepth != ~0u) ? (bailDepth + 1u + extra) : ~0u;
+    const uint32_t b2 = (bailDepth != ~0u) ? (bailDepth + 2u + extra) : ~0u;
     emitFastAddrCheck(c, FuncRegLayout::kLocB, 0u);
     c.u8(0x04); c.u8(0x7C); // if (result f64)
     c.localGet(FuncRegLayout::kLocB);
     c.u8(0xA7);
     c.loadMem0F64Off(0);
     c.u8(0x05);
+    if (opts.enableMem1StackWin) {
+        emitMem1StackCheck(c, 8u);
+        c.u8(0x04); c.u8(0x7C);
+        c.localGet(FuncRegLayout::kLocWinOff); c.u8(0xA7); c.loadMem1F64U(0x4000u);
+        c.u8(0x05);
+        emitMem1TlsCheck(c, 8u);
+        c.u8(0x04); c.u8(0x7C);
+        c.localGet(FuncRegLayout::kLocWinOff); c.u8(0xA7); c.loadMem1F64U(0x8000u);
+        c.u8(0x05);
+    }
     if (opts.useSlowMemImports && allowSlowCall) {
         c.localGet(FuncRegLayout::kLocB);
         c.i32Const(8); c.i32Const(0);
@@ -700,6 +790,7 @@ void emitMemLoadF64(WasmBuf& c, const WasmAotCompileOptions& opts, const FuncReg
         emitFastBail(c, opts, rl, insRelOff, b1);
         if (b1 == ~0u) c.f64Const(0.0);
     }
+    if (opts.enableMem1StackWin) { c.u8(0x0B); c.u8(0x0B); }
     c.u8(0x0B);
 }
 
@@ -707,14 +798,24 @@ void emitMemLoadF64(WasmBuf& c, const WasmAotCompileOptions& opts, const FuncReg
 void emitMemStoreF64(WasmBuf& c, const WasmAotCompileOptions& opts, const FuncRegLayout& rl,
                      const ChunkLayout& layout, uint32_t insRelOff, uint32_t locF64,
                      bool allowSlowCall = true, uint32_t bailDepth = ~0u) {
-    const uint32_t b1 = (bailDepth != ~0u) ? (bailDepth + 1u) : ~0u;
-    const uint32_t b2 = (bailDepth != ~0u) ? (bailDepth + 2u) : ~0u;
+    const uint32_t extra = opts.enableMem1StackWin ? 1u : 0u;
+    const uint32_t b1 = (bailDepth != ~0u) ? (bailDepth + 1u + extra) : ~0u;
+    const uint32_t b2 = (bailDepth != ~0u) ? (bailDepth + 2u + extra) : ~0u;
     emitFastAddrCheck(c, FuncRegLayout::kLocB, 0x400000u);
     c.u8(0x04); c.u8(0x40);
     c.localGet(FuncRegLayout::kLocTmpI32);
     c.localGet(locF64);
     c.storeMem0F64Off(0);
     c.u8(0x05);
+    if (opts.enableMem1StackWin) {
+        emitMem1StackCheck(c, 8u);
+        c.u8(0x04); c.u8(0x40);
+        c.localGet(FuncRegLayout::kLocWinOff); c.u8(0xA7);
+        c.localGet(locF64);
+        c.storeMem1F64U(0x4000u);
+        c.i32Const(0); c.i32Const(1); c.storeMem1I32(0x040Cu);
+        c.u8(0x05);
+    }
     if (opts.useSlowMemImports && allowSlowCall) {
         c.localGet(FuncRegLayout::kLocB);
         c.localGet(locF64); c.u8(0xBD); // i64.reinterpret_f64
@@ -726,15 +827,17 @@ void emitMemStoreF64(WasmBuf& c, const WasmAotCompileOptions& opts, const FuncRe
     } else {
         emitFastBail(c, opts, rl, insRelOff, b1);
     }
+    if (opts.enableMem1StackWin) { c.u8(0x0B); }
     c.u8(0x0B);
 }
 
-// Address in kLocB -> leaves loaded i64 on stack (zero-subtraction, 1-compare fast path!)
+// Address in kLocB -> leaves loaded i64 on stack (zero-subtraction, 1-compare fast path + mem1 stack/TLS!)
 void emitMemLoad64(WasmBuf& c, const WasmAotCompileOptions& opts, const FuncRegLayout& rl,
                    const ChunkLayout& layout, uint32_t insRelOff, uint8_t memSize, bool isSigned,
                    bool allowSlowCall = true, uint32_t bailDepth = ~0u) {
-    const uint32_t b1 = (bailDepth != ~0u) ? (bailDepth + 1u) : ~0u;
-    const uint32_t b2 = (bailDepth != ~0u) ? (bailDepth + 2u) : ~0u;
+    const uint32_t extra = opts.enableMem1StackWin ? 2u : 0u;
+    const uint32_t b1 = (bailDepth != ~0u) ? (bailDepth + 1u + extra) : ~0u;
+    const uint32_t b2 = (bailDepth != ~0u) ? (bailDepth + 2u + extra) : ~0u;
     emitFastAddrCheck(c, FuncRegLayout::kLocB, 0u);
     c.u8(0x04); c.u8(0x7E); // if (result i64)
     c.localGet(FuncRegLayout::kLocB);
@@ -743,7 +846,17 @@ void emitMemLoad64(WasmBuf& c, const WasmAotCompileOptions& opts, const FuncRegL
     else if (memSize == 2) { c.u8(isSigned ? 0x32 : 0x33); c.u8(0); c.u8(0); }
     else if (memSize == 4) { c.u8(isSigned ? 0x34 : 0x35); c.u8(0); c.u8(0); }
     else                   { c.u8(0x29);                   c.u8(0); c.u8(0); }
-    c.u8(0x05); // else (slow path)
+    c.u8(0x05); // else
+    if (opts.enableMem1StackWin) {
+        emitMem1StackCheck(c, memSize);
+        c.u8(0x04); c.u8(0x7E);
+        c.localGet(FuncRegLayout::kLocWinOff); c.u8(0xA7); c.loadMem1IntU(memSize, isSigned, 0x4000u);
+        c.u8(0x05);
+        emitMem1TlsCheck(c, memSize);
+        c.u8(0x04); c.u8(0x7E);
+        c.localGet(FuncRegLayout::kLocWinOff); c.u8(0xA7); c.loadMem1IntU(memSize, isSigned, 0x8000u);
+        c.u8(0x05);
+    }
     if (opts.useSlowMemImports && allowSlowCall) {
         c.localGet(FuncRegLayout::kLocB);
         c.i32Const(memSize);
@@ -760,6 +873,7 @@ void emitMemLoad64(WasmBuf& c, const WasmAotCompileOptions& opts, const FuncRegL
         emitFastBail(c, opts, rl, insRelOff, b1);
         if (b1 == ~0u) c.i64Const(0);
     }
+    if (opts.enableMem1StackWin) { c.u8(0x0B); c.u8(0x0B); }
     c.u8(0x0B);
 }
 
@@ -767,8 +881,9 @@ void emitMemLoad64(WasmBuf& c, const WasmAotCompileOptions& opts, const FuncRegL
 void emitMemStore64(WasmBuf& c, const WasmAotCompileOptions& opts, const FuncRegLayout& rl,
                     const ChunkLayout& layout, uint32_t insRelOff, uint8_t memSize, uint32_t locVal,
                     bool allowSlowCall = true, uint32_t bailDepth = ~0u) {
-    const uint32_t b1 = (bailDepth != ~0u) ? (bailDepth + 1u) : ~0u;
-    const uint32_t b2 = (bailDepth != ~0u) ? (bailDepth + 2u) : ~0u;
+    const uint32_t extra = opts.enableMem1StackWin ? 1u : 0u;
+    const uint32_t b1 = (bailDepth != ~0u) ? (bailDepth + 1u + extra) : ~0u;
+    const uint32_t b2 = (bailDepth != ~0u) ? (bailDepth + 2u + extra) : ~0u;
     emitFastAddrCheck(c, FuncRegLayout::kLocB, 0x400000u); // protect 4 MiB control+guard
     c.u8(0x04); c.u8(0x40); // if
     c.localGet(FuncRegLayout::kLocTmpI32);
@@ -778,6 +893,15 @@ void emitMemStore64(WasmBuf& c, const WasmAotCompileOptions& opts, const FuncReg
     else if (memSize == 4) { c.u8(0x3E); c.u8(0); c.u8(0); }
     else                   { c.u8(0x37); c.u8(0); c.u8(0); }
     c.u8(0x05); // else
+    if (opts.enableMem1StackWin) {
+        emitMem1StackCheck(c, memSize);
+        c.u8(0x04); c.u8(0x40);
+        c.localGet(FuncRegLayout::kLocWinOff); c.u8(0xA7);
+        c.localGet(locVal);
+        c.storeMem1IntU(memSize, 0x4000u);
+        c.i32Const(0); c.i32Const(1); c.storeMem1I32(0x040Cu);
+        c.u8(0x05);
+    }
     if (opts.useSlowMemImports && allowSlowCall) {
         c.localGet(FuncRegLayout::kLocB);
         c.localGet(locVal);
@@ -789,6 +913,7 @@ void emitMemStore64(WasmBuf& c, const WasmAotCompileOptions& opts, const FuncReg
     } else {
         emitFastBail(c, opts, rl, insRelOff, b1);
     }
+    if (opts.enableMem1StackWin) { c.u8(0x0B); }
     c.u8(0x0B);
 }
 
@@ -805,14 +930,25 @@ void emitMemLoadVec(WasmBuf& c, const WasmAotCompileOptions& opts, const FuncReg
         c.simdLane(0x1E, 0); // i64x2.replace_lane 0
         return;
     }
-    const uint32_t b1 = (bailDepth != ~0u) ? (bailDepth + 1u) : ~0u;
-    const uint32_t b2 = (bailDepth != ~0u) ? (bailDepth + 2u) : ~0u;
-    // 16-byte Q load: fast path uses hardware v128.load on mem0!
+    const uint32_t extra = opts.enableMem1StackWin ? 2u : 0u;
+    const uint32_t b1 = (bailDepth != ~0u) ? (bailDepth + 1u + extra) : ~0u;
+    const uint32_t b2 = (bailDepth != ~0u) ? (bailDepth + 2u + extra) : ~0u;
+    // 16-byte Q load: fast path uses hardware v128.load on mem0 (or mem1 stack/TLS)!
     emitFastAddrCheck(c, FuncRegLayout::kLocB, 0x240000u);
     c.u8(0x04); c.u8(0x7B); // if (result v128)
     c.localGet(FuncRegLayout::kLocTmpI32);
     c.loadMem0V128();
-    c.u8(0x05); // else: two 8-byte slow_loads
+    c.u8(0x05); // else
+    if (opts.enableMem1StackWin) {
+        emitMem1StackCheck(c, 16u);
+        c.u8(0x04); c.u8(0x7B);
+        c.localGet(FuncRegLayout::kLocWinOff); c.u8(0xA7); c.loadMem1V128U(0x4000u);
+        c.u8(0x05);
+        emitMem1TlsCheck(c, 16u);
+        c.u8(0x04); c.u8(0x7B);
+        c.localGet(FuncRegLayout::kLocWinOff); c.u8(0xA7); c.loadMem1V128U(0x8000u);
+        c.u8(0x05);
+    }
     if (opts.useSlowMemImports && allowSlowCall) {
         c.v128ConstZero();
         c.localGet(FuncRegLayout::kLocB); c.i32Const(8); c.i32Const(0); c.call(layout.fnSlowLoad);
@@ -830,6 +966,7 @@ void emitMemLoadVec(WasmBuf& c, const WasmAotCompileOptions& opts, const FuncReg
         emitFastBail(c, opts, rl, insRelOff, b1);
         if (b1 == ~0u) c.v128ConstZero();
     }
+    if (opts.enableMem1StackWin) { c.u8(0x0B); c.u8(0x0B); }
     c.u8(0x0B);
 }
 
@@ -844,14 +981,24 @@ void emitMemStoreVec(WasmBuf& c, const WasmAotCompileOptions& opts, const FuncRe
         emitMemStore64(c, opts, rl, layout, insRelOff, memSize, FuncRegLayout::kLocR, allowSlowCall, bailDepth);
         return;
     }
-    const uint32_t b1 = (bailDepth != ~0u) ? (bailDepth + 1u) : ~0u;
-    const uint32_t b2 = (bailDepth != ~0u) ? (bailDepth + 2u) : ~0u;
+    const uint32_t extra = opts.enableMem1StackWin ? 1u : 0u;
+    const uint32_t b1 = (bailDepth != ~0u) ? (bailDepth + 1u + extra) : ~0u;
+    const uint32_t b2 = (bailDepth != ~0u) ? (bailDepth + 2u + extra) : ~0u;
     emitFastAddrCheck(c, FuncRegLayout::kLocB, 0x400000u);
     c.u8(0x04); c.u8(0x40);
     c.localGet(FuncRegLayout::kLocTmpI32);
     c.localGet(locV);
     c.storeMem0V128();
     c.u8(0x05);
+    if (opts.enableMem1StackWin) {
+        emitMem1StackCheck(c, 16u);
+        c.u8(0x04); c.u8(0x40);
+        c.localGet(FuncRegLayout::kLocWinOff); c.u8(0xA7);
+        c.localGet(locV);
+        c.storeMem1V128U(0x4000u);
+        c.i32Const(0); c.i32Const(1); c.storeMem1I32(0x040Cu);
+        c.u8(0x05);
+    }
     if (opts.useSlowMemImports && allowSlowCall) {
         c.localGet(FuncRegLayout::kLocB);
         c.localGet(locV); c.simdLane(0x1D, 0);
@@ -868,6 +1015,7 @@ void emitMemStoreVec(WasmBuf& c, const WasmAotCompileOptions& opts, const FuncRe
     } else {
         emitFastBail(c, opts, rl, insRelOff, b1);
     }
+    if (opts.enableMem1StackWin) { c.u8(0x0B); }
     c.u8(0x0B);
 }
 
@@ -3532,6 +3680,11 @@ CompiledFuncBody compileOneFunction(
     body.localSet(FuncRegLayout::kLocArenaBase);
     body.globalGet(kGlobSoBase);
     body.localSet(FuncRegLayout::kLocSoBase);
+    if (opts.enableMem1StackWin) {
+        body.i32Const(0); body.loadMem1I64(0x0400u); body.localSet(FuncRegLayout::kLocSpWinBase);
+        body.i32Const(0); body.loadMem1I32(0x0408u); body.localSet(FuncRegLayout::kLocSpWinSize);
+        body.i32Const(0); body.loadMem1I64(0x0410u); body.localSet(FuncRegLayout::kLocTlsWinBase);
+    }
     if (hasLoops) {
         body.globalGet(kGlobBudget);
         body.localSet(FuncRegLayout::kLocBudget);
@@ -5777,7 +5930,7 @@ CompiledFuncBody compileOneFunction(
                             body.localTee(FuncRegLayout::kLocTmpI32);
                             body.i32Const(static_cast<int32_t>(opts.statusOk)); body.u8(0x47);
                             body.u8(0x04); body.u8(0x40);
-                            body.i32Const(0); emitPicAddr(body, static_cast<int64_t>(tgt32)); body.storeMem1I64(opts.regPcOff);
+                            body.i32Const(0); emitPicAddr(body, static_cast<int64_t>(ins.imm)); body.storeMem1I64(opts.regPcOff);
                             body.localGet(FuncRegLayout::kLocTmpI32); body.u8(0x0F);
                             body.u8(0x0B);
                             body.i32Const(0); emitGetX(body, rl, 30, false); body.storeMem1I64(opts.regPcOff);
@@ -5790,7 +5943,7 @@ CompiledFuncBody compileOneFunction(
                             body.u8(0x0F);
                             out.intraDirectCalls++;
                         } else if (opts.useCrossDispatchImport) {
-                            emitPicAddr(body, static_cast<int64_t>(tgt32));
+                            emitPicAddr(body, static_cast<int64_t>(ins.imm));
                             body.localSet(FuncRegLayout::kLocA);
                             emitIndirectOrCrossCall(insRel + 4u, false, FuncRegLayout::kLocA);
                             out.indirectCalls++;
@@ -5825,7 +5978,7 @@ CompiledFuncBody compileOneFunction(
                         body.localTee(FuncRegLayout::kLocTmpI32);
                         body.i32Const(static_cast<int32_t>(opts.statusOk)); body.u8(0x47);
                         body.u8(0x04); body.u8(0x40);
-                        body.i32Const(0); emitPicAddr(body, static_cast<int64_t>(tgt32)); body.storeMem1I64(opts.regPcOff);
+                        body.i32Const(0); emitPicAddr(body, static_cast<int64_t>(ins.imm)); body.storeMem1I64(opts.regPcOff);
                         body.localGet(FuncRegLayout::kLocTmpI32); body.u8(0x0F);
                         body.u8(0x0B);
                         emitLoadUsedRegs(body, opts, rl);
@@ -5844,7 +5997,7 @@ CompiledFuncBody compileOneFunction(
                         emitLoadUsedRegs(body, opts, rl);
                         out.intraDirectCalls++;
                     } else if (opts.useCrossDispatchImport) {
-                        emitPicAddr(body, static_cast<int64_t>(tgt32));
+                        emitPicAddr(body, static_cast<int64_t>(ins.imm));
                         body.localSet(FuncRegLayout::kLocA);
                         emitIndirectOrCrossCall(nextRel, true, FuncRegLayout::kLocA);
                         out.indirectCalls++;
@@ -6149,7 +6302,7 @@ CompiledFuncBody compileOneFunction(
         body.i32Const(0);
         body.localGet(FuncRegLayout::kLocSoBase);
         body.localGet(FuncRegLayout::kLocBailPc);
-        body.u8(0xAD); // i64.extend_i32_u
+        body.u8(0xAC); // i64.extend_i32_s (handles negative PC-relative offsets around L3v2 soBase!)
         body.u8(0x7C); // i64.add
         body.storeMem1I64(opts.regPcOff);
         body.i32Const(static_cast<int32_t>(opts.statusPaused));

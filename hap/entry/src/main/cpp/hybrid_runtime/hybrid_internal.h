@@ -732,6 +732,7 @@ extern "C" int svbox_hr_ext_superblock_dispatch(AsmExecCtx* ctx, const IrInsn* i
 int svboxHrFastNativeCall(uint64_t targetPc, uint64_t* reg, uint8_t* vregs);
 uint8_t svboxHrResolveFastNative(uint64_t targetPc);
 int svboxHrIsLiveAotKernel(uint64_t targetPc);
+int svboxHrPromoteHotFunc(uint64_t targetPc);
 int arenaFastMallocReg(uint64_t* reg);
 int arenaFastFreeReg(uint64_t* reg);
 
@@ -762,6 +763,7 @@ bool dispatchL2bFromCpu(uint32_t symId, arm64_jit::Arm64CpuState& cpu);
 void decodeOneToIr(uint32_t raw, uint64_t pc, IrInsn& out);
 void maybeMountAotForRange(const hybrid_exec_range* range);
 bool hasMountedAotInRange(uintptr_t lo, uintptr_t hi);
+bool isFortReady();
 int dispatchMountedAotInner(uint64_t* reg, uint64_t& curPc, uint64_t& nzcv,
                             arm64_jit::Arm64CpuState& cpu, AsyncSigGuard& sigGuard);
 bool stepArm64Insn(arm64_jit::Arm64CpuState& r, AsyncSigGuard& sigGuard);

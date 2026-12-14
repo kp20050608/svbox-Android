@@ -1488,3 +1488,25 @@ Step 6 严格遵循“**通用虚拟网络与 TUN 协议栈归属 `svbox` 核心
 
 
 
+
+  - **MT-SB Wave 5/6、Stage 3 Region-JIT（`L3v2`）实测收官、原生 WCM Vulkan 顿挫根因与分发策略调整（2026-12-14）**：
+    1. **前置基线提交**：
+       - `svbox` `b15bcac`：4 GiB Arena 虚拟堆预留扩展与 Hook 运行时更新；
+       - `svbox-Android` `c58de6c`：MT-SB Wave 5（块链直连/IC/NEON）、Vulkan handle-boxing 修复、应用预编译 UI 与 Codec2 硬解桥接。
+    2. **MT-SB Wave 6 引擎优化（`superblock_pack/src/musttail_engine.cpp`、`ota_rules.cpp`）**：
+       - 补齐 Unity 3D 渲染/蒙皮热点 Top-6 NEON/FP 指令族，新增 16 项 Return Address Stack（RAS）与标量宏指令融合（`ADRP+ADD/LDR`、`MOVZ+MOVK`、`CMP+B.cond`），`max_chain_blocks` 由 `2048` 提升至 `8192`。
+       - **实测验收（`#0` FORT 模式）**：《Petit Planet》720p 3D 实时世界稳态帧率由 `4.00 FPS`（基线）→ `9.51 FPS @ 540p`（Wave 5）→ **`10.89 FPS @ 720p`**（Wave 6 稳定版，`avg=91.9 ms / p50=83.3 ms [12 FPS] / min=66.7 ms [15 FPS]`，**`2.72×`**），`PROF_FB` 慢路径回退率降低 **4.44×**（`0.600% → 0.135%`），`SVBoxBench` 连续 2 轮 **9/9 bit-exact 校验通过**（`so_neon_codec=0.814 ms`、`so_fp_matrix=10.942 ms`、`so_mt_4t=28.531 ms [3.36×]`、`jni_200k=5.751 ms [34.78M/s]`、`arena_memcpy=35.16 GB/s`）。
+    3. **Stage 3（`L3v2` Multi-Memory Region-JIT）实现、避坑与架构天花板结论**：
+       - 升级 `hybrid_rpc_proto.h`（32 KiB SPSC Aux + 12 KiB `mem1` 栈窗口）、`wasm_aot_compiler.{h,cpp}`（`enableMem1StackWin` 8 类访存发射器 + 修复向后相对 `BL`/`B`/`$bail` 有符号扩展 `i64.extend_i32_s`）、`hybrid_jit_server.cpp`（`L3v2` 全功能 SIMD128+FP+Atomics 编译器、`mem1` 一致性路由与 8 字节粒度 diff 写回 `flushMem1WinBeforeCommit`）与 `bridge_entry.cpp`。
+       - **关键避坑记录**：
+         - 不可将可写 `tpidr_el0` TLS 缓存在只读 `mem1[0x8000]`（Unity TLS 分配器写入后读到旧值会破坏状态），必须保持 `tlsBase=0` 走写一致的 `roPages_+writeBuf_`；
+         - 不可对未启用 `enableMem1StackWin` 的 legacy `.wcache` AOT 库做整页 `b_memcpy` 栈写回，否则 `so_mt_4t` 等多线程函数在 `pthread_create`/`pthread_join` 期间会用调用前旧快照覆盖工作线程并发写入的栈帧导致 `SIGSEGV`；AOT 必须调用 `clearMem1Win()` 走字节级 `writeBuf_`，L3v2 必须先做 8 字节 diff 再写回；
+         - 门控关闭动态 L3v2 时需同时封堵 `promoteHotFunc_impl` 与旧 `tryExecL3Dbt` 两条提交入口，否则非 AOT SDK 协程栈库（`ComboSDKActivity`）会误入 L3v2 引发崩溃。
+       - **实测边界结论**：虽然重型纯计算循环进入 V8 TurboFan 后已达原生级速度（单次 `11.5 ms, slowMem=0, slowCb=0`），但因鸿蒙 FORT（`OH_JSVM`）跨进程 SPSC 固定往返耗时 `15–40 µs`，而 Unity/IL2CPP 95%+ 热函数每隔 `1–15 µs` 即 `BL`/`BLR` 侧退出，实测开启动态单函数 L3v2 稳态为 `9.98 FPS`，略低于纯 Wave 6（`10.89 FPS`）。故默认置 `kEnableDynamicMtsbL3v2 = false`，保留全部基础设施。
+    4. **原生 WCM 模式高画质满 30 帧却偶发类着色器编译顿挫的根因定位（PC 端后续优化备忘）**：
+       - ① **主因（`gfxstream` 全局 `seqno` 串行阻塞）**：`VkEncoder.cpp:5415` 与 `VkDecoder.cpp:173-207, 4638-4639` 在 `VulkanQueueSubmitWithCommands` 下跨线程共用单一 `seqno`，Unity 后台线程调用 `OP_vkCreateGraphicsPipelines`（Maleoon 916 编译 20–150 ms）会直接把主渲染线程的 `vkQueueSubmit` 死等卡在 `wait:vkSeqno` 上，把异步 PSO 编译变成同步主画面卡顿；
+       - ② **次因**：`ResourceTracker.cpp:1376-1410` 未暴露 `VK_EXT_pipeline_creation_cache_control` / `VK_EXT_graphics_pipeline_library`；
+       - ③ **辅因**：`apply_guest_patches.py:230-334` 无 `GlDirectMem` 时用匿名 `mmap` 影子缓冲逐 4 KiB 页 `memcmp` + `AF_UNIX` Socket 拷贝，在高画质流式上传 4–16 MB 贴图 Staging Buffer 时造成瞬时尖峰。
+       - **后续优化优先级**：先解除 `vkCreateGraphicsPipelines`/`vkCreateComputePipelines`/`vkCreateShaderModule` 的全局 `seqno` 阻塞 → 补宿主持久 `VkPipelineCache` + 扩展透传 → 用共享 `memfd` 替代大块 `AF_UNIX` Staging 拷贝。
+    5. **分发策略调整（2026-12-14）**：
+       - 手机模式 0-WCM FORT 优化暂告一段落（不再继续投入复杂调优）；后续转向 **PC 端上架应用市场**（聚焦原生 WCM 体验与上述 Vulkan 防顿挫优化），**手机端改为通过 GitCode 分发**。

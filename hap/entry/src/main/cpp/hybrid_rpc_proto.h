@@ -27,9 +27,18 @@ constexpr uint32_t kHybridRpcSpscSlotCount   = 31u;      // bits 0..30 = per-thr
 constexpr uint32_t kHybridDoorbellLegacyBit  = 0x80000000u; // bit 31 = legacy HybridRpcHeader wakeup
 constexpr uint32_t kHybridRpcSpscSlotStride  = 2048u;
 constexpr uint32_t kHybridRpcSpscAuxOff      = 0x230000u;
-constexpr uint32_t kHybridRpcSpscAuxStride   = 16384u;
-constexpr uint32_t kHybridRpcCtrlMapBytes    = 0x2B0000u; // covers header + doorbell + 31 slots + 31 aux buffers
+constexpr uint32_t kHybridRpcSpscAuxStride   = 32768u;    // 31 x 32 KiB = 0xF8000 (ends 0x328000 < 0x400000)
+constexpr uint32_t kHybridRpcCtrlMapBytes    = 0x330000u; // covers header + doorbell + 31 slots + 31 aux buffers
 constexpr uint32_t kHybridMaxPendingWrites   = 128u;
+constexpr uint32_t kHybridSpWinCap           = 12288u;    // 12 KiB live stack window [spPage-4096 .. spPage+8192)
+
+// Stage 3: Fixed offsets inside 64 KiB Wasm Memory 1 (mem1) for zero-callback Stack & TLS access!
+constexpr uint32_t kMem1SpWinBaseOff         = 0x0400u; // uint64_t: bottom VA of staged stack window (0 = unused)
+constexpr uint32_t kMem1SpWinSizeOff         = 0x0408u; // uint32_t: byte size (0, 4096, 8192, or 12288)
+constexpr uint32_t kMem1SpDirtyOff           = 0x040Cu; // uint32_t: set to 1 by Wasm on any store into mem1 stack window
+constexpr uint32_t kMem1TlsWinBaseOff        = 0x0410u; // uint64_t: 4 KiB-aligned VA of staged TLS page (0 = unused)
+constexpr uint32_t kMem1SpWinDataOff         = 0x4000u; // 12 KiB [0x4000 .. 0x6FFF]: direct-mapped live stack window
+constexpr uint32_t kMem1TlsWinDataOff        = 0x8000u; // 4 KiB  [0x8000 .. 0x8FFF]: direct-mapped live TLS page
 
 enum HybridRpcCmd : uint32_t {
     kHybridCmdNone           = 0u,
@@ -149,14 +158,16 @@ struct HybridPendingWrite {
     uint32_t _pad;
 };
 
-// Per-slot 16 KiB auxiliary buffer at kHybridRpcSpscAuxOff + idx * kHybridRpcSpscAuxStride.
+// Per-slot 32 KiB auxiliary buffer at kHybridRpcSpscAuxOff + idx * kHybridRpcSpscAuxStride.
 // Eliminates cross-process process_vm_readv/writev (EPERM on HongMeng Kernel) by combining:
-//   1. Pre-staged out-of-arena stack & TLS 4 KiB pages (0 extra round trips);
+//   1. Pre-staged out-of-arena 12 KiB stack window & 4 KiB TLS page mapped directly into Wasm mem1 (0 callbacks!);
 //   2. On-demand guest-assisted self-process_vm_readv page fetch;
 //   3. Transactional guest-side self-process_vm_writev commit on Wasm success.
 struct alignas(64) HybridSpscAux {
-    uint64_t sp_page_base;            // 4 KiB-aligned VA of pre-staged stack page (0 = unused)
+    uint64_t sp_page_base;            // 4 KiB-aligned bottom VA of staged stack window (0 = unused)
     uint64_t tls_page_base;           // 4 KiB-aligned VA of pre-staged TLS page (0 = unused)
+    uint32_t sp_win_size;             // 0, 4096, 8192, or 12288 bytes staged in sp_win[]
+    uint32_t sp_dirty;                // set to 1 by host/Wasm if Wasm wrote to mem1 stack window
     volatile uint32_t read_req_seq;   // host increments to ask guest for out-of-arena page read
     volatile uint32_t read_resp_seq;  // guest sets = read_req_seq when read_page is populated
     volatile uint32_t read_ok;        // 0 = fault/EFAULT, 1 = full 4 KiB page, 2 = read_len bytes at read_va
@@ -164,14 +175,14 @@ struct alignas(64) HybridSpscAux {
     uint64_t read_va;                 // requested guest VA (host fills before bumping read_req_seq)
     uint32_t read_len;                // requested byte size (1..8)
     uint32_t write_count;             // 0..kHybridMaxPendingWrites (set by host on committed result)
-    uint8_t  sp_page[4096];
+    uint8_t  sp_page[kHybridSpWinCap]; // 12 KiB live stack window [spPage-4096 .. spPage+8192)
     uint8_t  tls_page[4096];
     uint8_t  read_page[4096];
     HybridPendingWrite writes[kHybridMaxPendingWrites];
 };
 
 static_assert(sizeof(HybridSpscAux) <= kHybridRpcSpscAuxStride,
-              "HybridSpscAux must fit within 16 KiB stride");
+              "HybridSpscAux must fit within 32 KiB stride");
 
 // Initial handshake packet sent over AF_UNIX SOCK_STREAM along with SCM_RIGHTS memfd
 struct HybridRpcHello {
