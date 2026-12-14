@@ -10,6 +10,7 @@ add_library(ohos_bridge STATIC
     src/sched_qos.cpp
     src/input_bridge.cpp
     src/audio_bridge.cpp
+    src/avcodec_bridge.cpp
     src/usb_bridge.cpp
     src/surface_bridge.cpp
     src/gpu_bridge.cpp
@@ -29,6 +30,9 @@ else()
         libnative_window.so
         libnative_vsync.so
         libohaudio.so
+        libnative_media_vdec.so
+        libnative_media_codecbase.so
+        libnative_media_core.so
         libohhidebug.so
         libhilog_ndk.z.so
         pthread

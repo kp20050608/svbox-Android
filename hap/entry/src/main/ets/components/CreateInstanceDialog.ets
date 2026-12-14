@@ -13,6 +13,7 @@ import {
   imageManager
 } from '../common/ImageManager';
 import { getAppLang, tr } from '../common/I18n';
+import { getHostCapability, isPhoneStandaloneOnlyMode, supportsFreeformAppWindow } from '../common/DeviceProfile';
 import { CreateInstanceOptions, DISK_SIZE_OPTIONS_GB, formatDiskSize } from '../model/InstanceModel';
 
 @Component
@@ -333,9 +334,50 @@ export struct CreateInstanceSheet {
   @State private downloadDetail: string = '';
   @State private downloadReceivedMb: number = 0;
   @State private downloadTotalMb: number = 0;
+  @State private isPhoneHspMode: boolean = false;
 
   aboutToAppear(): void {
+    this.isPhoneHspMode = isPhoneStandaloneOnlyMode(getHostCapability(this.filesDir));
+    if (this.isPhoneHspMode) {
+      this.baseImageId = 'redroid14';
+    }
     this.refreshImageStatuses();
+  }
+
+  private handleConfirmCreate(): void {
+    if (this.activeDownloadId.length > 0) return;
+    const effectiveBaseId: string = this.isPhoneHspMode ? 'redroid14' : this.baseImageId;
+    if (!this.isPhoneHspMode) {
+      const selectedImg: ImageItemStatus = this.getStatusForItem(effectiveBaseId);
+      if (!selectedImg.installed) {
+        this.onToast(selectedImg.hasArchive
+          ? tr('所选系统镜像尚未解压，请先点击卡片上的「解压本地安装包」', 'Selected image is not extracted yet. Tap "Extract Local Package" on the card first', this.appLang)
+          : tr('所选系统镜像尚未下载，请先点击卡片上的「下载并安装」', 'Selected image is not downloaded yet. Tap "Download & Install" on the card first', this.appLang));
+        return;
+      }
+    }
+    if (this.gmsMode === 'full' && !this.statusGmsFull.installed) {
+      this.onToast(tr('请先点击下方「下载并安装」或在 GMS 管理中本地导入完整 Google 服务包，或切换为不启用', 'Download Full GMS below, import locally in GMS Manager, or switch to None', this.appLang));
+      return;
+    }
+    if (this.gmsMode === 'microg' && !this.statusMicrog.installed) {
+      this.onToast(tr('请先点击下方「下载并安装」或在 GMS 管理中本地导入 microG 扩展包，或切换为不启用', 'Download microG below, import locally in GMS Manager, or switch to None', this.appLang));
+      return;
+    }
+    this.onConfirm({
+      deviceType: this.deviceType,
+      androidVersion: 'Android 14',
+      baseImageId: effectiveBaseId,
+      gmsMode: this.gmsMode,
+      count: this.count,
+      scenario: this.scenario,
+      compactDisk: false,
+      namePrefix: this.namePrefix,
+      gpuMode: this.gpuMode,
+      refreshRate: this.refreshRate,
+      runMode: this.runMode,
+      diskLimitGb: this.diskLimitGb,
+    });
   }
 
   private useTwoColScenarioGrid(): boolean {
@@ -637,6 +679,75 @@ export struct CreateInstanceSheet {
 
   build() {
     Column({ space: 0 }) {
+      // Custom Top Header Bar with Cancel / Create Now buttons (matches DeviceSettingsSheet; no bottom bar)
+      Row({ space: Spacing.SM }) {
+        Column({ space: 2 }) {
+          Text(this.compactLayout
+            ? tr('新建设备', 'New Device', this.appLang)
+            : tr('新建 Android 设备', 'New Android Device', this.appLang))
+            .fontSize(this.compactLayout ? FontSize.TITLE_MD : FontSize.TITLE_LG)
+            .fontWeight(FontWeight.Bold)
+            .fontColor($r('sys.color.font_primary'))
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+          Text(tr(
+            `将创建 ${this.count} 台独立存储设备`,
+            this.count === 1 ? '1 isolated Android 14 device' : `${this.count} isolated Android 14 devices`,
+            this.appLang
+          ))
+            .fontSize(FontSize.MICRO)
+            .fontColor($r('sys.color.font_tertiary'))
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+
+        Row({ space: Spacing.SM }) {
+          Button(tr('取消', 'Cancel', this.appLang), { type: ButtonType.Capsule })
+            .height(ControlSize.BTN_SM)
+            .padding({ left: Spacing.MD, right: Spacing.MD })
+            .fontSize(FontSize.CAPTION)
+            .fontColor($r('sys.color.font_secondary'))
+            .backgroundColor($r('sys.color.comp_background_tertiary'))
+            .hoverEffect(HoverEffect.Highlight)
+            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
+            .onClick(() => {
+              if (this.activeDownloadId.length > 0) {
+                this.cancelImageDownload();
+              }
+              this.onCancel();
+            })
+
+          Button(tr('立即创建', 'Create Now', this.appLang), { type: ButtonType.Capsule })
+            .height(ControlSize.BTN_SM)
+            .padding({ left: Spacing.LG, right: Spacing.LG })
+            .fontSize(FontSize.CAPTION)
+            .fontWeight(FontWeight.Medium)
+            .fontColor($r('sys.color.font_on_primary'))
+            .backgroundColor($r('sys.color.brand'))
+            .enabled(this.activeDownloadId.length === 0)
+            .opacity(this.activeDownloadId.length === 0 ? 1.0 : 0.45)
+            .hoverEffect(HoverEffect.Highlight)
+            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
+            .onClick(() => {
+              this.handleConfirmCreate();
+            })
+        }
+        .alignItems(VerticalAlign.Center)
+        .flexShrink(0)
+      }
+      .width('100%')
+      .padding({
+        left: this.compactLayout ? Spacing.LG : Spacing.XXL,
+        right: this.compactLayout ? Spacing.LG : Spacing.XXL,
+        top: Spacing.LG,
+        bottom: Spacing.MD
+      })
+      .alignItems(VerticalAlign.Center)
+
+      Divider().color($r('sys.color.comp_divider')).opacity(0.35)
+
       Scroll() {
         Column({ space: Spacing.LG }) {
           // 1. Device Type
@@ -701,82 +812,131 @@ export struct CreateInstanceSheet {
           }
           .width('100%')
 
-          // 3. System Image & Download / Cache Management
+          // 3. System Image & Google Services (Phone Mode: locked to built-in 64-bit HSP; PC/Tablet: 64-bit + 32/64-bit)
           Column({ space: Spacing.SM }) {
-            Row({ space: Spacing.SM }) {
-              Text(tr('系统镜像与 Google 组件（按需下载 · 可保留或删除）', 'System Image & Google Services (On-demand)', this.appLang))
+            if (this.isPhoneHspMode) {
+              Text(tr('系统运行环境', 'System Runtime', this.appLang))
                 .fontSize(FontSize.BODY_MD)
                 .fontWeight(FontWeight.Medium)
                 .fontColor($r('sys.color.font_secondary'))
+
+              Row({ space: Spacing.SM }) {
+                SymbolGlyph($r('sys.symbol.checkmark_circle_fill'))
+                  .fontSize(IconSize.MD)
+                  .fontColor(['#19A957'])
+                Column({ space: 2 }) {
+                  Row({ space: Spacing.XS }) {
+                    Text(tr('Android 14 内置系统', 'Built-in Android 14', this.appLang))
+                      .fontSize(FontSize.BODY_MD)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor($r('sys.color.font_primary'))
+                    Text(tr('64 位', '64-bit', this.appLang))
+                      .fontSize(FontSize.MICRO)
+                      .fontColor($r('sys.color.font_secondary'))
+                      .padding({ left: 6, right: 6, top: 1, bottom: 1 })
+                      .borderRadius(Radius.BADGE)
+                      .backgroundColor($r('sys.color.comp_background_tertiary'))
+                    Text(tr('已就绪', 'Ready', this.appLang))
+                      .fontSize(FontSize.MICRO)
+                      .fontColor('#19A957')
+                      .padding({ left: 6, right: 6, top: 1, bottom: 1 })
+                      .borderRadius(Radius.BADGE)
+                      .backgroundColor('#1A19A957')
+                  }
+                  Text(tr(
+                    '手机版已内置签名 64 位 Android 14 系统，无需额外下载固件（仅支持 64 位应用）',
+                    'Pre-signed 64-bit Android 14 core is built in — no firmware download needed (64-bit apps only)',
+                    this.appLang
+                  ))
+                    .fontSize(FontSize.MICRO)
+                    .fontColor($r('sys.color.font_tertiary'))
+                    .lineHeight(16)
+                }
+                .alignItems(HorizontalAlign.Start)
                 .layoutWeight(1)
-              Row({ space: Spacing.XS }) {
-                Text(tr('保留安装包', 'Keep Package', this.appLang))
-                  .fontSize(FontSize.MICRO)
-                  .fontColor($r('sys.color.font_secondary'))
-                Toggle({ type: ToggleType.Switch, isOn: this.keepArchiveAfterExtract })
-                  .selectedColor($r('sys.color.brand'))
-                  .width(36)
-                  .height(20)
-                  .onChange((isOn: boolean) => {
-                    this.keepArchiveAfterExtract = isOn;
-                  })
               }
+              .width('100%')
+              .padding(Spacing.MD)
+              .borderRadius(Radius.CARD)
+              .backgroundColor($r('sys.color.comp_background_primary'))
+              .border({ width: 0.6, color: $r('sys.color.comp_divider') })
               .alignItems(VerticalAlign.Center)
+            } else {
+              Row({ space: Spacing.SM }) {
+                Text(tr('系统镜像与 Google 组件（按需下载 · 可保留或删除）', 'System Image & Google Services (On-demand)', this.appLang))
+                  .fontSize(FontSize.BODY_MD)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor($r('sys.color.font_secondary'))
+                  .layoutWeight(1)
+                Row({ space: Spacing.XS }) {
+                  Text(tr('保留安装包', 'Keep Package', this.appLang))
+                    .fontSize(FontSize.MICRO)
+                    .fontColor($r('sys.color.font_secondary'))
+                  Toggle({ type: ToggleType.Switch, isOn: this.keepArchiveAfterExtract })
+                    .selectedColor($r('sys.color.brand'))
+                    .width(36)
+                    .height(20)
+                    .onChange((isOn: boolean) => {
+                      this.keepArchiveAfterExtract = isOn;
+                    })
+                }
+                .alignItems(VerticalAlign.Center)
+              }
+              .width('100%')
+              .alignItems(VerticalAlign.Center)
+
+              ImageDownloadCard({
+                title: tr('Android 14 标准版（默认推荐）', 'Android 14 Standard (Recommended)', this.appLang),
+                desc: tr('纯净轻量 64 位系统，原生硬件图形加速，内存占用更低、启动更快', 'Clean lightweight 64-bit system with native hardware graphics acceleration, lower memory footprint and faster boot', this.appLang),
+                archTag: tr('64 位', '64-bit', this.appLang),
+                supports32Bit: false,
+                gmsTag: tr('纯净版', 'Clean', this.appLang),
+                estSizeLabel: tr('约 643 MB', '~643 MB', this.appLang),
+                selected: this.baseImageId === 'redroid14',
+                installed: this.statusRedroid.installed,
+                canDeleteInstalled: this.statusRedroid.canDeleteInstalled,
+                installedMb: this.statusRedroid.installedMb,
+                hasArchive: this.statusRedroid.hasArchive,
+                archiveMb: this.statusRedroid.archiveMb,
+                isDownloading: this.activeDownloadId === 'redroid14',
+                isAnyDownloading: this.activeDownloadId.length > 0,
+                downloadPercent: this.downloadPercent,
+                downloadDetail: this.downloadDetail,
+                downloadReceivedMb: this.downloadReceivedMb,
+                downloadTotalMb: this.downloadTotalMb,
+                onSelect: () => { this.animateSelection(() => { this.baseImageId = 'redroid14'; }); },
+                onDownload: () => { this.startImageDownload('redroid14'); },
+                onCancel: () => { this.cancelImageDownload(); },
+                onDeleteArchive: () => { this.handleDeleteArchive('redroid14'); },
+                onDeleteInstalled: () => { this.handleDeleteInstalled('redroid14'); },
+              })
+
+              ImageDownloadCard({
+                title: tr('Android 14 兼容版（支持 32/64 位应用）', 'Android 14 Compat (32/64-bit Apps)', this.appLang),
+                desc: tr('完整兼容 32 位与 64 位应用及游戏，支持配合加速引擎提升老游戏运行流畅度', 'Full compatibility for 32-bit and 64-bit apps and games, with accelerator support for smoother legacy game performance', this.appLang),
+                archTag: tr('32/64 位', '32/64-bit', this.appLang),
+                supports32Bit: true,
+                gmsTag: tr('全兼容', 'Full Compat', this.appLang),
+                estSizeLabel: tr('约 763 MB', '~763 MB', this.appLang),
+                selected: this.baseImageId === 'redroid14_3264',
+                installed: this.statusRedroid3264.installed,
+                canDeleteInstalled: this.statusRedroid3264.canDeleteInstalled,
+                installedMb: this.statusRedroid3264.installedMb,
+                hasArchive: this.statusRedroid3264.hasArchive,
+                archiveMb: this.statusRedroid3264.archiveMb,
+                isDownloading: this.activeDownloadId === 'redroid14_3264',
+                isAnyDownloading: this.activeDownloadId.length > 0,
+                downloadPercent: this.downloadPercent,
+                downloadDetail: this.downloadDetail,
+                downloadReceivedMb: this.downloadReceivedMb,
+                downloadTotalMb: this.downloadTotalMb,
+                onSelect: () => { this.animateSelection(() => { this.baseImageId = 'redroid14_3264'; }); },
+                onDownload: () => { this.startImageDownload('redroid14_3264'); },
+                onCancel: () => { this.cancelImageDownload(); },
+                onDeleteArchive: () => { this.handleDeleteArchive('redroid14_3264'); },
+                onDeleteInstalled: () => { this.handleDeleteInstalled('redroid14_3264'); },
+              })
             }
-            .width('100%')
-            .alignItems(VerticalAlign.Center)
-
-            ImageDownloadCard({
-              title: tr('Android 14 标准版（默认推荐）', 'Android 14 Standard (Recommended)', this.appLang),
-              desc: tr('纯净轻量 64 位系统，原生硬件图形加速，内存占用更低、启动更快', 'Clean lightweight 64-bit system with native hardware graphics acceleration, lower memory footprint and faster boot', this.appLang),
-              archTag: tr('64 位', '64-bit', this.appLang),
-              supports32Bit: false,
-              gmsTag: tr('纯净版', 'Clean', this.appLang),
-              estSizeLabel: tr('约 643 MB', '~643 MB', this.appLang),
-              selected: this.baseImageId === 'redroid14',
-              installed: this.statusRedroid.installed,
-              canDeleteInstalled: this.statusRedroid.canDeleteInstalled,
-              installedMb: this.statusRedroid.installedMb,
-              hasArchive: this.statusRedroid.hasArchive,
-              archiveMb: this.statusRedroid.archiveMb,
-              isDownloading: this.activeDownloadId === 'redroid14',
-              isAnyDownloading: this.activeDownloadId.length > 0,
-              downloadPercent: this.downloadPercent,
-              downloadDetail: this.downloadDetail,
-              downloadReceivedMb: this.downloadReceivedMb,
-              downloadTotalMb: this.downloadTotalMb,
-              onSelect: () => { this.animateSelection(() => { this.baseImageId = 'redroid14'; }); },
-              onDownload: () => { this.startImageDownload('redroid14'); },
-              onCancel: () => { this.cancelImageDownload(); },
-              onDeleteArchive: () => { this.handleDeleteArchive('redroid14'); },
-              onDeleteInstalled: () => { this.handleDeleteInstalled('redroid14'); },
-            })
-
-            ImageDownloadCard({
-              title: tr('Android 14 兼容版（支持 32/64 位应用）', 'Android 14 Compat (32/64-bit Apps)', this.appLang),
-              desc: tr('完整兼容 32 位与 64 位应用及游戏，支持配合加速引擎提升老游戏运行流畅度', 'Full compatibility for 32-bit and 64-bit apps and games, with accelerator support for smoother legacy game performance', this.appLang),
-              archTag: tr('32/64 位', '32/64-bit', this.appLang),
-              supports32Bit: true,
-              gmsTag: tr('全兼容', 'Full Compat', this.appLang),
-              estSizeLabel: tr('约 763 MB', '~763 MB', this.appLang),
-              selected: this.baseImageId === 'redroid14_3264',
-              installed: this.statusRedroid3264.installed,
-              canDeleteInstalled: this.statusRedroid3264.canDeleteInstalled,
-              installedMb: this.statusRedroid3264.installedMb,
-              hasArchive: this.statusRedroid3264.hasArchive,
-              archiveMb: this.statusRedroid3264.archiveMb,
-              isDownloading: this.activeDownloadId === 'redroid14_3264',
-              isAnyDownloading: this.activeDownloadId.length > 0,
-              downloadPercent: this.downloadPercent,
-              downloadDetail: this.downloadDetail,
-              downloadReceivedMb: this.downloadReceivedMb,
-              downloadTotalMb: this.downloadTotalMb,
-              onSelect: () => { this.animateSelection(() => { this.baseImageId = 'redroid14_3264'; }); },
-              onDownload: () => { this.startImageDownload('redroid14_3264'); },
-              onCancel: () => { this.cancelImageDownload(); },
-              onDeleteArchive: () => { this.handleDeleteArchive('redroid14_3264'); },
-              onDeleteInstalled: () => { this.handleDeleteInstalled('redroid14_3264'); },
-            })
 
             Text(tr('Google 服务扩展包（默认关闭 · 可按需启用）', 'Google Services Add-on (Off by Default)', this.appLang))
               .fontSize(FontSize.CAPTION)
@@ -1011,11 +1171,17 @@ export struct CreateInstanceSheet {
                 .fontSize(FontSize.BODY_MD)
                 .fontColor($r('sys.color.font_secondary'))
                 .width(this.appLang === 'en' ? 88 : 64)
-              Text(tr(
-                '默认以「传统模式」创建，如需切换为「融合模式」（全局限 1 台）请在应用设置中绑定',
-                'Created in Classic Mode by default. Assign Fusion Mode (max 1 device) in App Settings.',
-                this.appLang
-              ))
+              Text(supportsFreeformAppWindow()
+                ? tr(
+                    '默认以「传统模拟器（独立窗口）」创建，如需切换为「应用融合（自由窗口）」（全局限 1 台）请在应用设置中绑定',
+                    'Created in Classic Emulator (Standalone) mode by default. Assign App Fusion (max 1 device) in App Settings.',
+                    this.appLang
+                  )
+                : tr(
+                    '手机模式当前固定以「传统模拟器（独立窗口）」运行，自由窗口与融合模式将在后续版本开放',
+                    'Phone Mode runs in Traditional Emulator (Standalone Window) mode only; Freeform window mode is coming soon.',
+                    this.appLang
+                  ))
                 .fontSize(FontSize.MICRO)
                 .fontColor($r('sys.color.font_tertiary'))
                 .layoutWeight(1)
@@ -1083,97 +1249,17 @@ export struct CreateInstanceSheet {
         .padding({
           left: this.compactLayout ? Spacing.LG : Spacing.XXL,
           right: this.compactLayout ? Spacing.LG : Spacing.XXL,
-          top: Spacing.SM,
-          bottom: Spacing.LG
+          top: Spacing.MD,
+          bottom: Spacing.XXL
         })
       }
       .width('100%')
       .layoutWeight(1)
+      .clip(true)
       .align(Alignment.TopStart)
       .scrollBar(BarState.Auto)
       .scrollBarWidth(3)
       .scrollBarColor($r('sys.color.comp_divider'))
-
-      Divider().color($r('sys.color.comp_divider')).opacity(0.4)
-
-      Row({ space: Spacing.MD }) {
-        if (!this.compactLayout) {
-          Text(tr(
-            `将创建 ${this.count} 台独立 Android 14 设备`,
-            this.count === 1
-              ? 'Will create 1 isolated Android 14 device'
-              : `Will create ${this.count} isolated Android 14 devices`,
-            this.appLang
-          ))
-            .fontSize(FontSize.CAPTION)
-            .fontColor($r('sys.color.font_tertiary'))
-        }
-        Blank()
-        Button(tr('取消', 'Cancel', this.appLang), { type: ButtonType.Capsule })
-          .height(ControlSize.BTN_MD)
-          .padding({ left: Spacing.XL, right: Spacing.XL })
-          .fontSize(FontSize.BODY_LG)
-          .fontColor($r('sys.color.font_primary'))
-          .backgroundColor($r('sys.color.comp_background_tertiary'))
-          .hoverEffect(HoverEffect.Highlight)
-          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-          .onClick(() => {
-            if (this.activeDownloadId.length > 0) {
-              this.cancelImageDownload();
-            }
-            this.onCancel();
-          })
-
-        Button(tr('立即创建', 'Create Now', this.appLang), { type: ButtonType.Capsule })
-          .height(ControlSize.BTN_MD)
-          .padding({ left: Spacing.XXL, right: Spacing.XXL })
-          .fontSize(FontSize.BODY_LG)
-          .fontWeight(FontWeight.Medium)
-          .fontColor($r('sys.color.font_on_primary'))
-          .backgroundColor($r('sys.color.brand'))
-          .enabled(this.activeDownloadId.length === 0)
-          .opacity(this.activeDownloadId.length === 0 ? 1.0 : 0.45)
-          .hoverEffect(HoverEffect.Highlight)
-          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-          .onClick(() => {
-            const selectedImg: ImageItemStatus = this.getStatusForItem(this.baseImageId);
-            if (!selectedImg.installed) {
-              this.onToast(selectedImg.hasArchive
-                ? tr('所选系统镜像尚未解压，请先点击卡片上的「解压本地安装包」', 'Selected image is not extracted yet. Tap "Extract Local Package" on the card first', this.appLang)
-                : tr('所选系统镜像尚未下载，请先点击卡片上的「下载并安装」', 'Selected image is not downloaded yet. Tap "Download & Install" on the card first', this.appLang));
-              return;
-            }
-            if (this.gmsMode === 'full' && !this.statusGmsFull.installed) {
-              this.onToast(tr('请先点击上方「下载并安装」准备完整 Google 服务扩展包，或切换为不启用', 'Tap "Download & Install" above to prepare Full GMS, or switch to None', this.appLang));
-              return;
-            }
-            if (this.gmsMode === 'microg' && !this.statusMicrog.installed) {
-              this.onToast(tr('请先点击上方「下载并安装」准备轻量 microG 扩展包，或切换为不启用', 'Tap "Download & Install" above to prepare microG, or switch to None', this.appLang));
-              return;
-            }
-            this.onConfirm({
-              deviceType: this.deviceType,
-              androidVersion: 'Android 14',
-              baseImageId: this.baseImageId,
-              gmsMode: this.gmsMode,
-              count: this.count,
-              scenario: this.scenario,
-              compactDisk: false,
-              namePrefix: this.namePrefix,
-              gpuMode: this.gpuMode,
-              refreshRate: this.refreshRate,
-              runMode: this.runMode,
-              diskLimitGb: this.diskLimitGb,
-            });
-          })
-      }
-      .width('100%')
-      .padding({
-        left: this.compactLayout ? Spacing.LG : Spacing.XXL,
-        right: this.compactLayout ? Spacing.LG : Spacing.XXL,
-        top: Spacing.MD,
-        bottom: Spacing.LG
-      })
     }
     .width('100%')
     .height('100%')

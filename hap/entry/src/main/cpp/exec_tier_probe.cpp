@@ -56,8 +56,13 @@ void ProbeSigHandler(int sig) {
 
 bool ProbeNativeTier1(std::string& detailOut) {
 #if defined(SVBOX_PHONE_TARGET) && SVBOX_PHONE_TARGET
+#if !(defined(SVBOX_PHONE_LOCAL_WCM_TEST) && SVBOX_PHONE_LOCAL_WCM_TEST)
     detailOut = "Phone HAP build target (WCM Tier 1 disabled by build policy)";
     return false;
+#else
+    // Local 2in1 A/B test build: preserve Phone HAP build target marker while probing optional WCM ACL.
+    detailOut = "Phone HAP build target (local WCM A/B probe)";
+#endif
 #endif
 #if defined(SVBOX_ZERO_WCM_TEST) && SVBOX_ZERO_WCM_TEST
     detailOut = "Zero-WCM test build (PR_HM_JIT disabled, matching phone normal_hap)";
@@ -362,7 +367,12 @@ std::string g_executionMode = "native";
 } // namespace
 
 std::string NormalizeExecutionMode(const std::string& mode) {
-    // Backward-compat migration of legacy saved config values into canonical 2-mode model
+    if (mode == "native_wcm" || mode == "wcm" || mode == "tier1_native") {
+        return "native_wcm";
+    }
+    if (mode == "no_accel" || mode == "interpreter" || mode == "no_jit") {
+        return "no_accel";
+    }
     if (mode == "hybrid_jit" || mode == "hybrid" ||
         mode == "tier2_wasm_jit" || mode == "tier2" ||
         mode == "tier2_wasm_nocache" || mode == "tier2_nocache") {
@@ -410,27 +420,36 @@ TierInfo DetectExecutionTier(bool probeFortIfUnused) {
     out.requestedMode = reqMode;
     out.phoneTargetBuild = t1.phoneTargetBuild;
     out.tier1HwAvailable = t1.tier1Ok || t1s.available;
+    out.wcmAvailable = t1.tier1Ok;
     out.fortAvailable = fortOk;
     out.wasmCacheEnabled = true;
 
-    if (t1.tier1Ok) {
+    const bool useNativeWcm = t1.tier1Ok && (!t1.phoneTargetBuild || reqMode == "native_wcm");
+    if (useNativeWcm) {
         out.tier = ExecutionTier::kTier1Native;
         out.id = "tier1_native";
-        out.label = "原生运行 (1.0x)";
+        out.label = t1.phoneTargetBuild ? "原生直通 (WCM 测试)" : "原生直通";
         out.detail = t1.tier1Detail;
+    } else if (reqMode == "no_accel" && t1s.available) {
+        out.tier = ExecutionTier::kTier1SignedHsp;
+        out.id = "no_accel";
+        out.hybridJitActive = false;
+        out.hybridInterpreterOnly = true;
+        out.label = "无加速模式（纯解释）";
+        out.detail = t1s.detail + " + 进程内纯解释器（关闭 FORT 加速，用于 JIT 前后对比）";
     } else if (reqMode == "hybrid_jit" && fortOk && t1s.available) {
         out.tier = ExecutionTier::kTier1SignedHsp;
         out.id = "hybrid_jit";
         out.hybridJitActive = true;
-        out.label = "混合 JIT (FORT)";
+        out.label = "FORT 混合加速";
         out.detail = t1s.detail + " + Tiered Hybrid Linker + Pre-Signed Superblocks + FORT OH_JSVM Wasm JIT";
     } else {
         out.tier = ExecutionTier::kTier1SignedHsp;
         out.id = "tier1s_signed_hsp";
         out.shieldLocked = (reqMode == "hybrid_jit" && !fortOk);
-        out.label = out.shieldLocked ? "原生运行 · 坚盾无JIT" : "原生运行 (1.0x 无JIT)";
+        out.label = out.shieldLocked ? "原生安全运行 · 坚盾无加速" : "原生安全运行";
         out.detail = out.shieldLocked
-                         ? ("[坚盾守护/无FORT，已锁定原生无JIT: " + fortReason + "] " + t1s.detail)
+                         ? ("[坚盾守护/无FORT权限，已回退原生安全运行: " + fortReason + "] " + t1s.detail)
                          : t1s.detail;
     }
     return out;

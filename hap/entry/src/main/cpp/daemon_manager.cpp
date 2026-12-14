@@ -2,6 +2,7 @@
 #include "daemon_manager.h"
 #include "android_runtime.h"
 #include "exec_tier_probe.h"
+#include "userspace_exec.h"
 #include "ohos_bridge/audio_bridge.h"
 #include "ohos_bridge/gpu_bridge.h"
 #include "ohos_bridge/input_bridge.h"
@@ -473,6 +474,22 @@ int OnDaemonRemoteRequest(uint32_t code, const OHIPCParcel* data, OHIPCParcel* r
             return 0;
         }
         case kCmdStart: {
+            char vaConflict[256] = {};
+            if (ReserveSvboxExecVaWindows(vaConflict, sizeof(vaConflict)) != 0) {
+                OH_LOG_ERROR(LOG_APP,
+                             "Daemon[%{public}s] pid=%{public}d VA window collision: %{public}s — requesting clean respawn",
+                             ReadStartConfigFromParcel(data).instanceId.c_str(),
+                             static_cast<int>(getpid()),
+                             vaConflict[0] ? vaConflict : "<unknown>");
+                std::string errMsg = std::string("ERR_VA_COLLISION:") + (vaConflict[0] ? vaConflict : "0x3f");
+                if (reply) OH_IPCParcel_WriteString(reply, errMsg.c_str());
+                {
+                    std::lock_guard<std::mutex> lk(g_childLifeMu);
+                    g_childExitRequested = true;
+                }
+                g_childLifeCv.notify_all();
+                return 0;
+            }
             svbox_daemon::StartConfig cfg = ReadStartConfigFromParcel(data);
             g_childInstanceId = cfg.instanceId;
             SchedQos::StartCoreTopologyProbeAsync();
@@ -796,6 +813,8 @@ struct DaemonEntry {
     OHIPCRemoteProxy* proxy = nullptr;
     pid_t childPid = 0;
     std::atomic<bool> alive{true};
+    std::atomic<bool> autoHealing{false};
+    svbox_daemon::StartConfig startCfg;
     std::atomic<int> fastInFd{-1};
     std::string fastInPath;
 
@@ -936,6 +955,11 @@ std::string SurfaceKey(const std::string& instanceId, int32_t slot) {
 std::mutex g_mgrMu;
 std::unordered_map<std::string, std::shared_ptr<DaemonEntry>> g_daemons;
 std::unordered_map<std::string, ActiveSurface> g_surfaces;
+struct AutoHealState {
+    int count = 0;
+    std::chrono::steady_clock::time_point lastTs{};
+};
+std::unordered_map<std::string, AutoHealState> g_autoHeal;
 std::string g_defaultInstanceId = "inst_0";
 
 // Serialized spawn handshake for OH_Ability_CreateNativeChildProcess
@@ -997,7 +1021,12 @@ extern "C" {
 
 __attribute__((visibility("default")))
 OHIPCRemoteStub* NativeChildProcess_OnConnect() {
-    OH_LOG_WARN(LOG_APP, "NativeChildProcess_OnConnect pid=%{public}d", static_cast<int>(getpid()));
+    char vaConflict[256] = {};
+    int vaRc = ReserveSvboxExecVaWindows(vaConflict, sizeof(vaConflict));
+    OH_LOG_WARN(LOG_APP, "NativeChildProcess_OnConnect pid=%{public}d vaReserve=%{public}s%{public}s",
+                static_cast<int>(getpid()),
+                vaRc == 0 ? "OK" : "COLLISION:",
+                vaRc == 0 ? "" : vaConflict);
     return OH_IPCRemoteStub_Create("svbox.daemon.v1", OnDaemonRemoteRequest, nullptr, nullptr);
 }
 
@@ -1049,33 +1078,40 @@ std::string DaemonManager::StartInstance(const StartConfig& cfg) {
     svbox_phone::SetExecutionMode(cfg.executionMode.empty() ? "native" : cfg.executionMode);
 
     // Spawn a dedicated headless NativeChildProcess (PC / Tablet Tier 1).
-    OHIPCRemoteProxy* proxy = nullptr;
+    // Retry transparently if appspawn ASLR placed a protected kernel/device VMA
+    // ([vdso]/[shmm]/[kshare]//dev/*) inside svbox's fixed 0x3f_0000_0000 window.
     int spawnErr = -1;
-    {
-        std::lock_guard<std::mutex> serLk(g_spawnSerializeMu);
+    for (int vaAttempt = 0; vaAttempt < 4; ++vaAttempt) {
+        OHIPCRemoteProxy* proxy = nullptr;
+        spawnErr = -1;
         {
-            std::lock_guard<std::mutex> cbLk(g_spawnCbMu);
-            g_spawnDone = false;
-            g_spawnErr = -1;
-            g_spawnProxy = nullptr;
-        }
-        int initRc = OH_Ability_CreateNativeChildProcess("libentry.so", OnNativeChildProcessStartedCB);
-        if (initRc == 0) {
-            std::unique_lock<std::mutex> cbLk(g_spawnCbMu);
-            if (g_spawnCbCv.wait_for(cbLk, std::chrono::seconds(8), []() { return g_spawnDone; })) {
-                spawnErr = g_spawnErr;
-                proxy = g_spawnProxy;
+            std::lock_guard<std::mutex> serLk(g_spawnSerializeMu);
+            {
+                std::lock_guard<std::mutex> cbLk(g_spawnCbMu);
+                g_spawnDone = false;
+                g_spawnErr = -1;
+                g_spawnProxy = nullptr;
             }
-        } else {
-            spawnErr = initRc;
+            int initRc = OH_Ability_CreateNativeChildProcess("libentry.so", OnNativeChildProcessStartedCB);
+            if (initRc == 0) {
+                std::unique_lock<std::mutex> cbLk(g_spawnCbMu);
+                if (g_spawnCbCv.wait_for(cbLk, std::chrono::seconds(8), []() { return g_spawnDone; })) {
+                    spawnErr = g_spawnErr;
+                    proxy = g_spawnProxy;
+                }
+            } else {
+                spawnErr = initRc;
+            }
         }
-    }
 
-    auto entry = std::make_shared<DaemonEntry>();
-    entry->instanceId = id;
+        if (spawnErr != 0 || proxy == nullptr) {
+            break;
+        }
 
-    if (spawnErr == 0 && proxy != nullptr) {
+        auto entry = std::make_shared<DaemonEntry>();
+        entry->instanceId = id;
         entry->isLocal = false;
+        entry->startCfg = cfg;
         entry->proxy = proxy;
         entry->StartWorker();
 
@@ -1099,6 +1135,15 @@ std::string DaemonManager::StartInstance(const StartConfig& cfg) {
         OH_IPCParcel_Destroy(req);
         OH_IPCParcel_Destroy(rep);
 
+        if (res.rfind("ERR_VA_COLLISION:", 0) == 0 && vaAttempt < 3) {
+            OH_LOG_WARN(LOG_APP,
+                        "Daemon[%{public}s] pid=%{public}d hit VA collision (%{public}s); respawning fresh child (%{public}d/3)",
+                        id.c_str(), static_cast<int>(entry->childPid), res.c_str(), vaAttempt + 1);
+            entry->alive.store(false);
+            entry->StopWorkerAndDestroy();
+            continue;
+        }
+
         entry->ConnectFastInput(MakeFastInputSockPath(cfg.sandboxTempDir, id));
         {
             std::lock_guard<std::mutex> lk(g_mgrMu);
@@ -1110,6 +1155,9 @@ std::string DaemonManager::StartInstance(const StartConfig& cfg) {
                     id.c_str(), static_cast<int>(entry->childPid), res.c_str());
         return res;
     }
+
+    auto entry = std::make_shared<DaemonEntry>();
+    entry->instanceId = id;
 
     // Fallback to in-process single-container mode (Phone / Foldable where NativeChildProcess returns 801)
     OH_LOG_WARN(LOG_APP, "NativeChildProcess unavailable (err=%{public}d), falling back to local runtime for %{public}s",
@@ -1194,6 +1242,52 @@ std::string DaemonManager::GetStatusJson(const std::string& instanceId, bool syn
     }
     OH_IPCParcel_Destroy(req);
     OH_IPCParcel_Destroy(rep);
+    if (out.find("ERR_UEXEC_RESPAWN:") != std::string::npos) {
+        bool allowHeal = false;
+        int attemptNum = 0;
+        {
+            std::lock_guard<std::mutex> lk(g_mgrMu);
+            auto& hs = g_autoHeal[d->instanceId];
+            auto now = std::chrono::steady_clock::now();
+            if (hs.count > 0 &&
+                std::chrono::duration_cast<std::chrono::seconds>(now - hs.lastTs).count() > 60) {
+                hs.count = 0;
+            }
+            if (hs.count < 2) {
+                if (!d->autoHealing.exchange(true)) {
+                    hs.count++;
+                    hs.lastTs = now;
+                    allowHeal = true;
+                    attemptNum = hs.count;
+                } else {
+                    // Already healing in background thread
+                    return std::string("{\"instanceId\":\"") + JsonEscape(d->instanceId) +
+                           "\",\"running\":true,\"wmAgentReady\":false,\"status\":\"正在自动恢复系统核心...\"}";
+                }
+            }
+        }
+        if (allowHeal) {
+            std::string healId = d->instanceId;
+            svbox_daemon::StartConfig healCfg = d->startCfg;
+            OH_LOG_WARN(LOG_APP,
+                        "Daemon[%{public}s] pid=%{public}d hit uexec boot exit; auto-healing with fresh child (%{public}d/2)",
+                        healId.c_str(), static_cast<int>(d->childPid), attemptNum);
+            std::thread([healId, healCfg]() {
+                DaemonManager::Instance().StopInstance(healId);
+                DaemonManager::Instance().StartInstance(healCfg);
+            }).detach();
+            return std::string("{\"instanceId\":\"") + JsonEscape(d->instanceId) +
+                   "\",\"running\":true,\"wmAgentReady\":false,\"status\":\"正在自动恢复系统核心...\"}";
+        }
+        // Budget exhausted — surface normal user-facing error
+        size_t pos = out.find("ERR_UEXEC_RESPAWN:");
+        if (pos != std::string::npos) {
+            size_t endQ = out.find('"', pos);
+            if (endQ != std::string::npos) {
+                out.replace(pos, endQ - pos, "Zygote64 启动异常退出，请点击重启设备");
+            }
+        }
+    }
     return out;
 }
 

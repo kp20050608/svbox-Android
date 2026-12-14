@@ -122,8 +122,9 @@ def build_pack_info(pkgs: list[tuple[str, str]]) -> dict:
     }
 
 
-def audit_packages(hap_path: str, hsp_path: str, with_fort: bool = False) -> None:
-    print(f"\n==> Auditing phoneLocal {'+FORT' if with_fort else '0-ACL'} 2in1 packages...")
+def audit_packages(hap_path: str, hsp_path: str, with_fort: bool = False, with_wcm: bool = False) -> None:
+    tag = "+FORT+WCM(local-AB)" if (with_fort and with_wcm) else ("+WCM(local-AB)" if with_wcm else ("+FORT" if with_fort else "0-ACL"))
+    print(f"\n==> Auditing phoneLocal {tag} 2in1 packages...")
     with zipfile.ZipFile(hap_path, "r") as zf:
         names = zf.namelist()
         assert not [n for n in names if "hnp" in n.lower()], "Unexpected HNP in entry HAP"
@@ -136,6 +137,9 @@ def audit_packages(hap_path: str, hsp_path: str, with_fort: bool = False) -> Non
         if with_fort:
             forbidden.discard("ohos.permission.kernel.ALLOW_EXECUTABLE_FORT_MEMORY")
             assert "ohos.permission.kernel.ALLOW_EXECUTABLE_FORT_MEMORY" in perms, "Missing FORT perm"
+        if with_wcm:
+            forbidden.discard("ohos.permission.kernel.ALLOW_WRITABLE_CODE_MEMORY")
+            assert "ohos.permission.kernel.ALLOW_WRITABLE_CODE_MEMORY" in perms, "Missing WCM perm"
         leaked = sorted(set(perms) & forbidden)
         assert not leaked, f"Sensitive perms leaked: {leaked}"
         exts = [e.get("type") for e in mod.get("extensionAbilities", [])]
@@ -147,7 +151,7 @@ def audit_packages(hap_path: str, hsp_path: str, with_fort: bool = False) -> Non
         print(
             f"    [PASS] entry-phoneLocal.hap: bundle={app['bundleName']} "
             f"deviceTypes={mod['deviceTypes']} perms={perms} "
-            f"{'FORT=YES(0-WCM)' if with_fort else 'ZERO_SENSITIVE_ACL=YES'} "
+            f"{tag} "
             f"size={os.path.getsize(hap_path):,}B"
         )
 
@@ -173,12 +177,15 @@ def main() -> None:
     ap.add_argument("--skip-build", action="store_true", help="Reuse already-built phoneLocal HAP/HSP")
     ap.add_argument("--skip-hsp", action="store_true", help="Skip rebuilding android14_core HSP when unchanged")
     ap.add_argument("--with-fort", action="store_true", help="Opt-in local FORT ACL test build (0-WCM + FORT)")
+    ap.add_argument("--with-wcm", action="store_true", help="Opt-in local 2in1 WCM A/B switcher build (adds WCM toggle for testing)")
     args = ap.parse_args()
 
     ver_name, ver_code = read_version()
     env = build_env()
     if args.with_fort:
         env["SVBOX_PHONE_ADD_FORT"] = "1"
+    if args.with_wcm:
+        env["SVBOX_PHONE_ADD_WCM"] = "1"
 
     if not args.skip_build:
         stale_dirs = [os.path.join(HAP_DIR, "entry", "build", "phoneLocal", "outputs")]
@@ -222,13 +229,14 @@ def main() -> None:
     if not os.path.isfile(built_hsp):
         raise FileNotFoundError(f"Missing built HSP: {built_hsp}")
 
-    audit_packages(built_hap, built_hsp, with_fort=args.with_fort)
+    audit_packages(built_hap, built_hsp, with_fort=args.with_fort, with_wcm=args.with_wcm)
 
-    os.makedirs(OUT_DIR, exist_ok=True)
-    suffix = "-fort" if args.with_fort else ""
-    out_hap = os.path.join(OUT_DIR, f"svbox-Android-phoneLocal{suffix}-entry-{ver_name}-{ver_code}-{args.build_mode}-unsigned.hap")
-    out_hsp = os.path.join(OUT_DIR, f"svbox-Android-phoneLocal{suffix}-android14-core-{ver_name}-{ver_code}-{args.build_mode}-unsigned.hsp")
-    out_app = os.path.join(OUT_DIR, f"svbox-Android-phoneLocal{suffix}-{ver_name}-{ver_code}-{args.build_mode}-unsigned.app")
+    local_out_dir = os.path.join(OUT_DIR, f"v{ver_name}", "local-2in1")
+    os.makedirs(local_out_dir, exist_ok=True)
+    suffix = ("-fort" if args.with_fort else "") + ("-wcm" if args.with_wcm else "")
+    out_hap = os.path.join(local_out_dir, f"svbox-Android-phoneLocal{suffix}-entry-{ver_name}-{ver_code}-{args.build_mode}-unsigned.hap")
+    out_hsp = os.path.join(local_out_dir, f"svbox-Android-phoneLocal{suffix}-android14-core-{ver_name}-{ver_code}-{args.build_mode}-unsigned.hsp")
+    out_app = os.path.join(local_out_dir, f"svbox-Android-phoneLocal{suffix}-{ver_name}-{ver_code}-{args.build_mode}-unsigned.app")
     shutil.copy2(built_hap, out_hap)
     shutil.copy2(built_hsp, out_hsp)
 

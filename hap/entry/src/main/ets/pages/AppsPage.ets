@@ -22,6 +22,8 @@ import {
   Radius,
   Spacing
 } from '../common/DesignTokens';
+import { supportsFreeformAppWindow } from '../common/DeviceProfile';
+import { getAppLang, tr } from '../common/I18n';
 
 const TAG: string = 'SvboxAppsPage';
 
@@ -37,6 +39,7 @@ struct AppsPage {
   @StorageLink('mainDecorRightAvoidVp') decorRightAvoidVp: number = 148;
   @StorageLink('androidApps') appList: AndroidAppItem[] = [];
   @StorageLink('refreshRate') refreshRate: number = 120;
+  @StorageLink('appLang') appLang: string = getAppLang();
 
   @State private wmAgentReady: boolean = false;
   @State private bootCompleted: boolean = false;
@@ -199,8 +202,12 @@ struct AppsPage {
       winH: nextH,
     });
     this.prefEpoch += 1;
-    const lbl: string = nextMode === 'adaptive' ? '自由窗口' : (nextMode === 'fixed_landscape' ? '固定横屏' : '固定竖屏');
-    this.showToast(`${app.label}：已设为${lbl}`);
+    const lbl: string = nextMode === 'adaptive'
+      ? tr('自由窗口', 'Adaptive Window', this.appLang)
+      : (nextMode === 'fixed_landscape'
+        ? tr('固定横屏', 'Fixed Landscape', this.appLang)
+        : tr('固定竖屏', 'Fixed Portrait', this.appLang));
+    this.showToast(tr(`${app.label}：已设为${lbl}`, `${app.label}: set to ${lbl}`, this.appLang));
   }
 
   private async toggleDesktopShortcut(app: AndroidAppItem): Promise<void> {
@@ -221,12 +228,25 @@ struct AppsPage {
   private async openAndroidAppWindow(app: AndroidAppItem): Promise<void> {
     if (!this.running || !this.wmAgentReady || !this.bootCompleted) {
       this.showToast(this.running
-        ? 'Android 正在启动中，请等待系统就绪后再打开应用'
-        : '请先启动 Android 设备后再打开应用');
+        ? tr('Android 正在启动中，请等待系统就绪后再打开应用', 'Android is booting; please wait until ready', this.appLang)
+        : tr('请先启动 Android 设备后再打开应用', 'Please start an Android device first', this.appLang));
       return;
     }
     try {
       const ctx: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      if (!supportsFreeformAppWindow()) {
+        const emuWant: Want = {
+          bundleName: getAppBundleName(),
+          abilityName: 'EmulatorWindowAbility',
+          parameters: {
+            'instanceId': 'inst_0',
+          },
+        };
+        await ctx.startAbility(emuWant);
+        const compArg: string = app.component.length > 0 ? ` ${app.component}` : '';
+        native.daemonWmRpcAsync('inst_0', `LAUNCH_APP 0 ${app.packageName}${compArg}`).catch(() => {});
+        return;
+      }
       const want: Want = {
         bundleName: getAppBundleName(),
         abilityName: 'AppWindowAbility',
@@ -240,7 +260,7 @@ struct AppsPage {
       await ctx.startAbility(want);
     } catch (err) {
       hilog.error(0x0000, TAG, 'openAndroidAppWindow failed: %{public}s', String(err));
-      this.showToast(`打开失败: ${String(err)}`);
+      this.showToast(tr('打开应用失败，请重试', 'Failed to open app, please retry', this.appLang));
     }
   }
 
@@ -252,7 +272,7 @@ struct AppsPage {
             SymbolGlyph($r('sys.symbol.chevron_left'))
               .fontSize(IconSize.SM)
               .fontColor([$r('sys.color.icon_primary')])
-            Text('设备管理')
+            Text(tr('设备管理', 'Devices', this.appLang))
               .fontSize(FontSize.BODY_MD)
               .fontColor($r('sys.color.font_primary'))
           }
@@ -270,13 +290,13 @@ struct AppsPage {
           SymbolGlyph($r('sys.symbol.square_grid_2x2'))
             .fontSize(IconSize.SM)
             .fontColor([$r('sys.color.icon_emphasize')])
-          Text('应用中心')
+          Text(tr('应用中心', 'Apps', this.appLang))
             .fontSize(FontSize.TITLE_SM)
             .fontWeight(FontWeight.Bold)
             .fontColor($r('sys.color.font_primary'))
         }
 
-        Text(`${this.appList.length} 个应用`)
+        Text(tr(`${this.appList.length} 个应用`, `${this.appList.length} Apps`, this.appLang))
           .fontSize(FontSize.MICRO)
           .fontColor($r('sys.color.font_secondary'))
           .padding({ left: Spacing.SM, right: Spacing.SM, top: Spacing.XS, bottom: Spacing.XS })
@@ -285,24 +305,26 @@ struct AppsPage {
 
         Blank()
 
-        Row({ space: Spacing.XS + 2 }) {
-          SymbolGlyph($r('sys.symbol.pin_fill'))
-            .fontSize(IconSize.XS)
-            .fontColor([$r('sys.color.icon_emphasize')])
-          Text(`桌面 ${this.pinnedIds.length}/10`)
-            .fontSize(FontSize.MICRO)
-            .fontColor($r('sys.color.font_emphasize'))
+        if (supportsFreeformAppWindow()) {
+          Row({ space: Spacing.XS + 2 }) {
+            SymbolGlyph($r('sys.symbol.pin_fill'))
+              .fontSize(IconSize.XS)
+              .fontColor([$r('sys.color.icon_emphasize')])
+            Text(tr(`桌面 ${this.pinnedIds.length}/10`, `Pinned ${this.pinnedIds.length}/10`, this.appLang))
+              .fontSize(FontSize.MICRO)
+              .fontColor($r('sys.color.font_emphasize'))
+          }
+          .padding({ left: Spacing.MD, right: Spacing.MD, top: Spacing.XS + 1, bottom: Spacing.XS + 1 })
+          .borderRadius(Radius.MD)
+          .backgroundColor($r('sys.color.comp_emphasize_tertiary'))
         }
-        .padding({ left: Spacing.MD, right: Spacing.MD, top: Spacing.XS + 1, bottom: Spacing.XS + 1 })
-        .borderRadius(Radius.MD)
-        .backgroundColor($r('sys.color.comp_emphasize_tertiary'))
 
         Button({ type: ButtonType.Capsule }) {
           Row({ space: Spacing.XS + 2 }) {
             SymbolGlyph($r('sys.symbol.arrow_clockwise'))
               .fontSize(IconSize.SM)
               .fontColor([$r('sys.color.icon_primary')])
-            Text('刷新')
+            Text(tr('刷新', 'Refresh', this.appLang))
               .fontSize(FontSize.CAPTION)
               .fontColor($r('sys.color.font_primary'))
           }
@@ -330,7 +352,7 @@ struct AppsPage {
             SymbolGlyph($r('sys.symbol.magnifyingglass'))
               .fontSize(IconSize.SM)
               .fontColor([$r('sys.color.icon_tertiary')])
-            TextInput({ placeholder: '搜索 Android 应用名称或包名...', text: this.searchQuery })
+            TextInput({ placeholder: tr('搜索 Android 应用名称或包名...', 'Search Android app or package...', this.appLang), text: this.searchQuery })
               .layoutWeight(1)
               .height(ControlSize.INPUT_H)
               .fontSize(FontSize.BODY_MD)
@@ -351,7 +373,7 @@ struct AppsPage {
           .alignItems(VerticalAlign.Center)
 
           Row({ space: Spacing.XS }) {
-            Button('全部', { type: ButtonType.Normal })
+            Button(tr('全部', 'All', this.appLang), { type: ButtonType.Normal })
               .height(28)
               .padding({ left: Spacing.MD, right: Spacing.MD })
               .borderRadius(14)
@@ -360,7 +382,7 @@ struct AppsPage {
               .backgroundColor(this.appFilter === 'all' ? $r('sys.color.brand') : Color.Transparent)
               .animation({ duration: Motion.DUR_MICRO, curve: Motion.STD_CURVE })
               .onClick(() => { this.appFilter = 'all'; })
-            Button('第三方', { type: ButtonType.Normal })
+            Button(tr('第三方', 'User', this.appLang), { type: ButtonType.Normal })
               .height(28)
               .padding({ left: Spacing.MD, right: Spacing.MD })
               .borderRadius(14)
@@ -369,7 +391,7 @@ struct AppsPage {
               .backgroundColor(this.appFilter === 'user' ? $r('sys.color.brand') : Color.Transparent)
               .animation({ duration: Motion.DUR_MICRO, curve: Motion.STD_CURVE })
               .onClick(() => { this.appFilter = 'user'; })
-            Button('系统', { type: ButtonType.Normal })
+            Button(tr('系统', 'System', this.appLang), { type: ButtonType.Normal })
               .height(28)
               .padding({ left: Spacing.MD, right: Spacing.MD })
               .borderRadius(14)
@@ -392,7 +414,9 @@ struct AppsPage {
               .width(ControlSize.BTN_MD)
               .height(ControlSize.BTN_MD)
               .color($r('sys.color.brand'))
-            Text(this.running ? 'Android 14 正在启动，应用列表即将就绪...' : '请先在设备管理中启动 Android 14')
+            Text(this.running
+              ? tr('Android 14 正在启动，应用列表即将就绪...', 'Starting Android 14, syncing apps shortly...', this.appLang)
+              : tr('请先在设备管理中启动 Android 14', 'Please start Android 14 from Devices first', this.appLang))
               .fontSize(FontSize.BODY_LG)
               .fontColor($r('sys.color.font_secondary'))
           }
@@ -401,7 +425,9 @@ struct AppsPage {
           .justifyContent(FlexAlign.Center)
         } else if (this.getFilteredApps().length === 0) {
           Column({ space: Spacing.SM }) {
-            Text(this.loadingApps ? '正在同步应用与图标...' : '暂无匹配应用')
+            Text(this.loadingApps
+              ? tr('正在同步应用与图标...', 'Syncing apps and icons...', this.appLang)
+              : tr('暂无匹配应用', 'No matching apps', this.appLang))
               .fontSize(FontSize.BODY_LG)
               .fontColor($r('sys.color.font_secondary'))
           }
@@ -452,54 +478,67 @@ struct AppsPage {
                       this.openAndroidAppWindow(app);
                     })
 
-                    Row({ space: Spacing.SM }) {
-                      Button({ type: ButtonType.Normal }) {
-                        Row({ space: Spacing.XS }) {
-                          SymbolGlyph($r('sys.symbol.screen_rotation'))
-                            .fontSize(IconSize.XS)
-                            .fontColor([$r('sys.color.icon_secondary')])
-                          Text(this.getEffectiveModeLabel(app))
-                            .fontSize(FontSize.BADGE)
-                            .fontColor($r('sys.color.font_secondary'))
+                    if (supportsFreeformAppWindow()) {
+                      Row({ space: Spacing.SM }) {
+                        Button({ type: ButtonType.Normal }) {
+                          Row({ space: Spacing.XS }) {
+                            SymbolGlyph($r('sys.symbol.screen_rotation'))
+                              .fontSize(IconSize.XS)
+                              .fontColor([$r('sys.color.icon_secondary')])
+                            Text(this.getEffectiveModeLabel(app))
+                              .fontSize(FontSize.BADGE)
+                              .fontColor($r('sys.color.font_secondary'))
+                          }
                         }
-                      }
-                      .height(ControlSize.BTN_XS)
-                      .padding({ left: Spacing.SM, right: Spacing.SM })
-                      .borderRadius(Radius.MD)
-                      .backgroundColor($r('sys.color.background_secondary'))
-                      .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
-                      .onClick(() => { this.cycleAppWindowPref(app); })
+                        .height(ControlSize.BTN_XS)
+                        .padding({ left: Spacing.SM, right: Spacing.SM })
+                        .borderRadius(Radius.MD)
+                        .backgroundColor($r('sys.color.background_secondary'))
+                        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
+                        .onClick(() => { this.cycleAppWindowPref(app); })
 
-                      Button({ type: ButtonType.Normal }) {
-                        Row({ space: Spacing.XS }) {
-                          SymbolGlyph(this.isAppPinned(app.packageName) ? $r('sys.symbol.pin_fill') : $r('sys.symbol.pin'))
-                            .fontSize(IconSize.XS)
-                            .fontColor([
-                              this.isAppPinned(app.packageName)
-                                ? $r('sys.color.confirm')
-                                : $r('sys.color.icon_emphasize')
-                            ])
-                          Text(this.isAppPinned(app.packageName) ? '已加桌' : '加桌')
-                            .fontSize(FontSize.BADGE)
-                            .fontColor(
-                              this.isAppPinned(app.packageName)
-                                ? $r('sys.color.confirm')
-                                : $r('sys.color.font_emphasize')
-                            )
+                        Button({ type: ButtonType.Normal }) {
+                          Row({ space: Spacing.XS }) {
+                            SymbolGlyph(this.isAppPinned(app.packageName) ? $r('sys.symbol.pin_fill') : $r('sys.symbol.pin'))
+                              .fontSize(IconSize.XS)
+                              .fontColor([
+                                this.isAppPinned(app.packageName)
+                                  ? $r('sys.color.confirm')
+                                  : $r('sys.color.icon_emphasize')
+                              ])
+                            Text(this.isAppPinned(app.packageName)
+                              ? tr('已加桌', 'Pinned', this.appLang)
+                              : tr('加桌', 'Pin', this.appLang))
+                              .fontSize(FontSize.BADGE)
+                              .fontColor(
+                                this.isAppPinned(app.packageName)
+                                  ? $r('sys.color.confirm')
+                                  : $r('sys.color.font_emphasize')
+                              )
+                          }
                         }
+                        .height(ControlSize.BTN_XS)
+                        .padding({ left: Spacing.SM, right: Spacing.SM })
+                        .borderRadius(Radius.MD)
+                        .backgroundColor(
+                          this.isAppPinned(app.packageName)
+                            ? '#1F64BB5C'
+                            : $r('sys.color.comp_emphasize_tertiary')
+                        )
+                        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
+                        .onClick(() => { this.toggleDesktopShortcut(app); })
                       }
-                      .height(ControlSize.BTN_XS)
-                      .padding({ left: Spacing.SM, right: Spacing.SM })
-                      .borderRadius(Radius.MD)
-                      .backgroundColor(
-                        this.isAppPinned(app.packageName)
-                          ? '#1F64BB5C'
-                          : $r('sys.color.comp_emphasize_tertiary')
-                      )
-                      .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
-                      .onClick(() => { this.toggleDesktopShortcut(app); })
+                      .justifyContent(FlexAlign.Center)
+                    } else {
+                      Button(tr('打开', 'Open', this.appLang), { type: ButtonType.Capsule })
+                        .height(ControlSize.BTN_XS)
+                        .padding({ left: Spacing.MD, right: Spacing.MD })
+                        .fontSize(FontSize.BADGE)
+                        .fontColor($r('sys.color.font_emphasize'))
+                        .backgroundColor($r('sys.color.comp_emphasize_tertiary'))
+                        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
+                        .onClick(() => { this.openAndroidAppWindow(app); })
                     }
-                    .justifyContent(FlexAlign.Center)
                   }
                   .width('100%')
                   .padding({ left: Spacing.MD, right: Spacing.MD, top: Spacing.LG, bottom: Spacing.MD })

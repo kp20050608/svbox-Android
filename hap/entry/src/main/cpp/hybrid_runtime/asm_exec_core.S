@@ -2588,3 +2588,27 @@ svbox_asm_op_count:
     ldr     x10, [x26, #8]
     cbz     w0, .Lasm_branch_x10
     b       .Lasm_slow_retarget
+
+.align 4
+.L_slow_ART_FAST_JNI:
+    FLUSH_LAYERA 0
+    ldr     w9, [x19, #160]         /* reg[20] (GC marking) */
+    cbnz    w9, .L_art_fast_jni_fallback
+    ldr     x10, [x19, #152]        /* reg[19] (ART Thread*) */
+    cbz     x10, .L_art_fast_jni_fallback
+    ldr     w9, [x10, #0]           /* Thread::state_and_flags (0 == kRunnable) */
+    cbnz    w9, .L_art_fast_jni_fallback
+    sub     x11, x20, x23
+    add     x0, x22, x11, lsr #2    /* stubPc */
+    mov     x1, x19                 /* uint64_t* reg */
+    bl      svbox_hr_asm_art_fast_jni
+    cbz     w0, .L_art_fast_jni_fallback
+    ldr     x10, [x19, #240]        /* reg[30] = caller LR */
+    b       .Lasm_branch_x10
+.L_art_fast_jni_fallback:
+    /* Execute original sub sp, sp, #imm and continue into full unmodified ART JNI stub */
+    ldr     x10, [x19, #248]
+    ldr     x11, [x20, #8]
+    sub     x10, x10, x11
+    str     x10, [x19, #248]
+    DISPATCH_NEXT

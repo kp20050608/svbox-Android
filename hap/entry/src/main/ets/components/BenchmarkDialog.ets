@@ -198,6 +198,8 @@ interface ExportReportRoot {
   hostDevice: ExportHostDevice;
   instanceConfig: ExportInstanceConfig;
   summary: ExportSummary;
+  fortTotalScore: number;
+  fortMetrics: BenchMetricItem[];
   metrics: BenchMetricItem[];
   hostBenchmarkRaw: HostBenchRaw;
   hostEnvAndFeatures: HostEnvPayload;
@@ -279,6 +281,113 @@ function makeInitialBenchMetrics(): BenchMetricItem[] {
       status: 'pending',
     },
   ];
+}
+
+function makeInitialFortMetrics(): BenchMetricItem[] {
+  return [
+    {
+      id: 'fort_int_alu',
+      titleZh: '整数密集计算 (4M)',
+      titleEn: 'Integer ALU (4M)',
+      valueText: '--',
+      hostCompareText: '',
+      ratioPct: -1,
+      detailZh: '第三方未签名 .so 整数循环算力（受 JIT 加速直接影响）',
+      detailEn: 'Unsigned .so integer loop compute (directly accelerated by JIT)',
+      score: 0,
+      status: 'pending',
+    },
+    {
+      id: 'fort_fp_mat',
+      titleZh: 'FP32 4×4 矩阵 (2M)',
+      titleEn: 'FP32 4x4 Matrix (2M)',
+      valueText: '--',
+      hostCompareText: '',
+      ratioPct: -1,
+      detailZh: '3D 渲染/物理引擎核心矩阵变换（受 JIT 加速显著影响）',
+      detailEn: '3D/physics FP32 4x4 matrix transform (heavily accelerated by JIT)',
+      score: 0,
+      status: 'pending',
+    },
+    {
+      id: 'fort_neon_f32',
+      titleZh: 'NEON FP32 向量计算',
+      titleEn: 'NEON FP32 Vector',
+      valueText: '--',
+      hostCompareText: '',
+      ratioPct: -1,
+      detailZh: 'SIMD 浮点矢量计算（受 FORT Wasm SIMD 显著影响）',
+      detailEn: 'SIMD float vector compute (accelerated by FORT Wasm SIMD)',
+      score: 0,
+      status: 'pending',
+    },
+    {
+      id: 'fort_neon_sad',
+      titleZh: 'NEON 音视频 SAD 算子',
+      titleEn: 'NEON Media SAD',
+      valueText: '--',
+      hostCompareText: '',
+      ratioPct: -1,
+      detailZh: '音视频编解码像素块匹配核心算子（FORT 加速差距悬殊）',
+      detailEn: 'Audio/video block SAD kernel (massive FORT acceleration gap)',
+      score: 0,
+      status: 'pending',
+    },
+    {
+      id: 'fort_mt4t',
+      titleZh: '4 核多线程并行 (4T)',
+      titleEn: '4-Thread Parallel (4T)',
+      valueText: '--',
+      hostCompareText: '',
+      ratioPct: -1,
+      detailZh: '游戏与多任务多线程未签名 .so 并行执行效率',
+      detailEn: 'Multi-threaded unsigned .so parallel compute scaling',
+      score: 0,
+      status: 'pending',
+    },
+    {
+      id: 'fort_blr',
+      titleZh: '虚函数表间接调用 (BLR)',
+      titleEn: 'Virtual Table BLR (1M)',
+      valueText: '--',
+      hostCompareText: '',
+      ratioPct: -1,
+      detailZh: 'C++/C# 虚函数与回调密集派发性能',
+      detailEn: 'C++/C# virtual dispatch & callback throughput',
+      score: 0,
+      status: 'pending',
+    },
+    {
+      id: 'fort_art_java',
+      titleZh: 'ART Java 热点计算 (20M)',
+      titleEn: 'ART Java Compute (20M)',
+      valueText: '--',
+      hostCompareText: '',
+      ratioPct: -1,
+      detailZh: 'Android Java/Kotlin 热点循环执行性能',
+      detailEn: 'Android Java/Kotlin hot loop execution speed',
+      score: 0,
+      status: 'pending',
+    },
+    {
+      id: 'fort_jni',
+      titleZh: 'JNI 跨层桥接 (200K)',
+      titleEn: 'JNI Bridge (200K)',
+      valueText: '--',
+      hostCompareText: '',
+      ratioPct: -1,
+      detailZh: 'Java 到未签名原生 .so 跨边界高频调用吞吐',
+      detailEn: 'High-frequency Java-to-native .so JNI round-trip throughput',
+      score: 0,
+      status: 'pending',
+    },
+  ];
+}
+
+function scoreFromLatencyMs(ms: number, refMs: number, maxScore: number): number {
+  if (ms <= 0 || !Number.isFinite(ms)) return 0;
+  const ratio: number = refMs / ms;
+  return clampScore(Math.min(1.0, ratio) * maxScore, maxScore);
 }
 
 function makeEmptyGuestFeatures(): GuestFeatureInfo {
@@ -406,6 +515,12 @@ export struct BenchmarkSheet {
 
   // Raw data for export & UI
   @State private metrics: BenchMetricItem[] = makeInitialBenchMetrics();
+  @State private fortMetrics: BenchMetricItem[] = makeInitialFortMetrics();
+  @State private fortTotalScore: number = 0;
+  @State private fortSectionExpanded: boolean = false;
+  @State private fortBenchStatus: string = 'pending'; // 'pending' | 'running' | 'done' | 'error'
+  @State private fortPrecompiling: boolean = false;
+  @State private fortPrecompiled: boolean = false;
   @State private hostBench: HostBenchRaw = {};
   @State private hostEnv: HostEnvPayload = {};
   @State private envProbes: EnvProbeEntry[] = [];
@@ -579,6 +694,268 @@ export struct BenchmarkSheet {
     this.metrics = next;
   }
 
+  private updateFortMetric(
+    id: string,
+    status: string,
+    valueText?: string,
+    score?: number,
+    hostCompareText?: string,
+    ratioPct?: number
+  ): void {
+    const next: BenchMetricItem[] = [];
+    for (let i: number = 0; i < this.fortMetrics.length; i++) {
+      const m: BenchMetricItem = this.fortMetrics[i];
+      if (m.id === id) {
+        next.push({
+          id: m.id,
+          titleZh: m.titleZh,
+          titleEn: m.titleEn,
+          valueText: valueText !== undefined ? valueText : m.valueText,
+          hostCompareText: hostCompareText !== undefined ? hostCompareText : m.hostCompareText,
+          ratioPct: ratioPct !== undefined ? ratioPct : m.ratioPct,
+          detailZh: m.detailZh,
+          detailEn: m.detailEn,
+          score: score !== undefined ? score : m.score,
+          status: status,
+        });
+      } else {
+        next.push(m);
+      }
+    }
+    this.fortMetrics = next;
+  }
+
+  private stageBundledBenchApkToGuest(): boolean {
+    try {
+      const ctx = getContext(this) as common.UIAbilityContext;
+      const filesDir: string = this.getSandboxFilesDir();
+      const dataSubdir: string = (this.instance && this.instance.dataSubdir.length > 0)
+        ? this.instance.dataSubdir : 'userdata14';
+      const dstDir: string = `${filesDir}/${dataSubdir}/data/local/tmp`;
+      const dstApk: string = `${dstDir}/SVBoxBench.apk`;
+      try {
+        if (!fs.accessSync(dstDir)) {
+          fs.mkdirSync(dstDir, true);
+        }
+      } catch (_mk) {
+      }
+      const rawBytes: Uint8Array = ctx.resourceManager.getRawFileContentSync('bench/SVBoxBench.apk');
+      if (!rawBytes || rawBytes.byteLength < 4096) return false;
+      const outBuf: ArrayBuffer = rawBytes.buffer.slice(rawBytes.byteOffset, rawBytes.byteOffset + rawBytes.byteLength);
+      const f: fs.File = fs.openSync(dstApk, fs.OpenMode.CREATE | fs.OpenMode.TRUNC | fs.OpenMode.WRITE_ONLY);
+      try {
+        fs.writeSync(f.fd, outBuf);
+      } finally {
+        fs.closeSync(f);
+      }
+      return true;
+    } catch (e) {
+      hilog.warn(0x0000, TAG, 'stageBundledBenchApkToGuest warn: %{public}s', String(e));
+      return false;
+    }
+  }
+
+  private async triggerFortAotAndWait(id: string, pkg: string, maxWaitMs: number = 45000): Promise<boolean> {
+    const ipcDir: string = `${this.getBenchTempDir()}/svbox-inst-${id}/ipc`;
+    const trigPath: string = `${ipcDir}/aot_trigger.cmd`;
+    const statusPath: string = `${ipcDir}/aot_status.json`;
+    try {
+      const f: fs.File = fs.openSync(trigPath, fs.OpenMode.CREATE | fs.OpenMode.TRUNC | fs.OpenMode.WRITE_ONLY);
+      try {
+        fs.writeSync(f.fd, `compile-pkg ${pkg} force\n`);
+      } finally {
+        fs.closeSync(f);
+      }
+    } catch (e) {
+      hilog.warn(0x0000, TAG, 'triggerFortAot write err: %{public}s', String(e));
+      return false;
+    }
+    await this.sleepMs(700);
+    const startTs: number = Date.now();
+    const deadline: number = startTs + maxWaitMs;
+    let sawActive: boolean = false;
+    while (Date.now() < deadline) {
+      const raw: string = readSmallTextFile(statusPath).trim();
+      if (raw.startsWith('{')) {
+        try {
+          const st: Record<string, Object> = JSON.parse(raw) as Record<string, Object>;
+          const active: boolean = st['active'] === true;
+          const pending: number = typeof st['queuePending'] === 'number' ? (st['queuePending'] as number) : 0;
+          if (active || pending > 0) {
+            sawActive = true;
+          } else if (sawActive || (Date.now() - startTs >= 2400)) {
+            return true;
+          }
+        } catch (_p) {
+        }
+      }
+      await this.sleepMs(350);
+    }
+    return true;
+  }
+
+  private async precompileFortBench(): Promise<void> {
+    if (this.fortPrecompiling || this.benchRunning) return;
+    const id: string = this.resolveTargetId();
+    const st: DaemonRuntimeStatus = daemonClient.getStatus(id, false);
+    if (!st.running || !st.wmAgentReady) {
+      this.onToast(tr('请先启动 Android 设备后再执行预编译', 'Start the Android device first', this.appLang));
+      return;
+    }
+    if (this.activeTierId === 'no_accel') {
+      this.onToast(tr('当前为无加速模式，无需预编译 FORT 缓存', 'No-Accel mode active; FORT precompile skipped', this.appLang));
+      return;
+    }
+    this.fortPrecompiling = true;
+    try {
+      const staged: boolean = this.stageBundledBenchApkToGuest();
+      const installCmd: string = staged
+        ? 'APK=/data/local/tmp/SVBoxBench.apk; TAGF=/data/local/tmp/.svbox_bench_apk_sz; ' +
+          'SZ=$(stat -c%s "$APK" 2>/dev/null || wc -c < "$APK"); OLD=$(cat "$TAGF" 2>/dev/null || true); ' +
+          'if ! pm path org.svbox.bench >/dev/null 2>&1 || [ "$SZ" != "$OLD" ]; then ' +
+          'pm install -r "$APK" >/dev/null 2>&1 && echo "$SZ" > "$TAGF"; fi; ' +
+          'am force-stop org.svbox.bench >/dev/null 2>&1; ' +
+          'cmd package compile -m speed -f org.svbox.bench 2>&1; echo "DEX_OK=1"'
+        : 'if pm path org.svbox.bench >/dev/null 2>&1; then ' +
+          'am force-stop org.svbox.bench >/dev/null 2>&1; ' +
+          'cmd package compile -m speed -f org.svbox.bench 2>&1; echo "DEX_OK=1"; fi';
+      await this.runGuestShell(id, 'fort_pre_dex', installCmd, 45000);
+      await this.triggerFortAotAndWait(id, 'org.svbox.bench', 45000);
+      this.fortPrecompiled = true;
+      this.onToast(tr('SVBoxBench ART + FORT 预编译完成，现在测速即可满血跑分', 'SVBoxBench ART + FORT precompiled — ready for full-speed benchmark', this.appLang));
+    } catch (e) {
+      hilog.warn(0x0000, TAG, 'precompileFortBench err: %{public}s', String(e));
+      this.onToast(tr('预编译失败，请重试', 'Precompile failed', this.appLang));
+    } finally {
+      this.fortPrecompiling = false;
+    }
+  }
+
+  private async runFortAccelBenchmark(id: string): Promise<void> {
+    this.fortBenchStatus = 'running';
+    this.fortTotalScore = 0;
+    this.fortMetrics = makeInitialFortMetrics();
+    for (let i: number = 0; i < this.fortMetrics.length; i++) {
+      this.updateFortMetric(this.fortMetrics[i].id, 'running');
+    }
+
+    try {
+      const staged: boolean = this.stageBundledBenchApkToGuest();
+      const wantFortAot: boolean = this.activeTierId !== 'no_accel';
+      const prepCmd: string = staged
+        ? 'APK=/data/local/tmp/SVBoxBench.apk; TAGF=/data/local/tmp/.svbox_bench_apk_sz; ' +
+          'SZ=$(stat -c%s "$APK" 2>/dev/null || wc -c < "$APK"); ' +
+          'OLD=$(cat "$TAGF" 2>/dev/null || true); ' +
+          'FRESH=0; ' +
+          'if ! pm path org.svbox.bench >/dev/null 2>&1 || [ "$SZ" != "$OLD" ]; then ' +
+          'pm install -r "$APK" >/dev/null 2>&1 && echo "$SZ" > "$TAGF" && FRESH=1; fi; ' +
+          'ODEX=$(ls /data/app/*/org.svbox.bench*/oat/arm64/base.odex 2>/dev/null | head -n1); ' +
+          'OSZ=0; [ -n "$ODEX" ] && OSZ=$(stat -c%s "$ODEX" 2>/dev/null || wc -c < "$ODEX"); ' +
+          (wantFortAot
+            ? 'if [ "$FRESH" = "1" ] || [ "$OSZ" -lt 40000 ]; then ' +
+              'am force-stop org.svbox.bench >/dev/null 2>&1; ' +
+              'cmd package compile -m speed -f org.svbox.bench >/dev/null 2>&1; echo "NEED_AOT=1"; fi; '
+            : '') +
+          'echo "READY=1"'
+        : 'if pm path org.svbox.bench >/dev/null 2>&1; then echo "READY=1"; else echo "READY=0"; fi';
+      const prepOut: string = await this.runGuestShell(id, 'fort_prep', prepCmd, 45000);
+      if (prepOut.indexOf('READY=1') < 0) {
+        this.fortBenchStatus = 'error';
+        for (let i: number = 0; i < this.fortMetrics.length; i++) {
+          this.updateFortMetric(this.fortMetrics[i].id, 'error', tr('未就绪', 'Unavailable', this.appLang), 0);
+        }
+        return;
+      }
+      if (wantFortAot && (prepOut.indexOf('NEED_AOT=1') >= 0 || !this.fortPrecompiled)) {
+        this.currentStepLabel = tr('4/7 正在预编译 SVBoxBench 完整符号表与 ART 缓存...', '4/7 Precompiling SVBoxBench full-ELF & ART AOT cache...', this.appLang);
+        await this.triggerFortAotAndWait(id, 'org.svbox.bench', 45000);
+        this.fortPrecompiled = true;
+      }
+
+      const startCmd: string =
+        'rm -f /data/user/0/org.svbox.bench/files/last_run.json; ' +
+        'am force-stop org.svbox.bench >/dev/null 2>&1; ' +
+        'am start -n org.svbox.bench/.MainActivity --ez autoRun true --es label svbox_dialog --ei round 1 --ei warmup 1 >/dev/null 2>&1; ' +
+        'echo "STARTED=1"';
+      const startOut: string = await this.runGuestShell(id, 'fort_start', startCmd, 15000);
+      if (startOut.indexOf('STARTED=1') < 0) {
+        this.fortBenchStatus = 'error';
+        for (let i: number = 0; i < this.fortMetrics.length; i++) {
+          this.updateFortMetric(this.fortMetrics[i].id, 'error', tr('未就绪', 'Unavailable', this.appLang), 0);
+        }
+        return;
+      }
+
+      // Poll until SVBoxBench writes last_run.json (typically 4-8s under FORT, 15-30s under No-Accel)
+      let jsonStr: string = '';
+      const deadline: number = Date.now() + 45000;
+      while (Date.now() < deadline) {
+        await this.sleepMs(900);
+        const pollOut: string = await this.runGuestShell(
+          id,
+          'fort_poll',
+          'if [ -s /data/user/0/org.svbox.bench/files/last_run.json ]; then cat /data/user/0/org.svbox.bench/files/last_run.json; fi',
+          8000
+        );
+        const trimmed: string = pollOut.trim();
+        if (trimmed.startsWith('{') && trimmed.indexOf('"metrics"') >= 0) {
+          jsonStr = trimmed;
+          break;
+        }
+      }
+      // Return to launcher after benchmark finishes
+      await this.runGuestShell(id, 'fort_home', 'input keyevent 3 >/dev/null 2>&1', 5000);
+
+      if (jsonStr.length === 0) {
+        this.fortBenchStatus = 'error';
+        for (let i: number = 0; i < this.fortMetrics.length; i++) {
+          this.updateFortMetric(this.fortMetrics[i].id, 'error', tr('测试超时', 'Timeout', this.appLang), 0);
+        }
+        return;
+      }
+
+      const parsed: Record<string, Object> = JSON.parse(jsonStr) as Record<string, Object>;
+      const mObj: Record<string, Object> = (parsed['metrics'] as Record<string, Object>) ?? {};
+      const aObj: Record<string, Object> = (parsed['android'] as Record<string, Object>) ?? {};
+
+      const intMs: number = Number(mObj['so_int_alu_ms'] ?? 0);
+      const fpMs: number = Number(mObj['so_fp_matrix_ms'] ?? 0);
+      const neonF32Ms: number = Number(mObj['so_neon_f32_ms'] ?? 0);
+      const neonSadMs: number = Number(mObj['so_neon_codec_ms'] ?? 0);
+      const mt4tMs: number = Number(mObj['so_mt_4t_ms'] ?? 0);
+      const blrMs: number = Number(mObj['so_indirect_blr_ms'] ?? 0);
+      const artMs: number = Number(aObj['art_java_ms'] ?? 0);
+      const jniMs: number = Number(aObj['jni_200k_ms'] ?? 0);
+
+      const sInt: number = scoreFromLatencyMs(intMs, 24.0, 1250);
+      const sFp: number = scoreFromLatencyMs(fpMs, 11.0, 1250);
+      const sNeon: number = scoreFromLatencyMs(neonF32Ms, 2.8, 1250);
+      const sSad: number = scoreFromLatencyMs(neonSadMs, 1.0, 1250);
+      const sMt: number = scoreFromLatencyMs(mt4tMs, 30.0, 1250);
+      const sBlr: number = scoreFromLatencyMs(blrMs, 23.0, 1250);
+      const sArt: number = scoreFromLatencyMs(artMs, 80.0, 1250);
+      const sJni: number = scoreFromLatencyMs(jniMs, 7.0, 1250);
+
+      this.updateFortMetric('fort_int_alu', 'done', `${intMs.toFixed(2)} ms`, sInt, tr('FORT 满血参考 ~24 ms · 无加速 ~115 ms', 'FORT ref ~24 ms · No-Accel ~115 ms', this.appLang), Math.round((sInt / 1250) * 100));
+      this.updateFortMetric('fort_fp_mat', 'done', `${fpMs.toFixed(2)} ms`, sFp, tr('FORT 满血参考 ~11 ms · 无加速 ~94 ms', 'FORT ref ~11 ms · No-Accel ~94 ms', this.appLang), Math.round((sFp / 1250) * 100));
+      this.updateFortMetric('fort_neon_f32', 'done', `${neonF32Ms.toFixed(2)} ms`, sNeon, tr('FORT 满血参考 ~2.8 ms · 无加速 ~26.5 ms', 'FORT ref ~2.8 ms · No-Accel ~26.5 ms', this.appLang), Math.round((sNeon / 1250) * 100));
+      this.updateFortMetric('fort_neon_sad', 'done', `${neonSadMs.toFixed(2)} ms`, sSad, tr('FORT 满血参考 ~0.8 ms · 无加速 ~588 ms', 'FORT ref ~0.8 ms · No-Accel ~588 ms', this.appLang), Math.round((sSad / 1250) * 100));
+      this.updateFortMetric('fort_mt4t', 'done', `${mt4tMs.toFixed(2)} ms`, sMt, tr('FORT 满血参考 ~30 ms · 无加速 ~140 ms', 'FORT ref ~30 ms · No-Accel ~140 ms', this.appLang), Math.round((sMt / 1250) * 100));
+      this.updateFortMetric('fort_blr', 'done', `${blrMs.toFixed(2)} ms`, sBlr, tr('FORT 满血参考 ~23 ms · 无加速 ~83 ms', 'FORT ref ~23 ms · No-Accel ~83 ms', this.appLang), Math.round((sBlr / 1250) * 100));
+      this.updateFortMetric('fort_art_java', 'done', `${artMs.toFixed(1)} ms`, sArt, tr('FORT 满血参考 ~80 ms · 无加速 ~491 ms', 'FORT ref ~80 ms · No-Accel ~491 ms', this.appLang), Math.round((sArt / 1250) * 100));
+      this.updateFortMetric('fort_jni', 'done', `${jniMs.toFixed(2)} ms`, sJni, tr('FORT 满血参考 ~6.8 ms · 无加速 ~17.7 ms', 'FORT ref ~6.8 ms · No-Accel ~17.7 ms', this.appLang), Math.round((sJni / 1250) * 100));
+
+      this.fortTotalScore = sInt + sFp + sNeon + sSad + sMt + sBlr + sArt + sJni;
+      this.fortBenchStatus = 'done';
+    } catch (e) {
+      hilog.warn(0x0000, TAG, 'runFortAccelBenchmark err: %{public}s', String(e));
+      this.fortBenchStatus = 'error';
+      for (let i: number = 0; i < this.fortMetrics.length; i++) {
+        this.updateFortMetric(this.fortMetrics[i].id, 'error', tr('测试异常', 'Error', this.appLang), 0);
+      }
+    }
+  }
+
   private async runGuestShell(id: string, tag: string, shCmd: string, timeoutMs: number = 25000): Promise<string> {
     const tempDir: string = this.getBenchTempDir();
     const outPath: string = `${tempDir}/bench_${tag}_${Date.now()}.txt`;
@@ -738,11 +1115,14 @@ export struct BenchmarkSheet {
     this.benchRunning = true;
     this.benchProgress = 4;
     this.totalScore = 0;
+    this.fortTotalScore = 0;
+    this.fortBenchStatus = 'pending';
     this.nativeEfficiencyPct = -1;
     this.completedAt = '';
     this.rawReportText = '';
     this.rawReportJson = '';
     this.metrics = makeInitialBenchMetrics();
+    this.fortMetrics = makeInitialFortMetrics();
     this.refreshEngineSummary();
 
     let cpuScore: number = 0;
@@ -899,10 +1279,15 @@ export struct BenchmarkSheet {
           this.updateMetric('io', 'error', tr('测试失败', 'Failed', this.appLang), 0);
         }
       }
-      this.benchProgress = 64;
+      this.benchProgress = 60;
+
+      // 3.5 Dedicated JIT / FORT Acceleration Specialty Suite (8 affected items)
+      this.currentStepLabel = tr('4/7 正在运行 JIT / FORT 加速专项测试（8 项）...', '4/7 Running JIT / FORT Acceleration Suite (8 items)...', this.appLang);
+      await this.runFortAccelBenchmark(id);
+      this.benchProgress = 74;
 
       // 4. App Cold & Warm Launch (Android Settings — timeout-guarded so background phone screen never hangs 25s)
-      this.currentStepLabel = tr('4/6 正在测试应用冷/热启动延迟...', '4/6 Measuring app cold & warm launch...', this.appLang);
+      this.currentStepLabel = tr('5/7 正在测试应用冷/热启动延迟...', '5/7 Measuring app cold & warm launch...', this.appLang);
       this.updateMetric('launch', 'running');
       const launchCmd: string =
         'timeout 4 am force-stop com.android.settings >/dev/null 2>&1; sleep 0.3; ' +
@@ -932,7 +1317,7 @@ export struct BenchmarkSheet {
       this.benchProgress = 80;
 
       // 5. UI Frame Latency (dumpsys gfxinfo)
-      this.currentStepLabel = tr('5/6 正在采集 UI 帧渲染延迟...', '5/6 Collecting UI frame latency...', this.appLang);
+      this.currentStepLabel = tr('6/7 正在采集 UI 帧渲染延迟...', '6/7 Collecting UI frame latency...', this.appLang);
       this.updateMetric('gfx', 'running');
       const gfxCmd: string = 'dumpsys gfxinfo com.android.settings 2>&1; input keyevent 3 >/dev/null 2>&1';
       const gfxOut: string = await this.runGuestShell(id, 'gfx', gfxCmd);
@@ -960,7 +1345,7 @@ export struct BenchmarkSheet {
       this.benchProgress = 92;
 
       // 6. Guest CPU/GPU Feature Matrix Probe
-      this.currentStepLabel = tr('6/6 正在采集容器 CPU / GPU 特性矩阵...', '6/6 Probing container CPU & GPU features...', this.appLang);
+      this.currentStepLabel = tr('7/7 正在采集容器 CPU / GPU 特性矩阵...', '7/7 Probing container CPU & GPU features...', this.appLang);
       await this.probeGuestFeatures(id);
       this.rebuildCpuFeatureCompare();
 
@@ -1009,7 +1394,13 @@ export struct BenchmarkSheet {
       lines.push(`- vs ${b.labelEn} (${b.refScore}): ${pct}%`);
     }
     lines.push('');
-    lines.push('[Benchmark Metrics]');
+    lines.push(`[JIT / FORT Acceleration Suite (${this.fortTotalScore} / 10000)]`);
+    for (let i: number = 0; i < this.fortMetrics.length; i++) {
+      const fm: BenchMetricItem = this.fortMetrics[i];
+      lines.push(`- ${fm.titleEn}: ${fm.valueText} (${fm.score}/1250)`);
+    }
+    lines.push('');
+    lines.push('[Benchmark Metrics (System Native Baseline)]');
     for (let i: number = 0; i < this.metrics.length; i++) {
       const m: BenchMetricItem = this.metrics[i];
       const rTxt: string = m.ratioPct > 0 ? ` | Eff=${m.ratioPct}%` : '';
@@ -1023,7 +1414,7 @@ export struct BenchmarkSheet {
     lines.push(`- Host GPU: GLES=${this.hostEnv.gpu?.glesRenderer ?? 'N/A'} (${this.hostEnv.gpu?.glesVersion ?? ''}) · Vulkan=${this.hostEnv.gpu?.vulkanAvailable ? `${this.hostEnv.gpu?.vulkanApiVersion} ${this.hostEnv.gpu?.vulkanDeviceName}` : 'No'}`);
     lines.push(`- Guest GPU: GLES=${this.guestFeat.glesRenderer || 'N/A'} (${this.guestFeat.glesVersion}) · Vulkan=${this.guestFeat.vulkanSupported ? `${this.guestFeat.vulkanVersion} ${this.guestFeat.vulkanLevel}` : 'No'}`);
     lines.push('');
-    lines.push('[Runtime Environment Probes (phone-probe)]');
+    lines.push('[Runtime Environment Probes]');
     for (let i: number = 0; i < this.envProbes.length; i++) {
       const p: EnvProbeEntry = this.envProbes[i];
       lines.push(`- [${p.status}] ${p.id} (${p.title}): ${p.summary} | ${p.detail}`);
@@ -1074,6 +1465,8 @@ export struct BenchmarkSheet {
         configLimitNote: this.configLimitNote,
         multiDeviceBaselines: baselinesOut,
       },
+      fortTotalScore: this.fortTotalScore,
+      fortMetrics: this.fortMetrics,
       metrics: this.metrics,
       hostBenchmarkRaw: this.hostBench,
       hostEnvAndFeatures: this.hostEnv,
@@ -1344,6 +1737,162 @@ export struct BenchmarkSheet {
       .backgroundColor($r('sys.color.comp_background_primary'))
       .border({ width: 0.5, color: $r('sys.color.comp_divider') })
 
+      // Dedicated Collapsible Card: JIT / FORT Affected Specialty Items (8 items)
+      Column({ space: Spacing.SM }) {
+        Row({ space: Spacing.MD }) {
+          Column({ space: 3 }) {
+            Row({ space: Spacing.SM }) {
+              Text(tr('JIT / FORT 加速专项（8 项）', 'JIT / FORT Acceleration Suite (8 items)', this.appLang))
+                .fontSize(FontSize.BODY_MD)
+                .fontWeight(FontWeight.Bold)
+                .fontColor($r('sys.color.font_primary'))
+              Text(this.activeTierLabel.length > 0 ? this.activeTierLabel : formatExecutionModeLabel(this.activeTierId, this.appLang))
+                .fontSize(FontSize.MICRO)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(this.activeTierId === 'no_accel' ? '#FFFFFF' : $r('sys.color.font_emphasize'))
+                .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                .borderRadius(Radius.BADGE)
+                .backgroundColor(this.activeTierId === 'no_accel' ? '#ED6F21' : $r('sys.color.comp_emphasize_tertiary'))
+              if (this.activeTierId !== 'no_accel') {
+                Button(
+                  this.fortPrecompiling
+                    ? tr('预编译中...', 'Precompiling...', this.appLang)
+                    : (this.fortPrecompiled ? tr('已预编译 ✓', 'Precompiled ✓', this.appLang) : tr('预编译加速', 'Precompile', this.appLang)),
+                  { type: ButtonType.Capsule }
+                )
+                  .height(22)
+                  .padding({ left: 8, right: 8 })
+                  .fontSize(10)
+                  .fontColor(this.fortPrecompiled ? '#19A957' : $r('sys.color.font_emphasize'))
+                  .backgroundColor(this.fortPrecompiled ? '#1A19A957' : $r('sys.color.comp_emphasize_tertiary'))
+                  .enabled(!this.fortPrecompiling && !this.benchRunning)
+                  .onClick((): void => { this.precompileFortBench(); })
+              }
+            }
+            Text(tr(
+              this.fortSectionExpanded
+                ? '以下 8 项直接受 JIT / FORT 权限加速影响 · 点击收起列表'
+                : '受 JIT / FORT 权限影响的未签名原生库与 ART 算力 · 点击展开查看各项分数',
+              this.fortSectionExpanded
+                ? 'These 8 items are directly accelerated by JIT / FORT · Tap to collapse'
+                : 'Unsigned native .so & ART compute affected by JIT / FORT · Tap to expand scores',
+              this.appLang
+            ))
+              .fontSize(FontSize.MICRO)
+              .fontColor($r('sys.color.font_tertiary'))
+              .maxLines(2)
+          }
+          .alignItems(HorizontalAlign.Start)
+          .layoutWeight(1)
+
+          Column({ space: 2 }) {
+            if (this.fortBenchStatus === 'running') {
+              LoadingProgress().width(20).height(20).color($r('sys.color.brand'))
+            } else {
+              Text(this.fortTotalScore > 0 ? `${this.fortTotalScore}` : '--')
+                .fontSize(22)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(this.fortTotalScore >= 6500
+                  ? '#19A957'
+                  : (this.fortTotalScore >= 3500 ? '#ED6F21' : (this.fortTotalScore > 0 ? '#E84026' : $r('sys.color.font_tertiary'))))
+              Text('/ 10000')
+                .fontSize(FontSize.MICRO)
+                .fontColor($r('sys.color.font_tertiary'))
+            }
+          }
+          .alignItems(HorizontalAlign.End)
+
+          SymbolGlyph(this.fortSectionExpanded ? $r('sys.symbol.chevron_up') : $r('sys.symbol.chevron_down'))
+            .fontSize(IconSize.SM)
+            .fontColor([$r('sys.color.icon_secondary')])
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
+        .onClick((): void => {
+          this.fortSectionExpanded = !this.fortSectionExpanded;
+        })
+
+        if (this.fortTotalScore > 0) {
+          Progress({ value: this.fortTotalScore, total: 10000, type: ProgressType.Linear })
+            .width('100%')
+            .color(this.fortTotalScore >= 6500 ? '#19A957' : (this.fortTotalScore >= 3500 ? '#ED6F21' : '#E84026'))
+        }
+
+        if (this.fortSectionExpanded) {
+          Divider().color($r('sys.color.comp_divider')).opacity(0.45)
+
+          ForEach(this.fortMetrics, (fm: BenchMetricItem) => {
+            Column({ space: 4 }) {
+              Row({ space: Spacing.SM }) {
+                Column({ space: 2 }) {
+                  Text(tr(fm.titleZh, fm.titleEn, this.appLang))
+                    .fontSize(FontSize.CAPTION)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor($r('sys.color.font_primary'))
+                  Text(fm.hostCompareText.length > 0 ? fm.hostCompareText : tr(fm.detailZh, fm.detailEn, this.appLang))
+                    .fontSize(FontSize.MICRO)
+                    .fontColor($r('sys.color.font_tertiary'))
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                }
+                .alignItems(HorizontalAlign.Start)
+                .layoutWeight(1)
+
+                if (fm.status === 'running') {
+                  LoadingProgress().width(16).height(16).color($r('sys.color.brand'))
+                } else {
+                  Column({ space: 2 }) {
+                    Row({ space: 6 }) {
+                      Text(fm.valueText)
+                        .fontSize(FontSize.CAPTION)
+                        .fontWeight(FontWeight.Medium)
+                        .fontColor($r('sys.color.font_secondary'))
+                      if (fm.status === 'done') {
+                        Text(`${fm.score} / 1250`)
+                          .fontSize(FontSize.CAPTION)
+                          .fontWeight(FontWeight.Bold)
+                          .fontColor(fm.score >= 850 ? '#19A957' : (fm.score >= 450 ? '#ED6F21' : '#E84026'))
+                          .padding({ left: 6, right: 6, top: 1, bottom: 1 })
+                          .borderRadius(Radius.BADGE)
+                          .backgroundColor(fm.score >= 850 ? '#1A19A957' : (fm.score >= 450 ? '#1AED6F21' : '#1AE84026'))
+                      }
+                    }
+                  }
+                  .alignItems(HorizontalAlign.End)
+                }
+              }
+              .width('100%')
+              .alignItems(VerticalAlign.Center)
+
+              if (fm.status === 'done') {
+                Progress({ value: fm.score, total: 1250, type: ProgressType.Linear })
+                  .width('100%')
+                  .color(fm.score >= 850 ? '#19A957' : (fm.score >= 450 ? '#ED6F21' : '#E84026'))
+              }
+            }
+            .width('100%')
+            .padding({ top: Spacing.XS, bottom: Spacing.XS })
+          }, (fm: BenchMetricItem): string => `${fm.id}_${fm.status}_${fm.score}_${fm.valueText}`)
+        }
+      }
+      .width('100%')
+      .padding(Spacing.LG)
+      .borderRadius(Radius.CARD)
+      .backgroundColor($r('sys.color.comp_background_primary'))
+      .border({
+        width: 1.0,
+        color: this.fortTotalScore >= 6500
+          ? '#6619A957'
+          : (this.fortTotalScore > 0 ? '#66ED6F21' : $r('sys.color.comp_divider'))
+      })
+
+      Text(tr('系统基础性能（5 项 · 原生直通 / 不受 JIT 影响）', 'System Native Baseline (5 items · Not affected by JIT)', this.appLang))
+        .width('100%')
+        .fontSize(FontSize.MICRO)
+        .fontWeight(FontWeight.Medium)
+        .fontColor($r('sys.color.font_secondary'))
+        .padding({ left: Spacing.XS, top: Spacing.XS })
+
       // 5 Metrics Breakdown (with Host comparison + Efficiency %)
       ForEach(this.metrics, (item: BenchMetricItem) => {
         Row({ space: Spacing.MD }) {
@@ -1517,12 +2066,16 @@ export struct BenchmarkSheet {
         .backgroundColor($r('sys.color.background_secondary'))
 
         Column({ space: 6 }) {
-          Text(tr('Android 容器 GPU 渲染栈（gfxstream / Vulkan）', 'Android Container GPU Stack (gfxstream / Vulkan)', this.appLang))
+          Text(tr('Android 图形渲染与硬件加速状态', 'Android Graphics & Hardware Acceleration', this.appLang))
             .fontSize(FontSize.CAPTION).fontWeight(FontWeight.Medium).fontColor($r('sys.color.confirm'))
           if (this.guestFeat.probed) {
             Text(`GLES: ${this.guestFeat.glesRenderer || this.guestFeat.glesVersion}`)
               .fontSize(FontSize.MICRO).fontColor($r('sys.color.font_primary'))
-            Text(`Vulkan: ${this.guestFeat.vulkanSupported ? `支持 (${this.guestFeat.vulkanVersion} ${this.guestFeat.vulkanLevel})` : '未启用'} · /proc 进程可见: ${this.guestFeat.procPeerOk ? '✓ 正常' : '-'} · GMS: ${this.guestFeat.gmsInstalled ? '✓ 已挂载' : '未启用'}`)
+            Text(tr(
+              `Vulkan: ${this.guestFeat.vulkanSupported ? `支持 (${this.guestFeat.vulkanVersion} ${this.guestFeat.vulkanLevel})` : '未启用'} · 系统服务互通: ${this.guestFeat.procPeerOk ? '✓ 正常' : '-'} · GMS: ${this.guestFeat.gmsInstalled ? '✓ 已挂载' : '未启用'}`,
+              `Vulkan: ${this.guestFeat.vulkanSupported ? `Supported (${this.guestFeat.vulkanVersion} ${this.guestFeat.vulkanLevel})` : 'Disabled'} · System IPC: ${this.guestFeat.procPeerOk ? 'OK' : '-'} · GMS: ${this.guestFeat.gmsInstalled ? 'Mounted' : 'Off'}`,
+              this.appLang
+            ))
               .fontSize(FontSize.MICRO).fontColor($r('sys.color.font_secondary'))
           } else {
             Text(tr('启动设备后点「刷新特性」或运行跑分即可获取容器内 GLES / Vulkan / 子系统特性', 'Start device and tap Refresh or Run Benchmark to inspect guest GLES/Vulkan', this.appLang))
@@ -1549,11 +2102,11 @@ export struct BenchmarkSheet {
     Column({ space: Spacing.SM }) {
       Row({ space: Spacing.SM }) {
         Column({ space: 2 }) {
-          Text(tr('底层执行环境探针（集成 phone-probe）', 'Runtime Environment Probes (phone-probe integrated)', this.appLang))
+          Text(tr('运行环境与加速能力检测', 'Runtime & Acceleration Capability Probe', this.appLang))
             .fontSize(FontSize.CAPTION)
             .fontWeight(FontWeight.Medium)
             .fontColor($r('sys.color.font_primary'))
-          Text(tr('无需启动容器即可检测 WCM/W^X、签名 HSP、JSVM/FORT、seccomp 与 IPC 能力', 'Probes WCM/W^X, Signed HSP, JSVM/FORT, seccomp & IPC without booting a container', this.appLang))
+          Text(tr('无需启动设备即可检测本机原生执行、签名运行库、FORT 混合加速与硬件解码环境', 'Checks native execution, signed runtime, FORT acceleration, and hardware capabilities without booting', this.appLang))
             .fontSize(FontSize.MICRO)
             .fontColor($r('sys.color.font_tertiary'))
         }

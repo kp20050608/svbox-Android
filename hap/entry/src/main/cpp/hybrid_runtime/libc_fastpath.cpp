@@ -18,7 +18,7 @@ struct SafeNativeRange {
 };
 
 constexpr uint32_t kNfHtSize = 4096u; // power of 2
-constexpr uint32_t kMaxSafeNativeRanges = 256u;
+constexpr uint32_t kMaxSafeNativeRanges = 1024u;
 
 static HrLock g_nf_lock{};
 static volatile uint32_t g_nf_state = 0u; // 0=uninit, 1=ready
@@ -160,7 +160,10 @@ static uint8_t classifyLibcSymbol(const char* name) {
         nfStrEq(name, "swapcontext") || nfStrEq(name, "getcontext") ||
         nfStrEq(name, "setcontext") || nfStrEq(name, "makecontext") ||
         nfStrEq(name, "fork") || nfStrEq(name, "vfork") || nfStrEq(name, "clone") ||
-        nfStrEq(name, "_Unwind_Resume") || nfStrEq(name, "_Unwind_RaiseException")) {
+        nfStrEq(name, "_Unwind_Resume") || nfStrEq(name, "_Unwind_RaiseException") ||
+        nfStrEq(name, "dlopen") || nfStrEq(name, "dlsym") || nfStrEq(name, "dlvsym") ||
+        nfStrEq(name, "android_dlopen_ext") || nfStrEq(name, "dl_iterate_phdr") ||
+        nfStrEq(name, "dladdr")) {
         return kNfMustExitBr;
     }
 
@@ -246,9 +249,16 @@ static uint8_t classifyLibcSymbol(const char* name) {
 
 static uint8_t classifyWholeLibrarySoname(const char* soname) {
     if (!soname || !soname[0]) return kNfNone;
-    if (nfStrEq(soname, "libc.so") || nfStrEq(soname, "ld-android.so") ||
-        nfStrEq(soname, "libdl.so") || nfStrEq(soname, "libunwindstack.so")) {
-        return kNfNone; // libc.so is classified per-symbol; linker/libdl/unwind preserve exact LR
+    if (nfStrEq(soname, "libc.so")) {
+        return kNfNone; // libc.so is classified per-symbol below
+    }
+    // Bionic linker/libdl/libdl_android/libunwindstack inspect __builtin_return_address(0) (LR)
+    // to resolve the caller's linker namespace (clns-*) and unwind frames. Calling them via
+    // svbox_bridge_call_native_fast passes LR inside libsvbox_hybrid_bridge.so, forcing linker64
+    // into the (default) namespace and loading duplicate .so copies without JNI_OnLoad!
+    if (nfStrEq(soname, "ld-android.so") || nfStrEq(soname, "libdl.so") ||
+        nfStrEq(soname, "libdl_android.so") || nfStrEq(soname, "libunwindstack.so")) {
+        return kNfMustExitBr;
     }
     if (nfStrEq(soname, "libart.so")) {
         return kNfCallLibart;

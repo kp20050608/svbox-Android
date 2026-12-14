@@ -36,6 +36,32 @@ svbox_callsite_dispatch:
     ldr     x10, [x9, :lo12:svbox_hr_cs_max_pc]
     cmp     x16, x10
     b.hs    .Lcs_signed_fast
+    /* Wave 6c: Probe 256-entry svbox_hr_direct_cs_cache BEFORE cs_ranges loop!
+     * Cache holds only verified active unsigned PCs (invalidated via epoch bump on unmap).
+     * Signed calls in [min_pc, max_pc) miss guest_pc and fall through to .Lcs_range_loop. */
+    adrp    x14, svbox_hr_tramp_cache_epoch
+    ldr     w14, [x14, :lo12:svbox_hr_tramp_cache_epoch]
+    cbz     w14, .Lcs_range_check
+    lsr     x12, x16, #2
+    eor     x12, x12, x16, lsr #10
+    and     x12, x12, #255
+    adrp    x13, svbox_hr_direct_cs_cache
+    add     x13, x13, :lo12:svbox_hr_direct_cs_cache
+    add     x13, x13, x12, lsl #6   /* sizeof(DirectCsCacheEntry) == 64 */
+    add     x15, x13, #36
+    ldar    w15, [x15]              /* acquire cached_epoch */
+    cmp     w15, w14
+    b.ne    .Lcs_range_check
+    ldr     x15, [x13, #0]          /* guest_pc */
+    cmp     x15, x16
+    b.ne    .Lcs_range_check
+    ldr     w17, [x13, #40]         /* cached_flags */
+    ldr     x9,  [x13, #8]          /* fast_target */
+    tbnz    w17, #4, .Lcs_pure_leaf_cs   /* kTrampMetaFlagPureLeafCS (bit 4) */
+    tbnz    w17, #5, .Lcs_art_fast_jni   /* kTrampMetaFlagArtFastJni (bit 5) */
+    b       svbox_tramp_common
+
+.Lcs_range_check:
     adrp    x9, svbox_hr_cs_range_count
     ldr     w10, [x9, :lo12:svbox_hr_cs_range_count]
     cbz     w10, .Lcs_signed_fast
@@ -46,12 +72,77 @@ svbox_callsite_dispatch:
     cmp     x16, x12
     b.lo    .Lcs_range_next
     cmp     x16, x13
-    b.lo    svbox_tramp_common      /* x16 >= kTrampPoolCount -> direct PC dispatch! */
+    b.lo    svbox_tramp_common
 .Lcs_range_next:
     subs    w10, w10, #1
     b.ne    .Lcs_range_loop
 .Lcs_signed_fast:
     br      x16
+
+.Lcs_art_fast_jni:
+    /* Scheme B (Wave 6c single-cache-line): Verified static-primitive Android 14 art_jni_trampoline!
+     * Preconditions: not GC marking (w20 == 0), Thread state == kRunnable ([x19] == 0),
+     * ArtMethod->data_ ([x0, #16]) matches inline cached [x13, #48] -> [x13, #56] PureLeafProg*! */
+    cbnz    w20, svbox_tramp_common
+    ldr     w12, [x19, #0]
+    cbnz    w12, svbox_tramp_common
+    ldr     x12, [x0, #16]          /* ArtMethod->data_ (native JNI fn ptr) */
+    ldp     x15, x9, [x13, #48]     /* SAME 64B cache line: x15=art_jni_target, x9=art_jni_prog */
+    cmp     x12, x15
+    b.ne    .Lcs_art_fast_jni_probe2
+    cbz     x9, svbox_tramp_common
+    b       .Lcs_art_fast_jni_go
+
+.Lcs_art_fast_jni_probe2:
+    /* Deduplicated art_jni_trampoline stub: fall back to 2nd hash probe for ArtMethod->data_ */
+    cbz     x12, svbox_tramp_common
+    lsr     x15, x12, #2
+    eor     x15, x15, x12, lsr #10
+    and     x15, x15, #255
+    adrp    x17, svbox_hr_direct_cs_cache
+    add     x17, x17, :lo12:svbox_hr_direct_cs_cache
+    add     x17, x17, x15, lsl #6
+    add     x15, x17, #36
+    ldar    w15, [x15]
+    cmp     w15, w14
+    b.ne    svbox_tramp_common
+    ldr     x15, [x17, #0]          /* entry.guest_pc */
+    cmp     x15, x12
+    b.ne    svbox_tramp_common
+    ldr     w15, [x17, #40]         /* entry.cached_flags */
+    tbz     w15, #4, svbox_tramp_common
+    ldr     x9,  [x17, #8]          /* PureLeafProg* */
+    cbz     x9, svbox_tramp_common
+
+.Lcs_art_fast_jni_go:
+    /* Shift ART Quick static-primitive args -> JNI C args (x0=JNIEnvExt*, x1=ArtMethod*, x2..x7=args) */
+    mov     x7, x6
+    mov     x6, x5
+    mov     x5, x4
+    mov     x4, x3
+    mov     x3, x2
+    mov     x2, x1
+    mov     x1, x0
+    ldr     x0, [x19, #208]
+    /* fall through to .Lcs_pure_leaf_cs! */
+
+.Lcs_pure_leaf_cs:
+    /* Scheme A: Ultra-light caller-saved PureLeaf execution on current stack (0 BridgeStack, 0 mrs, 0 SIMD!) */
+    cbz     x9, svbox_tramp_common
+    sub     sp, sp, #288
+    stp     x0, x1, [sp, #0]
+    stp     x2, x3, [sp, #16]
+    stp     x4, x5, [sp, #32]
+    stp     x6, x7, [sp, #48]
+    str     xzr, [sp, #256]         /* r[32] = XZR = 0 (matches TrampSavedState::reg[32]) */
+    stp     x29, x30, [sp, #272]
+    mov     x0, x9                  /* const PureLeafProg* */
+    mov     x1, sp                  /* uint64_t* r (x0..x17 + XZR@32) */
+    bl      svbox_hr_exec_pure_leaf_fast
+    ldp     x0, x1, [sp, #0]
+    ldp     x29, x30, [sp, #272]
+    add     sp, sp, #288
+    ret
 
 .align 4
 .global svbox_tramp_common

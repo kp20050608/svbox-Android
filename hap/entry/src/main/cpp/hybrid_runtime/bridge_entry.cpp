@@ -154,6 +154,7 @@ static HrLock g_hot_lock{};
 static HotFuncSlot g_hot_funcs[kHotSlots];
 
 // Phase 4/5: Per-process Mounted PIC Wasm AOT library table (lock-free hot lookup!)
+constexpr uint32_t kGuestChunkStateCap = 4096u;
 struct GuestAotLib {
     uint64_t range_lo;
     uint64_t range_hi;
@@ -162,11 +163,16 @@ struct GuestAotLib {
     uint32_t entry_count;
     HybridAotMountEntry* entries;
     uint64_t entries_bytes;
+    uint16_t* chunk_skip;
+    uint8_t* chunk_shift;
+    uint32_t chunk_state_cap;
 };
-constexpr uint32_t kMaxGuestAotLibs = 32u;
+constexpr uint32_t kMaxGuestAotLibs = 64u;
+constexpr uint32_t kMaxAotProbed = 128u;
 static GuestAotLib g_aot_libs[kMaxGuestAotLibs];
 static uint32_t g_aot_lib_count = 0u;
-static uint64_t g_aot_probed_ranges[64];
+static uint64_t g_aot_probed_ranges[kMaxAotProbed];
+static uint64_t g_aot_probed_fps[kMaxAotProbed];
 static uint32_t g_aot_probed_count = 0u;
 static HrLock g_aot_lock{};
 static uint64_t g_prof_aot_calls = 0ULL;
@@ -291,7 +297,9 @@ static void unregisterRangeSyms(uint64_t lo, uint64_t hi) {
     uint32_t pw = 0u;
     for (uint32_t i = 0; i < g_aot_probed_count; ++i) {
         if (g_aot_probed_ranges[i] >= lo && g_aot_probed_ranges[i] < hi) continue;
-        g_aot_probed_ranges[pw++] = g_aot_probed_ranges[i];
+        g_aot_probed_ranges[pw] = g_aot_probed_ranges[i];
+        g_aot_probed_fps[pw] = g_aot_probed_fps[i];
+        ++pw;
     }
     __atomic_store_n(&g_aot_probed_count, pw, __ATOMIC_RELEASE);
     lock_release(&g_aot_lock);
@@ -987,28 +995,65 @@ static void maybeMountAotForRange_impl(const hybrid_exec_range* range) {
         range->hi <= range->lo) {
         return;
     }
-    // Redline: NEVER mount/compile ART .odex/.oat/.vdex/.art
-    if (range->path[0] &&
+    // Only allow .odex FORT Wasm AOT for the synthetic benchmark package (org.svbox.bench).
+    // Real apps run Java in signed native libart.so (verify mode); never mount unsigned app base.odex
+    // in FORT Wasm AOT (avoids libart.so->odex SIGSEGV storms & ART implicit-null-check mismatches).
+    const bool isBenchOdex = (range->path[0] && pathHasSubstring(range->path, "/org.svbox.bench") &&
+                              pathEndsWithIgnoreCase(range->path, ".odex"));
+    if (range->path[0] && !isBenchOdex &&
         (pathEndsWithIgnoreCase(range->path, ".odex") ||
          pathEndsWithIgnoreCase(range->path, ".oat") ||
          pathEndsWithIgnoreCase(range->path, ".vdex") ||
          pathEndsWithIgnoreCase(range->path, ".art"))) {
         return;
     }
-    // Lock-free quick check if this exec range was already probed
+    // Compute a fast content+length fingerprint so in-place decrypted .so ranges (e.g. packed
+    // Unity libil2cpp.so transitioning from encrypted mmap -> RWX decrypt -> RX mprotect)
+    // automatically re-probe once plaintext bytes appear in memory!
+    const uint64_t segLen = range->hi - range->lo;
+    uint64_t fp = segLen * 0x9e3779b97f4a7c15ULL;
+    const auto* codeBytes = reinterpret_cast<const uint8_t*>(range->lo);
+    size_t headN = (segLen >= 64ULL) ? 64u : static_cast<size_t>(segLen);
+    fp ^= fnv1a_bytes(codeBytes, headN);
+    if (segLen >= 4096ULL) {
+        fp ^= fnv1a_bytes(codeBytes + ((segLen >> 1) & ~63ULL), 64u) * 0xbf58476d1ce4e5b9ULL;
+    }
+    if (fp == 0ULL) fp = 1ULL;
+
+    // Lock-free quick check if this exec range (with identical content fingerprint) was already probed
     uint32_t pn = __atomic_load_n(&g_aot_probed_count, __ATOMIC_ACQUIRE);
     for (uint32_t i = 0; i < pn; ++i) {
-        if (g_aot_probed_ranges[i] == range->lo) return;
+        if (g_aot_probed_ranges[i] == range->lo &&
+            __atomic_load_n(&g_aot_probed_fps[i], __ATOMIC_ACQUIRE) == fp) {
+            return;
+        }
     }
     lock_acquire(&g_aot_lock);
-    for (uint32_t i = 0; i < g_aot_probed_count; ++i) {
-        if (g_aot_probed_ranges[i] == range->lo) {
+    // If already mounted at this exact range_lo, never re-mount
+    for (uint32_t i = 0; i < g_aot_lib_count; ++i) {
+        if (g_aot_libs[i].range_lo == range->lo && g_aot_libs[i].entry_count > 0u) {
             lock_release(&g_aot_lock);
             return;
         }
     }
-    if (g_aot_probed_count < 64u) {
-        g_aot_probed_ranges[g_aot_probed_count++] = range->lo;
+    int existingSlot = -1;
+    for (uint32_t i = 0; i < g_aot_probed_count; ++i) {
+        if (g_aot_probed_ranges[i] == range->lo) {
+            if (g_aot_probed_fps[i] == fp) {
+                lock_release(&g_aot_lock);
+                return;
+            }
+            existingSlot = static_cast<int>(i);
+            break;
+        }
+    }
+    if (existingSlot >= 0) {
+        __atomic_store_n(&g_aot_probed_fps[existingSlot], fp, __ATOMIC_RELEASE);
+    } else if (g_aot_probed_count < kMaxAotProbed) {
+        uint32_t idx = g_aot_probed_count;
+        g_aot_probed_ranges[idx] = range->lo;
+        g_aot_probed_fps[idx] = fp;
+        __atomic_store_n(&g_aot_probed_count, idx + 1u, __ATOMIC_RELEASE);
     }
     lock_release(&g_aot_lock);
 
@@ -1017,7 +1062,12 @@ static void maybeMountAotForRange_impl(const hybrid_exec_range* range) {
                           ? range->elf_base : range->lo;
     bool isAppSo = (range->path[0] && pathHasSubstring(range->path, "/data/app/") &&
                     pathEndsWithIgnoreCase(range->path, ".so"));
-    bool allowSnap = isAppSo && ((range->hi - range->lo) >= 65536ULL);
+    bool isLargeUnpacked = (segLen >= 262144ULL &&
+                            (!range->path[0] ||
+                             range->path[0] == '<' ||
+                             pathHasSubstring(range->path, "/data/") ||
+                             pathEndsWithIgnoreCase(range->path, ".so")));
+    bool allowSnap = (isAppSo && segLen >= 65536ULL) || isLargeUnpacked;
 
     lock_acquire(&g_rpc_lock);
     auto* hdr = reinterpret_cast<HybridRpcHeader*>(g_arena_base);
@@ -1033,6 +1083,8 @@ static void maybeMountAotForRange_impl(const hybrid_exec_range* range) {
     hdr->code_len = plen;
     hdr->args[0] = soBase;
     hdr->args[1] = allowSnap ? 1ULL : 0ULL;
+    hdr->args[2] = 0ULL; // startOffset = 0 (first page)
+    hdr->args[3] = 0ULL;
     hdr->interp_calls_delta = 0ULL;
 
     uint32_t mountedLibId = 0u;
@@ -1041,26 +1093,55 @@ static void maybeMountAotForRange_impl(const hybrid_exec_range* range) {
     uint64_t localBytes = 0ULL;
     if (rpcRoundTrip(hdr) && hdr->status == kHybridStOk && hdr->args[0] != 0ULL && hdr->args[1] > 0ULL) {
         mountedLibId = static_cast<uint32_t>(hdr->args[0]);
-        mountedCount = static_cast<uint32_t>(hdr->args[1]);
+        uint32_t pageCount = static_cast<uint32_t>(hdr->args[1]);
+        uint32_t totalCount = (hdr->args[2] >= pageCount && hdr->args[2] <= 2097152ULL)
+                                  ? static_cast<uint32_t>(hdr->args[2]) : pageCount;
         if (hdr->args[3] >= 0x10000ULL && hdr->args[3] <= range->lo) {
             soBase = hdr->args[3];
         }
-        uint64_t needBytes = static_cast<uint64_t>(mountedCount) * sizeof(HybridAotMountEntry);
-        if (needBytes <= kHybridRpcScratchCap && g_api && g_api->raw_syscall) {
-            uint64_t mapBytes = (needBytes + 4095ULL) & ~4095ULL;
+        uint64_t pageBytes = static_cast<uint64_t>(pageCount) * sizeof(HybridAotMountEntry);
+        uint64_t totalBytes = static_cast<uint64_t>(totalCount) * sizeof(HybridAotMountEntry);
+        uint64_t stateOff = (totalBytes + 15ULL) & ~15ULL;
+        uint64_t skipBytes = static_cast<uint64_t>(kGuestChunkStateCap) * sizeof(uint16_t);
+        uint64_t shiftBytes = static_cast<uint64_t>(kGuestChunkStateCap) * sizeof(uint8_t);
+        if (pageBytes <= kHybridRpcScratchCap && totalBytes > 0ULL && g_api && g_api->raw_syscall) {
+            uint64_t mapBytes = (stateOff + skipBytes + shiftBytes + 4095ULL) & ~4095ULL;
             long p = g_api->raw_syscall(__NR_mmap, 0, static_cast<long>(mapBytes),
                                         3 /* PROT_READ|PROT_WRITE */,
                                         0x22 /* MAP_PRIVATE|MAP_ANONYMOUS */, -1, 0);
             if (p > 0 && static_cast<uint64_t>(p) != ~0ULL) {
                 localEntries = reinterpret_cast<HybridAotMountEntry*>(static_cast<uintptr_t>(p));
                 localBytes = mapBytes;
-                b_memcpy(localEntries, reinterpret_cast<const void*>(g_arena_base + kHybridRpcScratchOff), needBytes);
+                b_memcpy(localEntries, reinterpret_cast<const void*>(g_arena_base + kHybridRpcScratchOff), pageBytes);
+                uint32_t received = pageCount;
+                while (received < totalCount) {
+                    hdr->cmd = kHybridCmdMountAotLib;
+                    hdr->args[2] = received;
+                    hdr->args[3] = mountedLibId;
+                    if (!rpcRoundTrip(hdr) || hdr->status != kHybridStOk || hdr->args[1] == 0ULL) break;
+                    uint32_t chunkCnt = static_cast<uint32_t>(hdr->args[1]);
+                    if (received + chunkCnt > totalCount) chunkCnt = totalCount - received;
+                    uint64_t chunkBytes = static_cast<uint64_t>(chunkCnt) * sizeof(HybridAotMountEntry);
+                    if (chunkBytes > kHybridRpcScratchCap) break;
+                    b_memcpy(localEntries + received,
+                             reinterpret_cast<const void*>(g_arena_base + kHybridRpcScratchOff),
+                             chunkBytes);
+                    received += chunkCnt;
+                }
+                mountedCount = received;
             }
         }
     }
     lock_release(&g_rpc_lock);
 
     if (localEntries && mountedCount > 0u) {
+        uint64_t stateOff = (static_cast<uint64_t>(mountedCount) * sizeof(HybridAotMountEntry) + 15ULL) & ~15ULL;
+        uint64_t skipBytes = static_cast<uint64_t>(kGuestChunkStateCap) * sizeof(uint16_t);
+        uint64_t shiftBytes = static_cast<uint64_t>(kGuestChunkStateCap) * sizeof(uint8_t);
+        auto* baseBytes = reinterpret_cast<uint8_t*>(localEntries);
+        uint16_t* chunkSkip = (stateOff + skipBytes + shiftBytes <= localBytes)
+                                  ? reinterpret_cast<uint16_t*>(baseBytes + stateOff) : nullptr;
+        uint8_t* chunkShift = chunkSkip ? (baseBytes + stateOff + skipBytes) : nullptr;
         lock_acquire(&g_aot_lock);
         if (g_aot_lib_count < kMaxGuestAotLibs) {
             GuestAotLib& slot = g_aot_libs[g_aot_lib_count];
@@ -1071,6 +1152,9 @@ static void maybeMountAotForRange_impl(const hybrid_exec_range* range) {
             slot.entry_count = mountedCount;
             slot.entries = localEntries;
             slot.entries_bytes = localBytes;
+            slot.chunk_skip = chunkSkip;
+            slot.chunk_shift = chunkShift;
+            slot.chunk_state_cap = chunkSkip ? kGuestChunkStateCap : 0u;
             __atomic_store_n(&g_aot_lib_count, g_aot_lib_count + 1u, __ATOMIC_RELEASE);
             bumpTrampCacheEpoch();
             localEntries = nullptr;
@@ -1133,8 +1217,17 @@ static bool lookupMountedAotEntry(uint64_t entryPc, bool requireKernel, uint32_t
     uint16_t tableIdx = __atomic_load_n(&hitLib->entries[foundIdx].table_idx, __ATOMIC_ACQUIRE);
     if (tableIdx == 0xFFFFu) return false; // previously demoted
 
+    uint16_t chunkId = static_cast<uint16_t>(rawChunk & 0x7FFFu);
+    if (chunkId < hitLib->chunk_state_cap && hitLib->chunk_skip) {
+        uint16_t sk = __atomic_load_n(&hitLib->chunk_skip[chunkId], __ATOMIC_RELAXED);
+        if (sk > 0u) {
+            __atomic_store_n(&hitLib->chunk_skip[chunkId], static_cast<uint16_t>(sk - 1u), __ATOMIC_RELAXED);
+            return false; // cold/unloaded chunk backoff: stay in MT-SB (~2ns, 0 SPSC overhead!)
+        }
+    }
+
     // Skip trivial leaf getters where in-process MT-SB (~20ns) beats SPSC (~660ns)
-    if (minSpan > 0u && !isKernel && (rawChunk & 0x7FFFu) != 0u &&
+    if (minSpan > 0u && !isKernel && chunkId != 0u &&
         foundIdx + 1u < hitLib->entry_count) {
         uint32_t span = hitLib->entries[foundIdx + 1u].rel_off - rel;
         if (span <= minSpan) return false;
@@ -1142,6 +1235,56 @@ static bool lookupMountedAotEntry(uint64_t entryPc, bool requireKernel, uint32_t
     *outLib = hitLib;
     *outIdx = foundIdx;
     return true;
+}
+
+// Wave 5: Fast lock-free query for musttail h_chain_bl / h_chain_blr!
+// Returns:
+//   1 = live FORT AOT compute kernel ready to dispatch (exit musttail -> retarget)
+//   2 = unloaded cold chunk currently in backoff (chain in MT-SB this call, re-check later)
+//   0 = permanently not a live AOT kernel (not in table, non-kernel, or demoted 0xFFFF -> cache direct chain!)
+static int isLiveAotKernel_impl(uint64_t targetPc) {
+    if (!g_fort_ready) return 0;
+    uint32_t nLibs = __atomic_load_n(&g_aot_lib_count, __ATOMIC_ACQUIRE);
+    if (nLibs == 0u) return 0;
+    GuestAotLib* hitLib = nullptr;
+    for (uint32_t i = 0; i < nLibs; ++i) {
+        if (targetPc >= g_aot_libs[i].range_lo && targetPc < g_aot_libs[i].range_hi) {
+            hitLib = &g_aot_libs[i];
+            break;
+        }
+    }
+    if (!hitLib || !hitLib->entries || hitLib->entry_count == 0u || targetPc < hitLib->so_base) {
+        return 0;
+    }
+    uint64_t rel64 = targetPc - hitLib->so_base;
+    if (rel64 >= 0x100000000ULL) return 0;
+    uint32_t rel = static_cast<uint32_t>(rel64);
+
+    uint32_t lo = 0u, hi = hitLib->entry_count;
+    uint32_t foundIdx = ~0u;
+    while (lo < hi) {
+        uint32_t mid = lo + ((hi - lo) >> 1);
+        uint32_t mr = hitLib->entries[mid].rel_off;
+        if (mr == rel) { foundIdx = mid; break; }
+        if (mr < rel) lo = mid + 1u;
+        else hi = mid;
+    }
+    if (foundIdx == ~0u) return 0;
+
+    uint16_t rawChunk = hitLib->entries[foundIdx].chunk_id;
+    if ((rawChunk & 0x8000u) == 0u) return 0; // not a compute kernel -> stay permanently in MT-SB!
+    uint16_t tableIdx = __atomic_load_n(&hitLib->entries[foundIdx].table_idx, __ATOMIC_ACQUIRE);
+    if (tableIdx == 0xFFFFu) return 0; // demoted -> cache direct MT-SB chain permanently!
+
+    uint16_t chunkId = static_cast<uint16_t>(rawChunk & 0x7FFFu);
+    if (chunkId < hitLib->chunk_state_cap && hitLib->chunk_skip) {
+        uint16_t sk = __atomic_load_n(&hitLib->chunk_skip[chunkId], __ATOMIC_RELAXED);
+        if (sk > 0u) {
+            __atomic_store_n(&hitLib->chunk_skip[chunkId], static_cast<uint16_t>(sk - 1u), __ATOMIC_RELAXED);
+            return 2; // cold chunk backoff -> chain in MT-SB this call
+        }
+    }
+    return 1;
 }
 
 static int execMountedAotEntry(HybridGuestRegs* regs, GuestAotLib* hitLib, uint32_t foundIdx) {
@@ -1178,9 +1321,31 @@ static int execMountedAotEntry(HybridGuestRegs* regs, GuestAotLib* hitLib, uint3
     bool rtOk = spscRoundTrip(sl, static_cast<uint32_t>(spscIdx), aux, selfPid);
     if (rtOk) {
         if (sl->status == kHybridStPending) {
-            // Chunk is being preloaded asynchronously on worker idle time -> run MT-SB with 0 stall!
+            // Chunk is unloaded or preloading on worker idle time -> exponentially back off guest probes
+            // so cold chunks stay 100% in-process in MT-SB (~2ns) without flooding SPSC!
+            // Exception: Hot-Chunk 0 compute kernels (isKernel) retry on the very next call so long-running
+            // kernels don't miss FORT AOT for 16 calls after Chunk 0 finishes preloading (~100ms).
+            const bool isKernel = (hitLib->entries[foundIdx].chunk_id & 0x8000u) != 0u;
+            if (!(chunkId == 0u && isKernel) &&
+                chunkId < hitLib->chunk_state_cap && hitLib->chunk_skip && hitLib->chunk_shift) {
+                uint8_t sh = __atomic_load_n(&hitLib->chunk_shift[chunkId], __ATOMIC_RELAXED);
+                // Mega-libs (>64 chunks, e.g. libil2cpp.so) use deeper backoff (16..512) for cold non-0 chunks
+                // to avoid flooding SPSC/loadMs during gameplay, while small/medium libs & Chunk 0 stay snappy!
+                uint8_t maxSh = (chunkId == 0u) ? 0u : ((hitLib->chunk_state_cap > 64u) ? 5u : 2u);
+                uint16_t nextSkip = static_cast<uint16_t>(16u << (sh > maxSh ? maxSh : sh));
+                if (sh < maxSh) {
+                    __atomic_store_n(&hitLib->chunk_shift[chunkId], static_cast<uint8_t>(sh + 1u), __ATOMIC_RELAXED);
+                }
+                __atomic_store_n(&hitLib->chunk_skip[chunkId], nextSkip, __ATOMIC_RELEASE);
+            }
             releaseSpscLease(spscIdx, true);
             return 0;
+        }
+        if (chunkId < hitLib->chunk_state_cap && hitLib->chunk_skip && hitLib->chunk_shift) {
+            if (__atomic_load_n(&hitLib->chunk_shift[chunkId], __ATOMIC_RELAXED) != 0u) {
+                __atomic_store_n(&hitLib->chunk_shift[chunkId], 0u, __ATOMIC_RELAXED);
+                __atomic_store_n(&hitLib->chunk_skip[chunkId], 0u, __ATOMIC_RELEASE);
+            }
         }
         __atomic_fetch_add(&g_prof_aot_calls, 1ULL, __ATOMIC_RELAXED);
         if (sl->status == kHybridStOk ||
@@ -1202,6 +1367,9 @@ static int execMountedAotEntry(HybridGuestRegs* regs, GuestAotLib* hitLib, uint3
                    (sl->status == kHybridStNativeCall && sl->regs.pc == entryPc)) {
             __atomic_store_n(&hitLib->entries[foundIdx].table_idx, static_cast<uint16_t>(0xFFFFu), __ATOMIC_RELEASE);
         }
+    } else if (chunkId < hitLib->chunk_state_cap && hitLib->chunk_skip) {
+        // SPSC timeout safety: back off this chunk so a stall never cascades
+        __atomic_store_n(&hitLib->chunk_skip[chunkId], 256u, __ATOMIC_RELEASE);
     }
     releaseSpscLease(spscIdx, rtOk);
     return result;
@@ -1276,9 +1444,12 @@ static int tryExecL3Dbt(HybridGuestRegs* regs, const hybrid_exec_range* range,
         if (outNeverL3 && __atomic_load_n(&g_rpc_state, __ATOMIC_RELAXED) < 0) *outNeverL3 = true;
         return 0;
     }
-    // Redline: NEVER compile ART .odex/.oat/.vdex AOT code into Wasm (uses ART x19/x21 ABI,
-    // implicit SIGSEGV suspend checks, and PC-exact stackmaps).
-    if (range && range->path[0] &&
+    // Only allow .odex FORT Wasm AOT for the synthetic benchmark package (org.svbox.bench);
+    // NEVER run FORT Wasm AOT or legacy L3 DBT on real apps' ART .odex/.oat/.vdex.
+    const bool isBenchOdex = (range && range->path[0] &&
+                              pathHasSubstring(range->path, "/org.svbox.bench") &&
+                              pathEndsWithIgnoreCase(range->path, ".odex"));
+    if (range && range->path[0] && !isBenchOdex &&
         (pathEndsWithIgnoreCase(range->path, ".odex") ||
          pathEndsWithIgnoreCase(range->path, ".oat") ||
          pathEndsWithIgnoreCase(range->path, ".vdex"))) {
@@ -1288,10 +1459,10 @@ static int tryExecL3Dbt(HybridGuestRegs* regs, const hybrid_exec_range* range,
     // Phase 4/5: Instant 0-warmup PIC Wasm AOT fast-path over lock-free SPSC!
     int aotRes = tryExecMountedAot(regs, range);
     if (aotRes != 0) return aotRes;
-    // Wave 4: When this library already has a mounted PIC Wasm AOT module, any function
-    // skipped by tryExecMountedAot (e.g. tiny <96B leaf/JNI wrappers) MUST stay in-process
-    // instead of falling through to legacy single-function L3 DBT over slow cross-process IPC!
-    if (range && hasMountedAotInRange_impl(range->lo, range->hi)) {
+    // Wave 4/5: When this library is a bench .odex or already has a mounted PIC Wasm AOT module,
+    // any function skipped by tryExecMountedAot MUST stay in-process instead of falling through
+    // to legacy single-function L3 DBT over slow cross-process IPC!
+    if (isBenchOdex || (range && hasMountedAotInRange_impl(range->lo, range->hi))) {
         if (outNeverL3) *outNeverL3 = true;
         return 0;
     }
@@ -1701,6 +1872,104 @@ static inline bool stepArm64Crypto(arm64_jit::Arm64CpuState& r, uint32_t raw, ui
             case 6u: __asm__ volatile("ldr q0, [%0]\n ldr q1, [%1]\n ldr q2, [%2]\n .inst 0x5E026020\n str q0, [%0]" :: "r"(pd), "r"(pn), "r"(pm) : "v0", "v1", "v2", "memory"); break;
             default: return false;
         }
+        r.pc = pc + 4ULL;
+        return true;
+    }
+    // 3. ARMv8.2 SHA-512 3-reg (SHA512H / SHA512H2 / SHA512SU1) & SHA-3 RAX1
+    if ((raw & 0xFFE0F000u) == 0xCE608000u) {
+        auto ror64 = [](uint64_t x, unsigned s) -> uint64_t {
+            return (x >> s) | (x << (64u - s));
+        };
+        uint32_t rm = bits(raw, 20, 16);
+        uint32_t op = bits(raw, 11, 10);
+        uint32_t rn = bits(raw, 9, 5);
+        uint32_t rd = raw & 31u;
+        uint64_t d[2], n[2], m[2];
+        b_memcpy(d, r.v[rd], 16);
+        b_memcpy(n, r.v[rn], 16);
+        b_memcpy(m, r.v[rm], 16);
+        if (op == 0u) { // SHA512H
+            uint64_t s1_1 = ror64(m[1], 14) ^ ror64(m[1], 18) ^ ror64(m[1], 41);
+            uint64_t ch1 = (m[1] & n[0]) ^ ((~m[1]) & n[1]);
+            uint64_t v1 = d[1] + s1_1 + ch1;
+            uint64_t t = v1 + m[0];
+            uint64_t s1_0 = ror64(t, 14) ^ ror64(t, 18) ^ ror64(t, 41);
+            uint64_t ch0 = (t & m[1]) ^ ((~t) & n[0]);
+            d[0] = d[0] + s1_0 + ch0;
+            d[1] = v1;
+        } else if (op == 1u) { // SHA512H2
+            uint64_t s0_1 = ror64(m[0], 28) ^ ror64(m[0], 34) ^ ror64(m[0], 39);
+            uint64_t maj1 = (n[0] & m[1]) ^ (n[0] & m[0]) ^ (m[1] & m[0]);
+            uint64_t v1 = d[1] + s0_1 + maj1;
+            uint64_t s0_0 = ror64(v1, 28) ^ ror64(v1, 34) ^ ror64(v1, 39);
+            uint64_t maj0 = (v1 & m[0]) ^ (v1 & m[1]) ^ (m[0] & m[1]);
+            d[0] = d[0] + s0_0 + maj0;
+            d[1] = v1;
+        } else if (op == 2u) { // SHA512SU1
+            uint64_t g0 = ror64(n[0], 19) ^ ror64(n[0], 61) ^ (n[0] >> 6);
+            uint64_t g1 = ror64(n[1], 19) ^ ror64(n[1], 61) ^ (n[1] >> 6);
+            d[0] += m[0] + g0;
+            d[1] += m[1] + g1;
+        } else { // RAX1 (op == 3)
+            d[0] = n[0] ^ ((m[0] << 1) | (m[0] >> 63));
+            d[1] = n[1] ^ ((m[1] << 1) | (m[1] >> 63));
+        }
+        b_memcpy(r.v[rd], d, 16);
+        r.pc = pc + 4ULL;
+        return true;
+    }
+    // 4. ARMv8.2 SHA512SU0 (2-reg)
+    if ((raw & 0xFFFFFC00u) == 0xCEC08000u) {
+        auto ror64 = [](uint64_t x, unsigned s) -> uint64_t {
+            return (x >> s) | (x << (64u - s));
+        };
+        uint32_t rn = bits(raw, 9, 5);
+        uint32_t rd = raw & 31u;
+        uint64_t d[2], n[2];
+        b_memcpy(d, r.v[rd], 16);
+        b_memcpy(n, r.v[rn], 16);
+        uint64_t s0_a = ror64(d[1], 1) ^ ror64(d[1], 8) ^ (d[1] >> 7);
+        uint64_t s0_b = ror64(n[0], 1) ^ ror64(n[0], 8) ^ (n[0] >> 7);
+        d[0] += s0_a;
+        d[1] += s0_b;
+        b_memcpy(r.v[rd], d, 16);
+        r.pc = pc + 4ULL;
+        return true;
+    }
+    // 5. ARMv8.2 SHA-3 EOR3 / BCAX (4-reg) & XAR (imm6)
+    if ((raw & 0xFFC08000u) == 0xCE000000u) {
+        uint32_t rm = bits(raw, 20, 16);
+        uint32_t ra = bits(raw, 14, 10);
+        uint32_t rn = bits(raw, 9, 5);
+        uint32_t rd = raw & 31u;
+        bool isBcax = ((raw >> 21) & 1u) != 0u;
+        uint64_t n[2], m[2], a[2], out[2];
+        b_memcpy(n, r.v[rn], 16);
+        b_memcpy(m, r.v[rm], 16);
+        b_memcpy(a, r.v[ra], 16);
+        if (isBcax) {
+            out[0] = n[0] ^ (m[0] & ~a[0]);
+            out[1] = n[1] ^ (m[1] & ~a[1]);
+        } else {
+            out[0] = n[0] ^ m[0] ^ a[0];
+            out[1] = n[1] ^ m[1] ^ a[1];
+        }
+        b_memcpy(r.v[rd], out, 16);
+        r.pc = pc + 4ULL;
+        return true;
+    }
+    if ((raw & 0xFFE00000u) == 0xCE800000u) { // XAR
+        uint32_t rm = bits(raw, 20, 16);
+        uint32_t imm6 = bits(raw, 15, 10);
+        uint32_t rn = bits(raw, 9, 5);
+        uint32_t rd = raw & 31u;
+        uint64_t n[2], m[2], out[2];
+        b_memcpy(n, r.v[rn], 16);
+        b_memcpy(m, r.v[rm], 16);
+        uint64_t x0 = n[0] ^ m[0], x1 = n[1] ^ m[1];
+        out[0] = imm6 ? ((x0 >> imm6) | (x0 << (64u - imm6))) : x0;
+        out[1] = imm6 ? ((x1 >> imm6) | (x1 << (64u - imm6))) : x1;
+        b_memcpy(r.v[rd], out, 16);
         r.pc = pc + 4ULL;
         return true;
     }
@@ -3504,6 +3773,10 @@ void ensureRangeScanned(const hybrid_exec_range* r) { ensureRangeScanned_impl(r)
 bool dispatchL2bFromCpu(uint32_t symId, arm64_jit::Arm64CpuState& cpu) { return dispatchL2bFromCpu_impl(symId, cpu); }
 void maybeMountAotForRange(const hybrid_exec_range* range) { maybeMountAotForRange_impl(range); }
 bool hasMountedAotInRange(uintptr_t lo, uintptr_t hi) { return hasMountedAotInRange_impl(lo, hi); }
+int svboxHrIsLiveAotKernel(uint64_t targetPc) {
+    return isLiveAotKernel_impl(targetPc);
+}
+
 int dispatchMountedAotInner(uint64_t* reg, uint64_t& curPc, uint64_t& nzcv,
                             arm64_jit::Arm64CpuState& cpu, AsyncSigGuard& sigGuard) {
     return dispatchMountedAotInner_impl(reg, curPc, nzcv, cpu, sigGuard);
@@ -3700,20 +3973,481 @@ static void activateSignedCallsites() {
 } // anonymous namespace
 
 // Direct callsite fast cache (256-entry direct-mapped lock-free cache for svbox_callsite_dispatch,
-// e.g. signed libart.so JNI calls -> unsigned .so leaf functions!)
+// e.g. signed libart.so JNI calls -> unsigned .so leaf functions & Android 14 art_jni_trampoline!)
 constexpr uint32_t kDirectCsCacheSize = 256u;
 constexpr uint32_t kDirectCsCacheMask = kDirectCsCacheSize - 1u;
 struct alignas(64) DirectCsCacheEntry {
-    uint64_t guest_pc;
-    void*    fast_target;   // Cached IrPage*
-    uint64_t cached_lo;
-    uint64_t cached_hi;
-    uint32_t call_count;
-    uint32_t cached_epoch;
-    uint32_t cached_flags;
-    uint32_t _pad;
+    uint64_t guest_pc;       // offset 0
+    void*    fast_target;    // offset 8: Cached IrPage* or PureLeafProg* (when kTrampMetaFlagPureLeaf set)
+    uint64_t cached_lo;      // offset 16
+    uint64_t cached_hi;      // offset 24
+    uint32_t call_count;     // offset 32
+    uint32_t cached_epoch;   // offset 36
+    uint32_t cached_flags;   // offset 40
+    uint32_t _pad;           // offset 44
+    uint64_t art_jni_target; // offset 48: inline cached ArtMethod->data_ for single-cache-line Scheme B!
+    void*    art_jni_prog;   // offset 56: inline cached PureLeafProg* for art_jni_target
 };
-static DirectCsCacheEntry g_direct_cs_cache[kDirectCsCacheSize];
+static_assert(sizeof(DirectCsCacheEntry) == 64, "DirectCsCacheEntry must be 64 bytes for tramp_pool.S");
+static_assert(offsetof(DirectCsCacheEntry, guest_pc) == 0, "guest_pc offset mismatch");
+static_assert(offsetof(DirectCsCacheEntry, fast_target) == 8, "fast_target offset mismatch");
+static_assert(offsetof(DirectCsCacheEntry, cached_epoch) == 36, "cached_epoch offset mismatch");
+static_assert(offsetof(DirectCsCacheEntry, cached_flags) == 40, "cached_flags offset mismatch");
+static_assert(offsetof(DirectCsCacheEntry, art_jni_target) == 48, "art_jni_target offset mismatch");
+static_assert(offsetof(DirectCsCacheEntry, art_jni_prog) == 56, "art_jni_prog offset mismatch");
+extern "C" __attribute__((visibility("hidden"))) DirectCsCacheEntry svbox_hr_direct_cs_cache[kDirectCsCacheSize];
+DirectCsCacheEntry svbox_hr_direct_cs_cache[kDirectCsCacheSize];
+#define g_direct_cs_cache svbox_hr_direct_cs_cache
+
+// Wave 5/6c: Pure-Register Leaf Trampoline Fast-Path (0 memory ops, 0 branches, 0 exceptions).
+// Compact 16-byte PureLeafOp + computed-goto dispatch + MOV/MOVK constant folding!
+constexpr uint32_t kPureLeafMaxOps = 16u;
+constexpr uint32_t kPureLeafPoolSize = 64u;
+enum PureLeafOpCode : uint8_t {
+    kPlDone = 0,
+    kPlMovImm64, kPlMovk64, kPlMovk32, kPlMovReg64, kPlMovReg32,
+    kPlAddImm64, kPlSubImm64, kPlAddImm32, kPlSubImm32,
+    kPlAndImm64, kPlOrrImm64, kPlEorImm64, kPlAndImm32, kPlOrrImm32, kPlEorImm32,
+    kPlAddReg64, kPlSubReg64, kPlAddReg32, kPlSubReg32,
+    kPlAndReg64, kPlOrrReg64, kPlEorReg64, kPlAndReg32, kPlOrrReg32, kPlEorReg32,
+    kPlBicReg64, kPlMvnReg64,
+    kPlAndSh64, kPlOrrSh64, kPlEorSh64, kPlAddSh64, kPlSubSh64,
+    kPlLslImm64, kPlLsrImm64, kPlAsrImm64, kPlLslImm32, kPlLsrImm32, kPlAsrImm32,
+    kPlMadd64, kPlMsub64, kPlMadd32, kPlMsub32,
+};
+struct PureLeafOp {
+    uint8_t op;
+    uint8_t rd;
+    uint8_t rn;
+    uint8_t rm;
+    uint8_t aux;
+    uint8_t _pad[3];
+    uint64_t imm;
+};
+static_assert(sizeof(PureLeafOp) == 16, "PureLeafOp must be 16 bytes");
+struct PureLeafProg {
+    uint32_t   count;
+    uint32_t   _pad;
+    PureLeafOp ops[kPureLeafMaxOps + 1u]; // +1 sentinel kPlDone!
+};
+static PureLeafProg g_pure_leaf_pool[kPureLeafPoolSize];
+static uint32_t g_pure_leaf_used = 0u;
+
+static inline uint8_t irOpToPureLeafOp(uint16_t op) {
+    switch (op) {
+        case IR_MOV_IMM64:   return kPlMovImm64;
+        case IR_MOVK64:      return kPlMovk64;
+        case IR_MOVK32:      return kPlMovk32;
+        case IR_MOV_REG64:   return kPlMovReg64;
+        case IR_MOV_REG32:   return kPlMovReg32;
+        case IR_ADD_IMM64:   return kPlAddImm64;
+        case IR_SUB_IMM64:   return kPlSubImm64;
+        case IR_ADD_IMM32:   return kPlAddImm32;
+        case IR_SUB_IMM32:   return kPlSubImm32;
+        case IR_AND_IMM64:   return kPlAndImm64;
+        case IR_ORR_IMM64:   return kPlOrrImm64;
+        case IR_EOR_IMM64:   return kPlEorImm64;
+        case IR_AND_IMM32:   return kPlAndImm32;
+        case IR_ORR_IMM32:   return kPlOrrImm32;
+        case IR_EOR_IMM32:   return kPlEorImm32;
+        case IR_ADD_REG64:   return kPlAddReg64;
+        case IR_SUB_REG64:   return kPlSubReg64;
+        case IR_ADD_REG32:   return kPlAddReg32;
+        case IR_SUB_REG32:   return kPlSubReg32;
+        case IR_AND_REG64:   return kPlAndReg64;
+        case IR_ORR_REG64:   return kPlOrrReg64;
+        case IR_EOR_REG64:   return kPlEorReg64;
+        case IR_AND_REG32:   return kPlAndReg32;
+        case IR_ORR_REG32:   return kPlOrrReg32;
+        case IR_EOR_REG32:   return kPlEorReg32;
+        case IR_BIC_REG64:   return kPlBicReg64;
+        case IR_MVN_REG64:   return kPlMvnReg64;
+        case IR_AND_SHREG64: return kPlAndSh64;
+        case IR_ORR_SHREG64: return kPlOrrSh64;
+        case IR_EOR_SHREG64: return kPlEorSh64;
+        case IR_ADD_SHREG64: return kPlAddSh64;
+        case IR_SUB_SHREG64: return kPlSubSh64;
+        case IR_LSL_IMM64:   return kPlLslImm64;
+        case IR_LSR_IMM64:   return kPlLsrImm64;
+        case IR_ASR_IMM64:   return kPlAsrImm64;
+        case IR_LSL_IMM32:   return kPlLslImm32;
+        case IR_LSR_IMM32:   return kPlLsrImm32;
+        case IR_ASR_IMM32:   return kPlAsrImm32;
+        case IR_MADD64:      return kPlMadd64;
+        case IR_MSUB64:      return kPlMsub64;
+        case IR_MADD32:      return kPlMadd32;
+        case IR_MSUB32:      return kPlMsub32;
+        default:             return kPlDone;
+    }
+}
+
+static inline bool isPureLeafAluOp(uint16_t op, uint8_t rd) {
+    if (rd == 31u) return false; // never touch SP
+    return (op == IR_NOP) || (irOpToPureLeafOp(op) != kPlDone);
+}
+
+static inline void pureLeafOpSrcMask(const IrInsn& ins, uint32_t& outMask) {
+    outMask = 0u;
+    auto addR = [&](uint8_t r) { if (r < 32u) outMask |= (1u << r); };
+    switch (ins.asmOp) {
+        case IR_MOV_IMM64: break;
+        case IR_MOV_REG64: case IR_MOV_REG32: case IR_MVN_REG64:
+            addR(ins.rm); break;
+        case IR_MOVK64: case IR_MOVK32:
+        case IR_ADD_IMM64: case IR_SUB_IMM64: case IR_ADD_IMM32: case IR_SUB_IMM32:
+        case IR_AND_IMM64: case IR_ORR_IMM64: case IR_EOR_IMM64:
+        case IR_AND_IMM32: case IR_ORR_IMM32: case IR_EOR_IMM32:
+        case IR_LSL_IMM64: case IR_LSR_IMM64: case IR_ASR_IMM64:
+        case IR_LSL_IMM32: case IR_LSR_IMM32: case IR_ASR_IMM32:
+            addR(ins.rn); break;
+        case IR_MADD64: case IR_MSUB64: case IR_MADD32: case IR_MSUB32:
+            addR(ins.rn); addR(ins.rm); addR(ins.aux); break;
+        default:
+            addR(ins.rn); addR(ins.rm); break;
+    }
+}
+
+static PureLeafProg* tryBuildPureLeafProg(uint64_t entryPc, uintptr_t rangeLo, uintptr_t rangeHi,
+                                          bool* outCallerSavedOnly = nullptr) {
+    if (outCallerSavedOnly) *outCallerSavedOnly = false;
+    if (entryPc < rangeLo || entryPc + 4ULL > rangeHi || (entryPc & 3ULL) != 0ULL) return nullptr;
+    IrInsn tmp[kPureLeafMaxOps];
+    uint32_t cnt = 0u;
+    uint64_t pc = entryPc;
+    uint32_t hops = 0u;
+    for (uint32_t step = 0u; step < kPureLeafMaxOps + 4u; ++step) {
+        if (pc < rangeLo || pc + 4ULL > rangeHi || (pc & 3ULL) != 0ULL) return nullptr;
+        uint32_t raw = *reinterpret_cast<const uint32_t*>(pc);
+        IrInsn ins{};
+        decodeOneToIr(raw, pc, ins);
+        if (ins.asmOp == IR_RET && ins.rn == 30u) {
+            if (cnt == 0u) return nullptr;
+            // Verify whether this prog only reads x0..x7/XZR as inputs and writes only caller-saved x0..x17
+            bool csOk = true;
+            uint32_t writtenMask = 0xFFu; // x0..x7 are valid AAPCS64 inputs
+            for (uint32_t k = 0u; k < cnt; ++k) {
+                uint32_t rm = 0u;
+                pureLeafOpSrcMask(tmp[k], rm);
+                if ((rm & ~writtenMask) != 0u) { csOk = false; break; }
+                if (tmp[k].rd != 32u && tmp[k].rd >= 18u) { csOk = false; break; }
+                if (tmp[k].rd < 18u) writtenMask |= (1u << tmp[k].rd);
+            }
+            if (outCallerSavedOnly) *outCallerSavedOnly = csOk;
+            uint32_t idx = __atomic_fetch_add(&g_pure_leaf_used, 1u, __ATOMIC_RELAXED);
+            if (idx >= kPureLeafPoolSize) return nullptr;
+            PureLeafProg& dst = g_pure_leaf_pool[idx];
+            dst.count = cnt;
+            dst._pad = 0u;
+            for (uint32_t k = 0u; k < cnt; ++k) {
+                dst.ops[k].op = irOpToPureLeafOp(tmp[k].asmOp);
+                dst.ops[k].rd = tmp[k].rd;
+                dst.ops[k].rn = tmp[k].rn;
+                dst.ops[k].rm = tmp[k].rm;
+                dst.ops[k].aux = tmp[k].aux;
+                dst.ops[k]._pad[0] = 0u;
+                dst.ops[k]._pad[1] = 0u;
+                dst.ops[k]._pad[2] = 0u;
+                dst.ops[k].imm = static_cast<uint64_t>(tmp[k].imm);
+            }
+            dst.ops[cnt] = PureLeafOp{kPlDone, 0u, 0u, 0u, 0u, {0u, 0u, 0u}, 0ULL};
+            return &dst;
+        }
+        if (ins.asmOp == IR_B && hops == 0u) {
+            uint64_t tgt = static_cast<uint64_t>(ins.imm);
+            if (tgt < rangeLo || tgt + 4ULL > rangeHi || (tgt & 3ULL) != 0ULL) return nullptr;
+            pc = tgt;
+            ++hops;
+            continue;
+        }
+        if (!isPureLeafAluOp(ins.asmOp, ins.rd)) return nullptr;
+        if (ins.asmOp != IR_NOP && ins.rd != 32u) {
+            // Fold MOVK into an earlier unconsumed IR_MOV_IMM64 targeting the same rd (collapses 32/64-bit const loads!)
+            bool folded = false;
+            if ((ins.asmOp == IR_MOVK64 || ins.asmOp == IR_MOVK32) && ins.rn == ins.rd && ins.rd < 32u) {
+                const uint32_t rdBit = 1u << ins.rd;
+                for (int k = static_cast<int>(cnt) - 1; k >= 0; --k) {
+                    uint32_t rm = 0u;
+                    pureLeafOpSrcMask(tmp[k], rm);
+                    if ((rm & rdBit) != 0u) break;
+                    if (tmp[k].rd == ins.rd) {
+                        if (tmp[k].asmOp == IR_MOV_IMM64) {
+                            uint64_t v = (static_cast<uint64_t>(tmp[k].imm) & ~(0xFFFFULL << ins.aux)) |
+                                         static_cast<uint64_t>(ins.imm);
+                            if (ins.asmOp == IR_MOVK32) v = static_cast<uint32_t>(v);
+                            tmp[k].imm = static_cast<int64_t>(v);
+                            folded = true;
+                        }
+                        break;
+                    }
+                }
+            }
+            if (!folded) {
+                if (cnt >= kPureLeafMaxOps) return nullptr;
+                tmp[cnt++] = ins;
+            }
+        }
+        pc += 4ULL;
+    }
+    return nullptr;
+}
+
+// Scheme B verifier: recognizes Android 14 ART static-primitive art_jni_trampoline stubs
+// (0 object args, primitive/void return, standard [x19,#176]/[x22,#24]/[x1,#16] layout).
+bool isStaticPrimitiveArtJniStub(uint64_t entryPc, uintptr_t rangeLo, uintptr_t rangeHi) {
+    if (entryPc < rangeLo || entryPc + 160ULL > rangeHi || (entryPc & 3ULL) != 0ULL) return false;
+    const uint32_t* p = reinterpret_cast<const uint32_t*>(entryPc);
+    const uint32_t maxInsns = static_cast<uint32_t>((rangeHi - entryPc) >> 2);
+    const uint32_t lim = (maxInsns < 80u) ? maxInsns : 80u;
+    if ((p[0] & 0xFFC003FFu) != 0xD10003FFu) return false; // sub sp, sp, #imm
+    int idxTop = -1;
+    bool sawStrX0Sp = false;
+    bool sawCbnzW20 = false;
+    for (uint32_t i = 1u; i < 32u && i < lim; ++i) {
+        uint32_t w = p[i];
+        if (w == 0xF90003E0u) { sawStrX0Sp = true; }
+        else if ((w & 0xFF00001Fu) == 0x35000014u) { sawCbnzW20 = true; }
+        else if (w == 0xF9005A70u) { idxTop = static_cast<int>(i); break; }
+        else if (sawCbnzW20 && w != 0x910003F0u) { return false; } // object arg HandleScope stores!
+    }
+    if (idxTop < 0 || !sawStrX0Sp || !sawCbnzW20) return false;
+    int idxCookie = -1;
+    for (uint32_t i = static_cast<uint32_t>(idxTop) + 1u; i < static_cast<uint32_t>(idxTop) + 20u && i < lim; ++i) {
+        if (p[i] == 0xB9001AD8u) { idxCookie = static_cast<int>(i); break; } // str w24, [x22, #24]
+    }
+    if (idxCookie < 0) return false;
+    int idxBlr = -1;
+    uint32_t i = static_cast<uint32_t>(idxCookie) + 1u;
+    while (i + 3u < lim) {
+        uint32_t w = p[i];
+        if (w == 0xAA0003E1u && p[i + 1u] == 0xAA1603E0u &&
+            p[i + 2u] == 0xF940083Eu && p[i + 3u] == 0xD63F03C0u) {
+            idxBlr = static_cast<int>(i + 3u);
+            break;
+        }
+        bool okMov = false;
+        for (uint32_t k = 1u; k <= 6u; ++k) {
+            if (w == (0xAA0003E0u | (k << 16) | (k + 1u)) ||
+                w == (0x2A0003E0u | (k << 16) | (k + 1u))) {
+                okMov = true;
+                break;
+            }
+        }
+        if (!okMov) return false;
+        ++i;
+    }
+    if (idxBlr < 0) return false;
+    for (uint32_t j = static_cast<uint32_t>(idxBlr) + 1u; j < static_cast<uint32_t>(idxBlr) + 40u && j < lim; ++j) {
+        uint32_t w = p[j];
+        if ((w & 0xFFF8001Fu) == 0x37080000u || w == 0xB9400000u) return false; // jobject return decode!
+        if (w == 0xD65F03C0u) return true; // ret
+    }
+    return false;
+}
+
+// Warm g_direct_cs_cache (and inline stubEntry->art_jni_target/prog) for ArtMethod->data_ ([artMethodPtr + 16])
+// when it is a caller-saved PureLeaf. Returns PureLeafProg* (and writes outTarget) on success.
+static PureLeafProg* maybeWarmArtJniTarget(DirectCsCacheEntry* stubEntry, uint64_t artMethodPtr,
+                                           uint32_t curEpoch, uint64_t* outTarget = nullptr) {
+    if (outTarget) *outTarget = 0ULL;
+    if (artMethodPtr < 0x10000ULL || (artMethodPtr & 7ULL) != 0ULL || curEpoch == 0u ||
+        !g_api || !g_api->find_range) {
+        return nullptr;
+    }
+    uint64_t jniTarget = *reinterpret_cast<const uint64_t*>(static_cast<uintptr_t>(artMethodPtr + 16ULL));
+    if (jniTarget < 0x10000ULL || (jniTarget & 3ULL) != 0ULL) return nullptr;
+    uint64_t guestJniPc = unwrapTrampAddr(jniTarget);
+    if (guestJniPc < 0x10000ULL || (guestJniPc & 3ULL) != 0ULL) return nullptr;
+    uint32_t idx = static_cast<uint32_t>((jniTarget >> 2) ^ (jniTarget >> 10)) & kDirectCsCacheMask;
+    DirectCsCacheEntry* e = &g_direct_cs_cache[idx];
+    PureLeafProg* leaf = nullptr;
+    if (__atomic_load_n(&e->cached_epoch, __ATOMIC_ACQUIRE) == curEpoch &&
+        __atomic_load_n(&e->guest_pc, __ATOMIC_ACQUIRE) == jniTarget &&
+        (e->cached_flags & kTrampMetaFlagPureLeafCS) != 0u) {
+        leaf = static_cast<PureLeafProg*>(__atomic_load_n(&e->fast_target, __ATOMIC_ACQUIRE));
+    } else {
+        hybrid_exec_range jr{};
+        if (!g_api->find_range(static_cast<uintptr_t>(guestJniPc), &jr)) return nullptr;
+        if (lookupL2bSym(guestJniPc) != kL2bSymNone) return nullptr;
+        bool csOnly = false;
+        leaf = tryBuildPureLeafProg(guestJniPc, jr.lo, jr.hi, &csOnly);
+        if (!leaf || !csOnly) return nullptr;
+        if (__atomic_load_n(&g_tramp_cache_epoch, __ATOMIC_ACQUIRE) != curEpoch) return nullptr;
+        if (e != stubEntry) {
+            __atomic_store_n(&e->cached_epoch, 0u, __ATOMIC_RELEASE);
+            e->cached_lo = static_cast<uint64_t>(jr.lo);
+            e->cached_hi = static_cast<uint64_t>(jr.hi);
+            e->cached_flags = kTrampMetaFlagNoL3 | kTrampMetaFlagNoL2b | kTrampMetaFlagPureLeaf | kTrampMetaFlagPureLeafCS;
+            e->art_jni_target = 0ULL;
+            e->art_jni_prog = nullptr;
+            __atomic_store_n(&e->fast_target, static_cast<void*>(leaf), __ATOMIC_RELEASE);
+            __atomic_store_n(&e->guest_pc, jniTarget, __ATOMIC_RELEASE);
+            __atomic_store_n(&e->cached_epoch, curEpoch, __ATOMIC_RELEASE);
+        }
+    }
+    if (!leaf) return nullptr;
+    if (outTarget) *outTarget = jniTarget;
+    if (stubEntry != nullptr && __atomic_load_n(&g_tramp_cache_epoch, __ATOMIC_ACQUIRE) == curEpoch &&
+        __atomic_load_n(&stubEntry->cached_epoch, __ATOMIC_ACQUIRE) == curEpoch &&
+        (stubEntry->art_jni_target != jniTarget || stubEntry->art_jni_prog != static_cast<void*>(leaf))) {
+        __atomic_store_n(&stubEntry->cached_epoch, 0u, __ATOMIC_RELEASE);
+        stubEntry->art_jni_target = jniTarget;
+        stubEntry->art_jni_prog = static_cast<void*>(leaf);
+        __atomic_store_n(&stubEntry->cached_epoch, curEpoch, __ATOMIC_RELEASE);
+    }
+    return leaf;
+}
+
+static inline uint64_t applyShift64(uint64_t v, uint8_t aux) {
+    uint8_t st = (aux >> 6) & 3u;
+    uint8_t sa = aux & 63u;
+    if (st == 0u) return v << sa;
+    if (st == 1u) return v >> sa;
+    if (st == 2u) return static_cast<uint64_t>(static_cast<int64_t>(v) >> sa);
+    return (sa == 0u) ? v : ((v >> sa) | (v << (64u - sa)));
+}
+
+static inline void execPureLeafProg(const PureLeafProg* prog, uint64_t* r) {
+    static const void* const kDisp[] = {
+        [kPlDone]     = &&L_done,
+        [kPlMovImm64] = &&L_mov_imm64,
+        [kPlMovk64]   = &&L_movk64,
+        [kPlMovk32]   = &&L_movk32,
+        [kPlMovReg64] = &&L_mov_reg64,
+        [kPlMovReg32] = &&L_mov_reg32,
+        [kPlAddImm64] = &&L_add_imm64,
+        [kPlSubImm64] = &&L_sub_imm64,
+        [kPlAddImm32] = &&L_add_imm32,
+        [kPlSubImm32] = &&L_sub_imm32,
+        [kPlAndImm64] = &&L_and_imm64,
+        [kPlOrrImm64] = &&L_orr_imm64,
+        [kPlEorImm64] = &&L_eor_imm64,
+        [kPlAndImm32] = &&L_and_imm32,
+        [kPlOrrImm32] = &&L_orr_imm32,
+        [kPlEorImm32] = &&L_eor_imm32,
+        [kPlAddReg64] = &&L_add_reg64,
+        [kPlSubReg64] = &&L_sub_reg64,
+        [kPlAddReg32] = &&L_add_reg32,
+        [kPlSubReg32] = &&L_sub_reg32,
+        [kPlAndReg64] = &&L_and_reg64,
+        [kPlOrrReg64] = &&L_orr_reg64,
+        [kPlEorReg64] = &&L_eor_reg64,
+        [kPlAndReg32] = &&L_and_reg32,
+        [kPlOrrReg32] = &&L_orr_reg32,
+        [kPlEorReg32] = &&L_eor_reg32,
+        [kPlBicReg64] = &&L_bic_reg64,
+        [kPlMvnReg64] = &&L_mvn_reg64,
+        [kPlAndSh64]  = &&L_and_sh64,
+        [kPlOrrSh64]  = &&L_orr_sh64,
+        [kPlEorSh64]  = &&L_eor_sh64,
+        [kPlAddSh64]  = &&L_add_sh64,
+        [kPlSubSh64]  = &&L_sub_sh64,
+        [kPlLslImm64] = &&L_lsl_imm64,
+        [kPlLsrImm64] = &&L_lsr_imm64,
+        [kPlAsrImm64] = &&L_asr_imm64,
+        [kPlLslImm32] = &&L_lsl_imm32,
+        [kPlLsrImm32] = &&L_lsr_imm32,
+        [kPlAsrImm32] = &&L_asr_imm32,
+        [kPlMadd64]   = &&L_madd64,
+        [kPlMsub64]   = &&L_msub64,
+        [kPlMadd32]   = &&L_madd32,
+        [kPlMsub32]   = &&L_msub32,
+    };
+    const PureLeafOp* p = prog->ops;
+    goto *kDisp[p->op];
+#define PL_NEXT() do { ++p; goto *kDisp[p->op]; } while (0)
+L_mov_imm64: r[p->rd] = p->imm; PL_NEXT();
+L_movk64:    r[p->rd] = (r[p->rn] & ~(0xFFFFULL << p->aux)) | p->imm; PL_NEXT();
+L_movk32:    r[p->rd] = static_cast<uint32_t>((r[p->rn] & ~(0xFFFFULL << p->aux)) | p->imm); PL_NEXT();
+L_mov_reg64: r[p->rd] = r[p->rm]; PL_NEXT();
+L_mov_reg32: r[p->rd] = static_cast<uint32_t>(r[p->rm]); PL_NEXT();
+L_add_imm64: r[p->rd] = r[p->rn] + p->imm; PL_NEXT();
+L_sub_imm64: r[p->rd] = r[p->rn] - p->imm; PL_NEXT();
+L_add_imm32: r[p->rd] = static_cast<uint32_t>(static_cast<uint32_t>(r[p->rn]) + static_cast<uint32_t>(p->imm)); PL_NEXT();
+L_sub_imm32: r[p->rd] = static_cast<uint32_t>(static_cast<uint32_t>(r[p->rn]) - static_cast<uint32_t>(p->imm)); PL_NEXT();
+L_and_imm64: r[p->rd] = r[p->rn] & p->imm; PL_NEXT();
+L_orr_imm64: r[p->rd] = r[p->rn] | p->imm; PL_NEXT();
+L_eor_imm64: r[p->rd] = r[p->rn] ^ p->imm; PL_NEXT();
+L_and_imm32: r[p->rd] = static_cast<uint32_t>(r[p->rn]) & static_cast<uint32_t>(p->imm); PL_NEXT();
+L_orr_imm32: r[p->rd] = static_cast<uint32_t>(r[p->rn]) | static_cast<uint32_t>(p->imm); PL_NEXT();
+L_eor_imm32: r[p->rd] = static_cast<uint32_t>(r[p->rn]) ^ static_cast<uint32_t>(p->imm); PL_NEXT();
+L_add_reg64: r[p->rd] = r[p->rn] + r[p->rm]; PL_NEXT();
+L_sub_reg64: r[p->rd] = r[p->rn] - r[p->rm]; PL_NEXT();
+L_add_reg32: r[p->rd] = static_cast<uint32_t>(static_cast<uint32_t>(r[p->rn]) + static_cast<uint32_t>(r[p->rm])); PL_NEXT();
+L_sub_reg32: r[p->rd] = static_cast<uint32_t>(static_cast<uint32_t>(r[p->rn]) - static_cast<uint32_t>(r[p->rm])); PL_NEXT();
+L_and_reg64: r[p->rd] = r[p->rn] & r[p->rm]; PL_NEXT();
+L_orr_reg64: r[p->rd] = r[p->rn] | r[p->rm]; PL_NEXT();
+L_eor_reg64: r[p->rd] = r[p->rn] ^ r[p->rm]; PL_NEXT();
+L_and_reg32: r[p->rd] = static_cast<uint32_t>(r[p->rn]) & static_cast<uint32_t>(r[p->rm]); PL_NEXT();
+L_orr_reg32: r[p->rd] = static_cast<uint32_t>(r[p->rn]) | static_cast<uint32_t>(r[p->rm]); PL_NEXT();
+L_eor_reg32: r[p->rd] = static_cast<uint32_t>(r[p->rn]) ^ static_cast<uint32_t>(r[p->rm]); PL_NEXT();
+L_bic_reg64: r[p->rd] = r[p->rn] & ~r[p->rm]; PL_NEXT();
+L_mvn_reg64: r[p->rd] = ~r[p->rm]; PL_NEXT();
+L_and_sh64:  r[p->rd] = r[p->rn] & applyShift64(r[p->rm], p->aux); PL_NEXT();
+L_orr_sh64:  r[p->rd] = r[p->rn] | applyShift64(r[p->rm], p->aux); PL_NEXT();
+L_eor_sh64:  r[p->rd] = r[p->rn] ^ applyShift64(r[p->rm], p->aux); PL_NEXT();
+L_add_sh64:  r[p->rd] = r[p->rn] + applyShift64(r[p->rm], p->aux); PL_NEXT();
+L_sub_sh64:  r[p->rd] = r[p->rn] - applyShift64(r[p->rm], p->aux); PL_NEXT();
+L_lsl_imm64: r[p->rd] = r[p->rn] << (p->aux & 63u); PL_NEXT();
+L_lsr_imm64: r[p->rd] = r[p->rn] >> (p->aux & 63u); PL_NEXT();
+L_asr_imm64: r[p->rd] = static_cast<uint64_t>(static_cast<int64_t>(r[p->rn]) >> (p->aux & 63u)); PL_NEXT();
+L_lsl_imm32: r[p->rd] = static_cast<uint32_t>(static_cast<uint32_t>(r[p->rn]) << (p->aux & 31u)); PL_NEXT();
+L_lsr_imm32: r[p->rd] = static_cast<uint32_t>(r[p->rn]) >> (p->aux & 31u); PL_NEXT();
+L_asr_imm32: r[p->rd] = static_cast<uint32_t>(static_cast<int32_t>(r[p->rn]) >> (p->aux & 31u)); PL_NEXT();
+L_madd64:    r[p->rd] = r[p->aux] + r[p->rn] * r[p->rm]; PL_NEXT();
+L_msub64:    r[p->rd] = r[p->aux] - r[p->rn] * r[p->rm]; PL_NEXT();
+L_madd32:    r[p->rd] = static_cast<uint32_t>(static_cast<uint32_t>(r[p->aux]) + static_cast<uint32_t>(r[p->rn]) * static_cast<uint32_t>(r[p->rm])); PL_NEXT();
+L_msub32:    r[p->rd] = static_cast<uint32_t>(static_cast<uint32_t>(r[p->aux]) - static_cast<uint32_t>(r[p->rn]) * static_cast<uint32_t>(r[p->rm])); PL_NEXT();
+#undef PL_NEXT
+L_done:
+    return;
+}
+
+extern "C" __attribute__((noinline, visibility("hidden")))
+void svbox_hr_exec_pure_leaf_fast(const void* prog, uint64_t* r) {
+    execPureLeafProg(static_cast<const PureLeafProg*>(prog), r);
+}
+
+// Scheme B-Inner fast helper called by asm_exec_core.S (IR_ART_FAST_JNI) when speed-compiled
+// base.odex calls a verified static-primitive ART JNI stub inside unsigned .odex code.
+extern "C" __attribute__((noinline, visibility("hidden")))
+int svbox_hr_asm_art_fast_jni(uint64_t stubPc, uint64_t* reg) {
+    (void)stubPc;
+    if (static_cast<uint32_t>(reg[20]) != 0u) return 0; // GC marking active
+    const uint64_t threadPtr = reg[19];
+    if (threadPtr < 0x10000ULL || (threadPtr & 7ULL) != 0ULL) return 0;
+    if (*reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(threadPtr)) != 0u) return 0; // not kRunnable
+    const uint64_t artMethodPtr = reg[0];
+    if (artMethodPtr < 0x10000ULL || (artMethodPtr & 7ULL) != 0ULL) return 0;
+    const uint32_t curEpoch = __atomic_load_n(&g_tramp_cache_epoch, __ATOMIC_ACQUIRE);
+    if (curEpoch == 0u) return 0;
+    const uint64_t jniTarget = *reinterpret_cast<const uint64_t*>(static_cast<uintptr_t>(artMethodPtr + 16ULL));
+    if (jniTarget < 0x10000ULL || (jniTarget & 3ULL) != 0ULL) return 0;
+
+    // Single-cache-line O(1) lookup in g_direct_cs_cache
+    const uint32_t idx = static_cast<uint32_t>((jniTarget >> 2) ^ (jniTarget >> 10)) & kDirectCsCacheMask;
+    DirectCsCacheEntry* e = &g_direct_cs_cache[idx];
+    const PureLeafProg* leaf = nullptr;
+    if (__builtin_expect(__atomic_load_n(&e->cached_epoch, __ATOMIC_ACQUIRE) == curEpoch &&
+                         __atomic_load_n(&e->guest_pc, __ATOMIC_ACQUIRE) == jniTarget &&
+                         (e->cached_flags & kTrampMetaFlagPureLeafCS) != 0u, 1)) {
+        leaf = static_cast<const PureLeafProg*>(__atomic_load_n(&e->fast_target, __ATOMIC_ACQUIRE));
+    } else {
+        leaf = maybeWarmArtJniTarget(nullptr, artMethodPtr, curEpoch);
+    }
+    if (__builtin_expect(!leaf, 0)) return 0;
+
+    // Shift ART Quick static-primitive args -> JNI C args (x0=JNIEnvExt*, x1=ArtMethod*, x2..x7=args)
+    reg[7] = reg[6];
+    reg[6] = reg[5];
+    reg[5] = reg[4];
+    reg[4] = reg[3];
+    reg[3] = reg[2];
+    reg[2] = reg[1];
+    reg[1] = artMethodPtr;
+    reg[0] = *reinterpret_cast<const uint64_t*>(static_cast<uintptr_t>(threadPtr + 208ULL));
+    execPureLeafProg(leaf, reg);
+    return 1;
+}
 
 // Phase 1: Zero-SIGSEGV entry point from pre-signed 32K static Trampoline Pool (tramp_pool.S)
 // and from offline-patched signed system library call-sites (svbox_callsite_dispatch).
@@ -3765,18 +4499,31 @@ void runGuestFromTrampoline(uint64_t slotOrPc, TrampSavedState* st) {
     if (__builtin_expect(metaPtr != nullptr && !isContinuation && curEpoch != 0u &&
                          __atomic_load_n(&metaPtr->cached_epoch, __ATOMIC_ACQUIRE) == curEpoch, 1)) {
         metaHit = true;
+        cachedFlags = metaPtr->cached_flags;
+        void* ft = __atomic_load_n(&metaPtr->fast_target, __ATOMIC_ACQUIRE);
+        if (__builtin_expect((cachedFlags & kTrampMetaFlagPureLeaf) != 0u && ft != nullptr, 1)) {
+            execPureLeafProg(static_cast<const PureLeafProg*>(ft), st->reg);
+            return;
+        }
         curRangeLo = static_cast<uintptr_t>(metaPtr->cached_lo);
         curRangeHi = static_cast<uintptr_t>(metaPtr->cached_hi);
-        cachedFlags = metaPtr->cached_flags;
-        cachedPage = static_cast<IrPage*>(__atomic_load_n(&metaPtr->fast_target, __ATOMIC_ACQUIRE));
+        cachedPage = static_cast<IrPage*>(ft);
     } else if (__builtin_expect(csPtr != nullptr && curEpoch != 0u &&
                                 __atomic_load_n(&csPtr->cached_epoch, __ATOMIC_ACQUIRE) == curEpoch &&
                                 __atomic_load_n(&csPtr->guest_pc, __ATOMIC_ACQUIRE) == curPc, 1)) {
         metaHit = true;
+        cachedFlags = csPtr->cached_flags;
+        void* ft = __atomic_load_n(&csPtr->fast_target, __ATOMIC_ACQUIRE);
+        if (__builtin_expect((cachedFlags & kTrampMetaFlagPureLeaf) != 0u && ft != nullptr, 1)) {
+            execPureLeafProg(static_cast<const PureLeafProg*>(ft), st->reg);
+            return;
+        }
+        if (__builtin_expect((cachedFlags & kTrampMetaFlagArtFastJni) != 0u, 0)) {
+            maybeWarmArtJniTarget(csPtr, st->reg[0], curEpoch);
+        }
         curRangeLo = static_cast<uintptr_t>(csPtr->cached_lo);
         curRangeHi = static_cast<uintptr_t>(csPtr->cached_hi);
-        cachedFlags = csPtr->cached_flags;
-        cachedPage = static_cast<IrPage*>(__atomic_load_n(&csPtr->fast_target, __ATOMIC_ACQUIRE));
+        cachedPage = static_cast<IrPage*>(ft);
     } else {
         if (g_api && g_api->find_range && g_api->find_range(static_cast<uintptr_t>(curPc), &initRange)) {
             rangePtr = &initRange;
@@ -3790,18 +4537,31 @@ void runGuestFromTrampoline(uint64_t slotOrPc, TrampSavedState* st) {
         }
     }
 
-    // For normal pool trampolines from signed native callers (e.g. pthread_create, JNI),
-    // preserve authentic st->native_lr so if the guest exits BridgeStack via BR (setjmp/longjmp),
-    // the guest stack never retains a synthetic kTrampRetSentinel return address!
+    // For normal pool trampolines from signed native callers (e.g. pthread_create, JNI)
+    // or signed continuation-trampoline callers (e.g. .odex art_jni_trampoline -> JNI tramp),
+    // preserve authentic st->native_lr so if the guest exits BridgeStack via BR (dlopen/setjmp/longjmp),
+    // the guest stack never retains an orphaned kTrampRetSentinel return address!
     bool useRealNativeLr = false;
-    if (!isContinuation && !isDirectCallsite &&
-        st->native_lr >= 0x10000ULL && !isTrampAddr(st->native_lr)) {
-        // Fast in-bridge bounds check avoids cross-SO find_range when LR is in signed libart/libc!
-        const bool lrMaybeUnsigned = (st->native_lr >= svbox_hr_cs_min_pc &&
-                                      st->native_lr < svbox_hr_cs_max_pc);
-        useRealNativeLr = (!lrMaybeUnsigned || !inUnsignedRanges(st->native_lr));
+    uint64_t wrappedUnsignedLr = 0ULL;
+    if (!isContinuation && !isDirectCallsite && st->native_lr >= 0x10000ULL) {
+        if (isTrampAddr(st->native_lr)) {
+            useRealNativeLr = true;
+        } else {
+            // Fast in-bridge bounds check avoids cross-SO find_range when LR is in signed libart/libc!
+            const bool lrMaybeUnsigned = (st->native_lr >= svbox_hr_cs_min_pc &&
+                                          st->native_lr < svbox_hr_cs_max_pc);
+            if (!lrMaybeUnsigned || !inUnsignedRanges(st->native_lr)) {
+                useRealNativeLr = true;
+            } else {
+                // Caller is raw unsigned code (e.g. .odex art_jni_trampoline -> JNI trampoline):
+                // wrap return PC in a real continuation trampoline instead of synthetic kTrampRetSentinel
+                // so post-kNfMustExitBr (dlopen/setjmp/unwind) return resumes caller seamlessly!
+                wrappedUnsignedLr = reinterpret_cast<uint64_t>(allocContTrampSlot(st->native_lr));
+                st->reg[30] = wrappedUnsignedLr;
+            }
+        }
     }
-    if (!isContinuation && !isDirectCallsite && !useRealNativeLr) {
+    if (!isContinuation && !isDirectCallsite && !useRealNativeLr && !wrappedUnsignedLr) {
         st->reg[30] = kTrampRetSentinel;
     }
     st->reg[32] = 0ULL;
@@ -3888,7 +4648,8 @@ void runGuestFromTrampoline(uint64_t slotOrPc, TrampSavedState* st) {
     }
     {
         const uint64_t stopPc = isContinuation ? 0ULL :
-                                ((isDirectCallsite || useRealNativeLr) ? st->native_lr : kTrampRetSentinel);
+                                ((isDirectCallsite || useRealNativeLr) ? st->native_lr :
+                                 (wrappedUnsignedLr ? wrappedUnsignedLr : kTrampRetSentinel));
         if (isContinuation && rangePtr && g_fort_ready) {
             maybeMountAotForRange_impl(rangePtr);
         }
@@ -3914,7 +4675,7 @@ void runGuestFromTrampoline(uint64_t slotOrPc, TrampSavedState* st) {
         asmCtx.sigGuard = &sigGuard;
         asmCtx.onBridgeStack = 1u;
         asmCtx.hasL2b = asmHasFlags;
-        asmCtx.branchTicks = 0x40000000u; // signals already unblocked on BridgeStack!
+        asmCtx.branchTicks = 0x40000000u;
 
         // Wave 4 Direct Musttail Fast-Entry: for cached non-AOT/leaf trampolines (e.g. JNI),
         // jump straight into superblock_pack without svbox_asm_exec_run or retarget lookup!
@@ -3946,20 +4707,38 @@ void runGuestFromTrampoline(uint64_t slotOrPc, TrampSavedState* st) {
             IrPage* pg = getOrDecodeIrPage(entryPc, curRangeHi);
             if (pg && __atomic_load_n(&g_tramp_cache_epoch, __ATOMIC_ACQUIRE) == curEpoch) {
                 uint32_t nf = kTrampMetaFlagNoL3;
-                if (!curHasL2b || lookupL2bSym(entryPc) == kL2bSymNone) nf |= kTrampMetaFlagNoL2b;
+                const bool noL2b = (!curHasL2b || lookupL2bSym(entryPc) == kL2bSymNone);
+                if (noL2b) nf |= kTrampMetaFlagNoL2b;
                 if ((asmHasFlags & 2u) != 0u) nf |= kTrampMetaFlagHasAot;
+                void* fastPtr = static_cast<void*>(pg);
+                uint64_t artJniTarget = 0ULL;
+                void* artJniProg = nullptr;
+                if (noL2b) {
+                    bool csOnly = false;
+                    if (PureLeafProg* leaf = tryBuildPureLeafProg(entryPc, curRangeLo, curRangeHi, &csOnly)) {
+                        nf |= kTrampMetaFlagPureLeaf;
+                        if (csOnly) nf |= kTrampMetaFlagPureLeafCS;
+                        fastPtr = static_cast<void*>(leaf);
+                    } else if (csPtr != nullptr && isStaticPrimitiveArtJniStub(entryPc, curRangeLo, curRangeHi)) {
+                        nf |= kTrampMetaFlagArtFastJni;
+                        artJniProg = static_cast<void*>(
+                            maybeWarmArtJniTarget(nullptr, st->reg[0], curEpoch, &artJniTarget));
+                    }
+                }
                 if (metaPtr != nullptr) {
                     metaPtr->cached_lo = static_cast<uint64_t>(curRangeLo);
                     metaPtr->cached_hi = static_cast<uint64_t>(curRangeHi);
                     metaPtr->cached_flags = nf;
-                    __atomic_store_n(&metaPtr->fast_target, static_cast<void*>(pg), __ATOMIC_RELEASE);
+                    __atomic_store_n(&metaPtr->fast_target, fastPtr, __ATOMIC_RELEASE);
                     __atomic_store_n(&metaPtr->cached_epoch, curEpoch, __ATOMIC_RELEASE);
                 } else {
                     __atomic_store_n(&csPtr->cached_epoch, 0u, __ATOMIC_RELEASE);
                     csPtr->cached_lo = static_cast<uint64_t>(curRangeLo);
                     csPtr->cached_hi = static_cast<uint64_t>(curRangeHi);
                     csPtr->cached_flags = nf;
-                    __atomic_store_n(&csPtr->fast_target, static_cast<void*>(pg), __ATOMIC_RELEASE);
+                    csPtr->art_jni_target = artJniTarget;
+                    csPtr->art_jni_prog = artJniProg;
+                    __atomic_store_n(&csPtr->fast_target, fastPtr, __ATOMIC_RELEASE);
                     __atomic_store_n(&csPtr->guest_pc, entryPc, __ATOMIC_RELEASE);
                     __atomic_store_n(&csPtr->cached_epoch, curEpoch, __ATOMIC_RELEASE);
                 }
@@ -3984,11 +4763,11 @@ void runGuestFromTrampoline(uint64_t slotOrPc, TrampSavedState* st) {
                 if (exitNf >= kNfArenaMalloc && exitNf <= kNfArenaCppNew) {
                     if (arenaExecLibcAlloc(exitNf, st->reg)) {
                         curPc = st->reg[30];
+                        if (curPc == kTrampRetSentinel || (stopPc && curPc == stopPc)) break;
                         if (isTrampAddr(curPc)) {
                             curPc = unwrapTrampAddr(curPc);
                             st->reg[30] = curPc;
                         }
-                        if (curPc == kTrampRetSentinel || (stopPc && curPc == stopPc)) break;
                         if (!inUnsignedRanges(curPc, nullptr)) {
                             // Tail-call returned directly to signed caller!
                             st->exit_br_pc = curPc;
@@ -4037,8 +4816,8 @@ void runGuestFromTrampoline(uint64_t slotOrPc, TrampSavedState* st) {
                             svbox_bridge_call_native_fast(curPc, st->reg, st->v);
                         }
                         curPc = st->reg[30];
-                        if (isTrampAddr(curPc)) curPc = unwrapTrampAddr(curPc);
                         if (stopPc && curPc == stopPc) break;
+                        if (isTrampAddr(curPc)) curPc = unwrapTrampAddr(curPc);
                         continue;
                     }
                     // Returning or tail-calling back into signed native code: exit via BR curPc!

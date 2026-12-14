@@ -28,6 +28,7 @@
 #include <condition_variable>
 #include <csignal>
 #include <cstddef>
+#include <elf.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -252,6 +253,7 @@ struct HybridJsvmApi {
     decltype(&OH_JSVM_CompileWasmFunction) CompileWasmFunction = nullptr;
     decltype(&OH_JSVM_CreateWasmCache) CreateWasmCache = nullptr;
     decltype(&OH_JSVM_ReleaseCache) ReleaseCache = nullptr;
+    decltype(&OH_JSVM_MemoryPressureNotification) MemoryPressureNotification = nullptr;
 
     bool load() {
         static std::mutex sLoadMu;
@@ -303,6 +305,8 @@ struct HybridJsvmApi {
         LOAD_SYM(CompileWasmFunction, "OH_JSVM_CompileWasmFunction");
         LOAD_SYM(CreateWasmCache, "OH_JSVM_CreateWasmCache");
         LOAD_SYM(ReleaseCache, "OH_JSVM_ReleaseCache");
+        MemoryPressureNotification = reinterpret_cast<decltype(MemoryPressureNotification)>(
+            dlsym(handle, "OH_JSVM_MemoryPressureNotification"));
 #undef LOAD_SYM
         if (!sInited) {
             Init(nullptr);
@@ -847,6 +851,8 @@ public:
         std::memcpy(mem1Ptr_, &guestRegs, sizeof(HybridGuestRegs));
         slowFaulted_ = false;
         slowMemCount_ = 0u;
+        slowCbCount_ = 0u;
+        slowMemNs_ = 0ULL;
         writeCount_ = 0u;
         roCacheGen_++;
         activeSlot_ = spscSlot;
@@ -931,9 +937,9 @@ public:
             return false;
         }
         // Tier up all defined functions in the chunk (imports = 3: slow_load, slow_store, dispatch_cross;
-        // helpers = 8: resolve, 6 libc, dispatch; user funcs = chunk.funcCount + chunk.extraFastLeafCount).
+        // helpers = 9: resolve, 6 libc, dispatch, slow_indirect; user funcs = chunk.funcCount + chunk.extraFastLeafCount).
         const uint32_t firstDefined = 3u;
-        const uint32_t totalFuncs = firstDefined + 8u + chunk.funcCount + chunk.extraFastLeafCount;
+        const uint32_t totalFuncs = firstDefined + 9u + chunk.funcCount + chunk.extraFastLeafCount;
         for (uint32_t fi = firstDefined; fi < totalFuncs; ++fi) {
             api_.CompileWasmFunction(env_, mod, fi, JSVM_WASM_OPT_HIGH);
         }
@@ -950,7 +956,83 @@ public:
                 chunk.cacheKeyHex, chunk.wasmBytes.data(), chunk.wasmBytes.size(), nullptr, 0);
         }
         api_.CloseHandleScope(env_, hs);
+        if (++precompileCompiledCount_ % 8u == 0u) {
+            notifyMemoryPressure(JSVM_MEMORY_PRESSURE_LEVEL_MODERATE);
+        }
         return stored;
+    }
+
+    void notifyMemoryPressure(JSVM_MemoryPressureLevel level) {
+        if (env_ && api_.MemoryPressureNotification) {
+            (void)api_.MemoryPressureNotification(env_, level);
+        }
+    }
+
+    void setWorkerShard(uint32_t wid, uint32_t count) {
+        workerId_ = wid;
+        workerCount_ = (count > 0u) ? count : 1u;
+        // Dynamically scale per-worker Wasm AOT code cache based on physical host RAM
+        // so mega-games (1000+ chunks) stay hot without LRU eviction thrashing!
+        long pages = sysconf(_SC_PHYS_PAGES);
+        long pageSz = sysconf(_SC_PAGE_SIZE);
+        uint64_t totalRamBytes = (pages > 0 && pageSz > 0)
+            ? static_cast<uint64_t>(pages) * static_cast<uint64_t>(pageSz)
+            : 0ULL;
+        if (totalRamBytes >= 12ULL * 1024ULL * 1024ULL * 1024ULL) {
+            maxLoadedChunksPerWorker_ = 160u;
+            maxWorkerWasmCodeBytes_ = 256ULL * 1024ULL * 1024ULL;
+        } else if (totalRamBytes >= 8ULL * 1024ULL * 1024ULL * 1024ULL) {
+            maxLoadedChunksPerWorker_ = 96u;
+            maxWorkerWasmCodeBytes_ = 160ULL * 1024ULL * 1024ULL;
+        } else {
+            maxLoadedChunksPerWorker_ = 48u;
+            maxWorkerWasmCodeBytes_ = 96ULL * 1024ULL * 1024ULL;
+        }
+    }
+
+    void evictAotChunksIfNeeded(uint32_t incomingBytes) {
+        if (!env_) return;
+        bool evictedAny = false;
+        const uint64_t now = nowNs();
+        while ((aotChunkRefs_.size() >= maxLoadedChunksPerWorker_ ||
+                aotLoadedCodeBytes_ + incomingBytes > maxWorkerWasmCodeBytes_) &&
+               !aotChunkRefs_.empty()) {
+            auto victim = aotChunkRefs_.end();
+            uint64_t oldestTick = UINT64_MAX;
+            for (auto it = aotChunkRefs_.begin(); it != aotChunkRefs_.end(); ++it) {
+                if (it->second.pinned) continue; // never evict Hot-Chunk 0
+                if (it->second.lastTick < oldestTick) {
+                    oldestTick = it->second.lastTick;
+                    victim = it;
+                }
+            }
+            if (victim == aotChunkRefs_.end()) break;
+            const uint64_t victimKey = victim->first;
+            if (victim->second.ref) {
+                api_.DeleteReference(env_, victim->second.ref);
+            }
+            if (aotLoadedCodeBytes_ >= victim->second.approxCodeBytes) {
+                aotLoadedCodeBytes_ -= victim->second.approxCodeBytes;
+            } else {
+                aotLoadedCodeBytes_ = 0u;
+            }
+            aotChunkRefs_.erase(victim);
+            // Anti-thrash: reset heat counter and apply a 30s cooldown so evicted chunks
+            // cannot immediately re-queue themselves and cause an infinite evict/reload loop!
+            aotChunkHits_.erase(victimKey);
+            if (aotEvictedCooldown_.size() > 4096u) {
+                aotEvictedCooldown_.clear();
+            }
+            aotEvictedCooldown_[victimKey] = now + kEvictCooldownNs;
+            ++aotEvictCount_;
+            evictedAny = true;
+        }
+        if (evictedAny) {
+            lastEvictReloadNs_ = now;
+            if (aotEvictCount_ % 8u == 0u) {
+                notifyMemoryPressure(JSVM_MEMORY_PRESSURE_LEVEL_MODERATE);
+            }
+        }
     }
 
     JSVM_Ref ensureAotChunkRef(const std::shared_ptr<MountedAotLib>& lib,
@@ -963,16 +1045,22 @@ public:
         const uint64_t key = (static_cast<uint64_t>(lib->libId) << 32) | chunkId;
         auto it = aotChunkRefs_.find(key);
         if (it != aotChunkRefs_.end()) {
-            outCacheHit = (it->second != nullptr);
-            return it->second;
+            it->second.lastTick = ++aotChunkLruTick_;
+            outCacheHit = (it->second.ref != nullptr);
+            return it->second.ref;
         }
         const auto& cm = lib->meta.chunks[chunkId];
         uint64_t t0 = nowNs();
         std::vector<uint8_t> wasmBytes, cachedBlob;
         if (!diskCache_.loadAotChunk(cm.cacheKeyHex, wasmBytes, cachedBlob) || wasmBytes.empty()) {
-            aotChunkRefs_[key] = nullptr;
+            aotChunkRefs_[key] = LoadedAotChunk{nullptr, ++aotChunkLruTick_, 0u, false};
             return nullptr;
         }
+        uint32_t approxBytes = static_cast<uint32_t>(
+            cachedBlob.empty() ? (wasmBytes.size() * 6u) : cachedBlob.size());
+        if (approxBytes < 65536u) approxBytes = 65536u;
+        evictAotChunksIfNeeded(approxBytes);
+
         JSVM_HandleScope hs = nullptr;
         api_.OpenHandleScope(env_, &hs);
         JSVM_Value mod = nullptr;
@@ -985,11 +1073,11 @@ public:
         if (st != JSVM_OK || !mod) {
             (void)drainException();
             api_.CloseHandleScope(env_, hs);
-            aotChunkRefs_[key] = nullptr;
+            aotChunkRefs_[key] = LoadedAotChunk{nullptr, ++aotChunkLruTick_, 0u, false};
             return nullptr;
         }
         if (cachedBlob.empty() || cacheRejected) {
-            const uint32_t totalFuncs = 3u + 8u + cm.funcCount;
+            const uint32_t totalFuncs = 3u + 9u + cm.funcCount;
             for (uint32_t fi = 3u; fi < totalFuncs; ++fi) {
                 api_.CompileWasmFunction(env_, mod, fi, JSVM_WASM_OPT_HIGH);
             }
@@ -1009,23 +1097,69 @@ public:
         if (api_.CallFunction(env_, glob, makeAot, 1, &mod, &dispFn) != JSVM_OK || !dispFn) {
             (void)drainException();
             api_.CloseHandleScope(env_, hs);
-            aotChunkRefs_[key] = nullptr;
+            aotChunkRefs_[key] = LoadedAotChunk{nullptr, ++aotChunkLruTick_, 0u, false};
             return nullptr;
         }
         JSVM_Ref fnRef = nullptr;
         api_.CreateReference(env_, dispFn, 1, &fnRef);
-        aotChunkRefs_[key] = fnRef;
+        aotChunkRefs_[key] = LoadedAotChunk{fnRef, ++aotChunkLruTick_, approxBytes, chunkId == 0u};
+        aotLoadedCodeBytes_ += approxBytes;
         api_.CloseHandleScope(env_, hs);
         outLoadNs = nowNs() - t0;
+        if (outLoadNs > 250'000'000ULL && slowLoadLogs_ < 24u) {
+            ++slowLoadLogs_;
+            HJ_LOGW("AOT chunk load w=%{public}u lib=%{public}u chunk=%{public}u wasm=%{public}zuKB cache=%{public}zuKB ms=%{public}llu loaded=%{public}zu (%{public}lluMB) evicts=%{public}u",
+                    workerId_, lib->libId, chunkId, wasmBytes.size() / 1024u, cachedBlob.size() / 1024u,
+                    static_cast<unsigned long long>(outLoadNs / 1'000'000ULL),
+                    aotChunkRefs_.size(),
+                    static_cast<unsigned long long>(aotLoadedCodeBytes_ / (1024ULL * 1024ULL)),
+                    aotEvictCount_);
+        }
         return fnRef;
     }
 
     bool hasPendingChunkLoads() const { return !pendingChunkLoads_.empty(); }
 
+    void recordColdChunkHitAndMaybeQueue(const std::shared_ptr<MountedAotLib>& lib, uint32_t chunkId) {
+        if (!lib || chunkId >= lib->meta.chunks.size()) return;
+        const uint64_t key = (static_cast<uint64_t>(lib->libId) << 32) | chunkId;
+        if (aotChunkRefs_.find(key) != aotChunkRefs_.end()) return;
+        if (chunkId == 0u) {
+            queueChunkPreloadFront(lib, chunkId);
+            return;
+        }
+        // Shard mega-lib non-0 chunks across workers so each chunk lives in only 1 Isolate (4x effective cache!)
+        if (workerCount_ > 1u && lib->meta.chunks.size() > 8u && (chunkId % workerCount_) != workerId_) {
+            return;
+        }
+        const uint64_t now = nowNs();
+        auto coolIt = aotEvictedCooldown_.find(key);
+        if (coolIt != aotEvictedCooldown_.end()) {
+            if (now < coolIt->second) return;
+            aotEvictedCooldown_.erase(coolIt);
+        }
+        if (aotChunkHits_.size() > 8192u) {
+            aotChunkHits_.clear();
+        }
+        uint32_t hits = ++aotChunkHits_[key];
+        const bool isMegaLib = (lib->meta.chunks.size() > 64u);
+        const bool cacheNearFull = (aotChunkRefs_.size() + 2u >= maxLoadedChunksPerWorker_) ||
+                                   (aotLoadedCodeBytes_ >= (maxWorkerWasmCodeBytes_ * 3u) / 4u);
+        const uint32_t baseThreshold = isMegaLib ? 16u : kChunkHeatThreshold;
+        const uint32_t threshold = cacheNearFull ? kChunkHeatThresholdFull : baseThreshold;
+        if (cacheNearFull && lastEvictReloadNs_ != 0ULL && (now - lastEvictReloadNs_) < kEvictRateLimitNs) {
+            return;
+        }
+        if (hits >= threshold && pendingChunkLoads_.size() < kMaxPendingChunkLoads) {
+            queueChunkPreload(lib, chunkId);
+        }
+    }
+
     void queueChunkPreload(const std::shared_ptr<MountedAotLib>& lib, uint32_t chunkId) {
         if (!lib || chunkId >= lib->meta.chunks.size()) return;
         const uint64_t key = (static_cast<uint64_t>(lib->libId) << 32) | chunkId;
         if (aotChunkRefs_.find(key) != aotChunkRefs_.end()) return;
+        if (pendingChunkLoads_.size() >= kMaxPendingChunkLoads) return;
         if (pendingChunkSet_.insert(key).second) {
             pendingChunkLoads_.emplace_back(lib, chunkId);
         }
@@ -1047,6 +1181,14 @@ public:
         pendingChunkLoads_.pop_front();
         const uint64_t key = (static_cast<uint64_t>(item.first->libId) << 32) | item.second;
         pendingChunkSet_.erase(key);
+        if (item.second != 0u) {
+            const uint64_t now = nowNs();
+            const bool cacheNearFull = (aotChunkRefs_.size() + 1u >= maxLoadedChunksPerWorker_) ||
+                                       (aotLoadedCodeBytes_ >= (maxWorkerWasmCodeBytes_ * 3u) / 4u);
+            if (cacheNearFull && lastEvictReloadNs_ != 0ULL && (now - lastEvictReloadNs_) < kEvictRateLimitNs) {
+                return false;
+            }
+        }
         bool hit = false;
         (void)ensureAotChunkRef(item.first, item.second, hit, outLoadNs);
         return true;
@@ -1065,21 +1207,35 @@ public:
         auto lib = aotReg.getById(libId);
         if (!lib || chunkId >= lib->meta.chunks.size()) return kHybridStUnsupported;
 
-        // Non-blocking chunk lookup: NEVER stall foreground guest threads on 200ms V8 deserialization!
+        // Non-blocking chunk lookup with hot-chunk gate:
+        // - Tiny chunks (<=32 KiB, e.g. SVBoxBench / small libs, <1ms load) load synchronously.
+        // - Hot-Chunk 0 preloads proactively on mount.
+        // - Cold chunks (>32 KiB) must reach kChunkHeatThreshold (16) hits before deserializing,
+        //   avoiding 200ms stalls and V8 committed Wasm code space OOM on 1-shot init code!
         const uint64_t key = (static_cast<uint64_t>(lib->libId) << 32) | chunkId;
         auto it = aotChunkRefs_.find(key);
+        JSVM_Ref fnRef = nullptr;
         if (it == aotChunkRefs_.end()) {
-            queueChunkPreload(lib, chunkId);
-            return kHybridStPending;
+            if (lib->meta.chunks[chunkId].wasmSize <= 32768u) {
+                fnRef = ensureAotChunkRef(lib, chunkId, cacheHit, loadNs);
+                if (!fnRef) return kHybridStUnsupported;
+            } else {
+                recordColdChunkHitAndMaybeQueue(lib, chunkId);
+                return kHybridStPending;
+            }
+        } else {
+            it->second.lastTick = ++aotChunkLruTick_;
+            fnRef = it->second.ref;
+            if (!fnRef) return kHybridStUnsupported;
+            cacheHit = true;
         }
-        JSVM_Ref fnRef = it->second;
-        if (!fnRef) return kHybridStUnsupported;
-        cacheHit = true;
 
         guestRegs.pause_flag = 0u;
         std::memcpy(mem1Ptr_, &guestRegs, sizeof(HybridGuestRegs));
         slowFaulted_ = false;
         slowMemCount_ = 0u;
+        slowCbCount_ = 0u;
+        slowMemNs_ = 0ULL;
         writeCount_ = 0u;
         roCacheGen_++;
         activeSlot_ = spscSlot;
@@ -1120,16 +1276,23 @@ public:
                 bool zeroProgress = (status == kHybridStNativeCall && outRegs.pc == entryPc);
                 if (!zeroProgress) {
                     if (writeCount_ == 0u || commitPendingWrites()) {
-                        // Adaptive self-tuning: demote ONLY functions that hurt net throughput:
-                        //   1. >4 out-of-arena slow-read sub-RPCs (e.g. Boehm GC heap walk outside mem0)
-                        //   2. Short calls (<10us with 0 cross-chunk calls, or <25us side-exit): in-process
-                        //      MT-SB beats SPSC round-trip latency on tiny 1-5us micro-loops!
-                        //   3. Slow-mem buffer overflow (slowFaulted_)
-                        // Pure mem0 / SP+TLS compute kernels (H.264, AVIF, WebP, SIMD, crypto, Unity math)
-                        // run >=10us or chain crossChunk calls -> stay 100% in FORT Wasm AOT!
-                        bool shouldDemote = slowFaulted_ || (slowMemCount_ > 4u) ||
-                                            (status == kHybridStNativeCall && execDurNs < 25000ULL) ||
-                                            (status == kHybridStOk && crossCallCounter_ == 0u && execDurNs < 10000ULL);
+                        // Adaptive self-tuning: measure NET Wasm compute time excluding both:
+                        // 1. Out-of-arena SPSC sub-RPC read latency (slowMemNs_)
+                        // 2. Wasm<->JSVM BigInt callback overhead (~2us per slowLoad/slowStore callback even on roPages_ hit!)
+                        // 3. Cross-chunk JSVM dispatch boundary overhead (~15us per crossCall)
+                        // Otherwise non-arena stack/heap functions making 50-150 JSVM BigInt callbacks (200-350us)
+                        // masquerade as heavy compute kernels and run 30-50x SLOWER than in-process MT-SB!
+                        const uint64_t rawNetNs = (execDurNs > slowMemNs_) ? (execDurNs - slowMemNs_) : 0ULL;
+                        const uint64_t cbOverheadNs = static_cast<uint64_t>(slowCbCount_) * 3500ULL +
+                                                      crossCallCounter_ * 15000ULL;
+                        const uint64_t netWasmNs = (rawNetNs > cbOverheadNs) ? (rawNetNs - cbOverheadNs) : 0ULL;
+                        bool shouldDemote = slowFaulted_ ||
+                                            (slowMemCount_ > 4u) ||
+                                            (slowCbCount_ > 8u && rawNetNs < static_cast<uint64_t>(slowCbCount_) * 6000ULL) ||
+                                            (slowMemCount_ > 0u && netWasmNs < 25000ULL) ||
+                                            (status == kHybridStNativeCall &&
+                                             (slowMemCount_ > 0u || slowCbCount_ > 16u || netWasmNs < 150000ULL)) ||
+                                            (status == kHybridStOk && crossCallCounter_ == 0u && netWasmNs < 10000ULL);
                         outRegs.pause_flag = shouldDemote ? 2u : 0u;
                         guestRegs = outRegs;
                     } else {
@@ -1163,11 +1326,16 @@ public:
     void clearAotChunkRefs() {
         pendingChunkLoads_.clear();
         pendingChunkSet_.clear();
+        aotChunkHits_.clear();
+        aotEvictedCooldown_.clear();
+        aotLoadedCodeBytes_ = 0u;
+        lastEvictReloadNs_ = 0ULL;
         if (!env_) return;
         for (auto& kv : aotChunkRefs_) {
-            if (kv.second) api_.DeleteReference(env_, kv.second);
+            if (kv.second.ref) api_.DeleteReference(env_, kv.second.ref);
         }
         aotChunkRefs_.clear();
+        notifyMemoryPressure(JSVM_MEMORY_PRESSURE_LEVEL_CRITICAL);
     }
 
     void shutdown() {
@@ -1220,10 +1388,13 @@ private:
                     uint32_t tgtIdx = it->second & 0xFFFFu;
                     const uint64_t key = (static_cast<uint64_t>(self->activeAotLib_->libId) << 32) | tgtChunk;
                     auto cit = self->aotChunkRefs_.find(key);
-                    JSVM_Ref fnRef = (cit != self->aotChunkRefs_.end()) ? cit->second : nullptr;
-                    if (!fnRef && cit == self->aotChunkRefs_.end()) {
-                        // Queue target chunk for idle preload; yield cleanly at targetVa with 0 stall!
-                        self->queueChunkPreload(self->activeAotLib_, tgtChunk);
+                    JSVM_Ref fnRef = nullptr;
+                    if (cit != self->aotChunkRefs_.end()) {
+                        cit->second.lastTick = ++self->aotChunkLruTick_;
+                        fnRef = cit->second.ref;
+                    } else {
+                        // Hot-chunk gated idle preload; yield cleanly at targetVa with 0 stall!
+                        self->recordColdChunkHitAndMaybeQueue(self->activeAotLib_, tgtChunk);
                     }
                     if (fnRef) {
                         dispatchedCross = true;
@@ -1292,7 +1463,21 @@ private:
         if (self->activePid_ > 0 && va >= 0x10000ULL && (sz == 1 || sz == 2 || sz == 4 || sz == 8)) {
             uint64_t pageBase = va & ~4095ULL;
             uint32_t pageOff = static_cast<uint32_t>(va & 4095ULL);
-            if (pageOff + static_cast<uint32_t>(sz) <= 4096u) {
+            if (isSigned == 2 && sz == 8) {
+                // Volatile uncached ART x21 suspend-check read: always read live guest RAM,
+                // bypass roPages_ cache and do NOT increment slowMemCount_ (prevents demotion!).
+                if (self->activeAux_ && self->activeSlot_) {
+                    int gres = self->requestGuestSlowRead(va, 8u, nullptr, raw);
+                    if (gres == 2) ok = true;
+                } else {
+                    struct iovec loc = { &raw, 8u };
+                    struct iovec rem = { reinterpret_cast<void*>(static_cast<uintptr_t>(va)), 8u };
+                    if (syscall(__NR_process_vm_readv, self->activePid_, &loc, 1, &rem, 1, 0) == 8L) {
+                        ok = true;
+                    }
+                }
+            } else if (pageOff + static_cast<uint32_t>(sz) <= 4096u) {
+                ++self->slowCbCount_;
                 // Fast path: 64-slot x 4 KiB per-call RO page cache (~5ns hit, pre-seeded with SP & TLS!)
                 uint32_t slot = roPageSlot(pageBase);
                 RoPageEntry& pe = self->roPages_[slot];
@@ -1382,6 +1567,7 @@ private:
             return nullptr;
         }
         auto* self = static_cast<JsvmFortEngine*>(data);
+        ++self->slowCbCount_;
         uint64_t va = 0, val = 0;
         bool lossless = false;
         int32_t sz = 0;
@@ -1393,12 +1579,33 @@ private:
         // Buffer stores transactionally (100% atomic rollback on bailout, single batched
         // process_vm_writev on success, with instant store-to-load forwarding into roPages_!).
         if (self->activePid_ > 0 && va >= 0x10000ULL &&
-            (sz == 1 || sz == 2 || sz == 4 || sz == 8) &&
-            self->writeCount_ < kMaxPendingWrites) {
-            auto& pw = self->writeBuf_[self->writeCount_++];
-            pw.va = va;
-            pw.val = val;
-            pw.sz = static_cast<uint32_t>(sz);
+            (sz == 1 || sz == 2 || sz == 4 || sz == 8)) {
+            bool coalesced = false;
+            const uint64_t newEnd = va + static_cast<uint64_t>(sz);
+            for (uint32_t i = self->writeCount_; i > 0u; --i) {
+                auto& prev = self->writeBuf_[i - 1u];
+                const uint64_t prevEnd = prev.va + prev.sz;
+                if (prev.va == va && prev.sz == static_cast<uint32_t>(sz)) {
+                    prev.val = val;
+                    coalesced = true;
+                    break;
+                }
+                if (prev.va < newEnd && prevEnd > va) {
+                    break;
+                }
+            }
+            if (!coalesced) {
+                if (self->writeCount_ >= kMaxPendingWrites) {
+                    self->slowFaulted_ = true;
+                    JSVM_Value ret = nullptr;
+                    self->api_.CreateInt32(env, 1, &ret);
+                    return ret;
+                }
+                auto& pw = self->writeBuf_[self->writeCount_++];
+                pw.va = va;
+                pw.val = val;
+                pw.sz = static_cast<uint32_t>(sz);
+            }
             // Keep cached RO pages coherent with buffered writes
             uint64_t p0 = va & ~4095ULL;
             uint64_t p1 = (va + static_cast<uint64_t>(sz) - 1ULL) & ~4095ULL;
@@ -1464,6 +1671,7 @@ private:
     int requestGuestSlowRead(uint64_t va, uint32_t sz, uint8_t* dstPage, uint64_t& outRaw) {
         if (!activeAux_ || !activeSlot_) return 0;
         if (activeSession_ && activeSession_->closed.load(std::memory_order_acquire)) return 0;
+        const uint64_t srT0 = nowNs();
 
         activeAux_->read_va = va;
         activeAux_->read_len = sz;
@@ -1500,12 +1708,21 @@ private:
             }
             __atomic_store_n(&activeAux_->host_wait_read, 0u, __ATOMIC_RELEASE);
         }
+        slowMemNs_ += (nowNs() - srT0);
         if (!got) return 0;
 
         uint32_t ok = __atomic_load_n(&activeAux_->read_ok, __ATOMIC_ACQUIRE);
-        if (ok == 1u && dstPage) {
-            std::memcpy(dstPage, activeAux_->read_page, 4096u);
-            return 1;
+        if (ok == 1u) {
+            if (dstPage) {
+                std::memcpy(dstPage, activeAux_->read_page, 4096u);
+                return 1;
+            }
+            uint32_t pOff = static_cast<uint32_t>(va & 4095ULL);
+            if (pOff + sz <= 4096u) {
+                outRaw = 0;
+                std::memcpy(&outRaw, activeAux_->read_page + pOff, sz);
+                return 2;
+            }
         }
         if (ok == 2u) {
             outRaw = 0;
@@ -1651,8 +1868,31 @@ private:
     JSVM_Ref makeL3Ref_ = nullptr;
     JSVM_Ref makeAotRef_ = nullptr;
     JSVM_Ref l2bFnRefs_[8]{};
+    struct LoadedAotChunk {
+        JSVM_Ref ref = nullptr;
+        uint64_t lastTick = 0;
+        uint32_t approxCodeBytes = 0;
+        bool pinned = false;
+    };
+    uint32_t maxLoadedChunksPerWorker_ = 48u;
+    uint64_t maxWorkerWasmCodeBytes_ = 96ULL * 1024ULL * 1024ULL;
+    static constexpr uint32_t kChunkHeatThreshold = 4u;
+    static constexpr uint32_t kChunkHeatThresholdFull = 48u;
+    static constexpr uint64_t kEvictCooldownNs = 30ULL * 1000000000ULL;
+    static constexpr uint64_t kEvictRateLimitNs = 3ULL * 1000000000ULL;
+    static constexpr size_t   kMaxPendingChunkLoads = 24u;
     std::unordered_map<uint64_t, JSVM_Ref> l3Refs_;
-    std::unordered_map<uint64_t, JSVM_Ref> aotChunkRefs_;
+    std::unordered_map<uint64_t, LoadedAotChunk> aotChunkRefs_;
+    std::unordered_map<uint64_t, uint32_t> aotChunkHits_;
+    std::unordered_map<uint64_t, uint64_t> aotEvictedCooldown_;
+    uint64_t aotChunkLruTick_ = 0u;
+    uint64_t aotLoadedCodeBytes_ = 0u;
+    uint64_t lastEvictReloadNs_ = 0ULL;
+    uint32_t aotEvictCount_ = 0u;
+    uint32_t slowLoadLogs_ = 0u;
+    uint32_t workerId_ = 0u;
+    uint32_t workerCount_ = 1u;
+    uint32_t precompileCompiledCount_ = 0u;
     std::deque<std::pair<std::shared_ptr<MountedAotLib>, uint32_t>> pendingChunkLoads_;
     std::unordered_set<uint64_t> pendingChunkSet_;
     void* mem0Ptr_ = nullptr;
@@ -1694,6 +1934,8 @@ private:
     uint32_t writeCount_ = 0u;
     bool slowFaulted_ = false;
     uint32_t slowMemCount_ = 0u;
+    uint32_t slowCbCount_ = 0u;
+    uint64_t slowMemNs_ = 0ULL;
     bool fortReady_ = false;
     bool l2bReady_ = false;
 };
@@ -1910,7 +2152,12 @@ HybridJitStats HybridJitServer::GetStats() const {
         s.aotSnapshotsSaved = sharedStats_->aotSnapshotsSaved.load(std::memory_order_relaxed);
         s.aotPrecompileActive = sharedStats_->aotPrecompileActive.load(std::memory_order_acquire) != 0;
         s.aotProgressPct = sharedStats_->aotProgressPct.load(std::memory_order_relaxed);
+        s.aotOverallPct = sharedStats_->aotOverallPct.load(std::memory_order_relaxed);
         s.aotQueuePending = sharedStats_->aotQueuePending.load(std::memory_order_relaxed);
+        s.aotBatchTotal = sharedStats_->aotBatchTotal.load(std::memory_order_relaxed);
+        s.aotBatchDone = sharedStats_->aotBatchDone.load(std::memory_order_relaxed);
+        s.aotCurrentChunkDone = sharedStats_->aotCurrentChunkDone.load(std::memory_order_relaxed);
+        s.aotCurrentChunkTotal = sharedStats_->aotCurrentChunkTotal.load(std::memory_order_relaxed);
         s.aotCurrentTask = sharedStats_->aotCurrentTask;
         s.detail = sharedStats_->detail;
     }
@@ -1950,7 +2197,12 @@ std::string HybridJitServer::GetStatsJson() const {
        << "\"aotSnapshotsSaved\":" << s.aotSnapshotsSaved << ","
        << "\"aotPrecompileActive\":" << (s.aotPrecompileActive ? "true" : "false") << ","
        << "\"aotProgressPct\":" << s.aotProgressPct << ","
+       << "\"aotOverallPct\":" << s.aotOverallPct << ","
        << "\"aotQueuePending\":" << s.aotQueuePending << ","
+       << "\"aotBatchTotal\":" << s.aotBatchTotal << ","
+       << "\"aotBatchDone\":" << s.aotBatchDone << ","
+       << "\"aotCurrentChunkDone\":" << s.aotCurrentChunkDone << ","
+       << "\"aotCurrentChunkTotal\":" << s.aotCurrentChunkTotal << ","
        << "\"aotCurrentTask\":\"" << jsonEscape(s.aotCurrentTask) << "\","
        << "\"deniedCount\":" << s.deniedCount << ","
        << "\"lastDeniedLib\":\"" << jsonEscape(s.lastDeniedLib) << "\","
@@ -2044,6 +2296,21 @@ void HybridJitServer::RunServerLoop(int listenFd, HybridJitConfig cfg, HybridJit
         std::atomic<uint32_t> busyPreload{0}; // 1 while deserializing .wcache (~100-200ms) so live SPSC skips this worker
     };
     const uint32_t activeWorkerCount = fortOk ? kExecWorkerCount : 1u;
+#if SVBOX_HYBRID_HAS_JSVM
+    primaryEngine.setWorkerShard(0u, activeWorkerCount);
+#endif
+    std::atomic<uint32_t> activePreloadWorkers{0}; // At most 1 worker preloading at any instant (3 workers always instant!)
+    std::atomic<uint32_t> aotPaused{0};            // Live diagnostic toggle via aot_ctl.sock (aot-pause / aot-resume)
+    struct AotLiveStat {
+        uint64_t calls = 0;
+        uint64_t ok = 0;
+        uint64_t sideExit = 0;
+        uint64_t totalNs = 0;
+        uint64_t crossCalls = 0;
+        uint32_t chunkId = 0;
+    };
+    std::mutex aotLiveMu;
+    std::unordered_map<uint64_t, AotLiveStat> aotLiveStats; // key = (libId << 32) | relOff
     WorkerQueue workerQueues[kExecWorkerCount];
     auto workerLoad = [&](uint32_t w) -> uint32_t {
         return workerQueues[w].pending.load(std::memory_order_acquire) +
@@ -2111,16 +2378,52 @@ void HybridJitServer::RunServerLoop(int listenFd, HybridJitConfig cfg, HybridJit
     std::mutex aotQueueMu;
     std::condition_variable aotQueueCv;
     std::deque<AotPrecompileJob> aotQueue;
+    std::unordered_set<std::string> autoQueuedMissShas; // Timing C dedup: auto-compile active loaded .so once
     std::atomic<uint64_t> aotClearGen{0};
+    std::mutex statusWriteMu;
+    uint64_t lastStatusWriteNs = 0;
+    std::mutex pkgScanMu;
+    std::unordered_map<std::string, std::string> soShaCache; // key: "soPath|fileSize" -> sha256Hex
+    std::string aotPkgStatsPath;
+    if (!cfg.aotStatusPath.empty()) {
+        auto sl = cfg.aotStatusPath.find_last_of('/');
+        if (sl != std::string::npos) {
+            aotPkgStatsPath = cfg.aotStatusPath.substr(0, sl) + "/aot_pkg_stats.json";
+        }
+    }
 
-    auto writeAotStatusFile = [&]() {
+    auto computeOverallPct = [&]() -> uint32_t {
+        uint32_t bTot = stats->aotBatchTotal.load(std::memory_order_relaxed);
+        uint32_t bDone = stats->aotBatchDone.load(std::memory_order_relaxed);
+        uint32_t curPct = stats->aotProgressPct.load(std::memory_order_relaxed);
+        if (bTot == 0u) return curPct;
+        if (bDone >= bTot) return 100u;
+        uint32_t pct = static_cast<uint32_t>((static_cast<uint64_t>(bDone) * 100ULL + curPct) / bTot);
+        if (pct > 99u) pct = 99u;
+        return pct;
+    };
+
+    auto writeAotStatusFile = [&](bool forceWrite = true) {
         if (cfg.aotStatusPath.empty()) return;
+        std::lock_guard<std::mutex> slk(statusWriteMu);
+        uint64_t now = nowNs();
+        if (!forceWrite && lastStatusWriteNs != 0 && (now - lastStatusWriteNs) < 120000000ULL) {
+            return;
+        }
+        lastStatusWriteNs = now;
+        uint32_t overall = computeOverallPct();
+        stats->aotOverallPct.store(overall, std::memory_order_relaxed);
         std::ostringstream os;
         os << "{"
            << "\"fortAvailable\":" << (fortOk ? "true" : "false") << ","
            << "\"active\":" << (stats->aotPrecompileActive.load(std::memory_order_acquire) ? "true" : "false") << ","
            << "\"progressPct\":" << stats->aotProgressPct.load(std::memory_order_relaxed) << ","
+           << "\"overallPct\":" << overall << ","
            << "\"queuePending\":" << stats->aotQueuePending.load(std::memory_order_relaxed) << ","
+           << "\"batchTotal\":" << stats->aotBatchTotal.load(std::memory_order_relaxed) << ","
+           << "\"batchDone\":" << stats->aotBatchDone.load(std::memory_order_relaxed) << ","
+           << "\"chunkDone\":" << stats->aotCurrentChunkDone.load(std::memory_order_relaxed) << ","
+           << "\"chunkTotal\":" << stats->aotCurrentChunkTotal.load(std::memory_order_relaxed) << ","
            << "\"currentTask\":\"" << jsonEscape(stats->aotCurrentTask) << "\","
            << "\"mountedLibs\":" << stats->aotMountedLibs.load(std::memory_order_relaxed) << ","
            << "\"compiledLibs\":" << stats->aotCompiledLibs.load(std::memory_order_relaxed) << ","
@@ -2138,20 +2441,96 @@ void HybridJitServer::RunServerLoop(int listenFd, HybridJitConfig cfg, HybridJit
         std::string s = os.str();
         aot_detail::writeFileAtomic(cfg.aotStatusPath, reinterpret_cast<const uint8_t*>(s.data()), s.size());
     };
-    writeAotStatusFile();
+    writeAotStatusFile(true);
+
+    auto writeAotPkgStatsFile = [&]() -> std::string {
+        if (aotPkgStatsPath.empty()) return "{\"ok\":false,\"error\":\"no stats path\"}\n";
+        std::lock_guard<std::mutex> plk(pkgScanMu);
+        auto libs = discoverAppNativeLibs(cfg.androidDataDir, "*");
+        auto gmsLibs = discoverGmsNativeLibs(cfg.gmsLayerDir, cfg.androidDataDir, "*");
+        libs.insert(libs.end(), gmsLibs.begin(), gmsLibs.end());
+        std::sort(libs.begin(), libs.end(), [](const DiscoveredAppSo& a, const DiscoveredAppSo& b) {
+            return a.soPath < b.soPath;
+        });
+        libs.erase(std::unique(libs.begin(), libs.end(),
+                               [](const DiscoveredAppSo& a, const DiscoveredAppSo& b) { return a.soPath == b.soPath; }),
+                   libs.end());
+
+        struct PkgAgg {
+            uint32_t totalLibs = 0;
+            uint32_t cachedLibs = 0;
+            uint64_t totalBytes = 0;
+        };
+        std::unordered_map<std::string, PkgAgg> perPkg;
+        for (const auto& l : libs) {
+            if (l.pkgName.empty()) continue;
+            std::string cacheKey = l.soPath + "|" + std::to_string(l.fileSize);
+            std::string sha;
+            auto it = soShaCache.find(cacheKey);
+            if (it != soShaCache.end()) {
+                sha = it->second;
+            } else {
+                std::vector<uint8_t> elf;
+                if (!aot_detail::readSmallOrElfFile(l.soPath, elf)) continue;
+                if (signedFilter.isSignedNative(l.soPath, elf)) {
+                    soShaCache[cacheKey] = "__SIGNED__";
+                    continue;
+                }
+                sha = arm64_jit::computeElfContentSha256(elf.data(), elf.size());
+                soShaCache[cacheKey] = sha;
+            }
+            if (sha == "__SIGNED__" || sha.empty()) continue;
+            auto& agg = perPkg[l.pkgName];
+            agg.totalLibs++;
+            agg.totalBytes += l.fileSize;
+            if (sharedDiskCache.hasAotMeta(sha)) {
+                agg.cachedLibs++;
+            }
+        }
+
+        std::ostringstream os;
+        os << "{\"ok\":true,\"pkgs\":{";
+        bool first = true;
+        for (const auto& kv : perPkg) {
+            if (!first) os << ",";
+            first = false;
+            os << "\"" << jsonEscape(kv.first) << "\":{"
+               << "\"totalLibs\":" << kv.second.totalLibs << ","
+               << "\"cachedLibs\":" << kv.second.cachedLibs << ","
+               << "\"totalBytes\":" << kv.second.totalBytes << "}";
+        }
+        os << "}}\n";
+        std::string out = os.str();
+        aot_detail::writeFileAtomic(aotPkgStatsPath, reinterpret_cast<const uint8_t*>(out.data()), out.size());
+        return out;
+    };
 
     auto enqueueAotJobs = [&](const std::vector<AotPrecompileJob>& jobs) -> size_t {
         size_t added = 0;
         {
             std::lock_guard<std::mutex> lk(aotQueueMu);
+            bool wasIdle = aotQueue.empty() && (stats->aotPrecompileActive.load(std::memory_order_acquire) == 0u);
+            stats->aotCancelFlag.store(0u, std::memory_order_release);
+            if (wasIdle && !jobs.empty()) {
+                stats->aotBatchTotal.store(static_cast<uint32_t>(jobs.size()), std::memory_order_relaxed);
+                stats->aotBatchDone.store(0u, std::memory_order_relaxed);
+                stats->aotProgressPct.store(0u, std::memory_order_relaxed);
+                stats->aotCurrentChunkDone.store(0u, std::memory_order_relaxed);
+                stats->aotCurrentChunkTotal.store(0u, std::memory_order_relaxed);
+            } else if (!jobs.empty()) {
+                stats->aotBatchTotal.fetch_add(static_cast<uint32_t>(jobs.size()), std::memory_order_relaxed);
+            }
             for (const auto& j : jobs) {
                 aotQueue.push_back(j);
                 ++added;
             }
             stats->aotQueuePending.store(static_cast<uint32_t>(aotQueue.size()), std::memory_order_relaxed);
+            if (added > 0) {
+                stats->aotPrecompileActive.store(1u, std::memory_order_release);
+            }
         }
         if (added > 0) {
-            writeAotStatusFile();
+            writeAotStatusFile(true);
             aotQueueCv.notify_one();
         }
         return added;
@@ -2214,13 +2593,22 @@ void HybridJitServer::RunServerLoop(int listenFd, HybridJitConfig cfg, HybridJit
                             });
                             if (batch.shutdown || stats->stopFlag.load(std::memory_order_acquire)) break;
                             if (!batch.chunks || batch.nextIdx >= batch.totalChunks) continue;
+                            if (stats->aotCancelFlag.load(std::memory_order_acquire) != 0u) {
+                                batch.nextIdx = batch.totalChunks;
+                                batch.doneChunks = static_cast<uint32_t>(batch.totalChunks);
+                                batch.doneCv.notify_one();
+                                continue;
+                            }
                             ci = batch.nextIdx++;
                             chunkPtr = &((*batch.chunks)[ci]);
                             force = batch.forceRecompile;
                             tot = batch.totalChunks;
                             seenGen = batch.batchGen;
                         }
-                        bool ok = eng.compileAotChunkToDisk(*chunkPtr, force);
+                        bool ok = (stats->aotCancelFlag.load(std::memory_order_acquire) == 0u)
+                            ? eng.compileAotChunkToDisk(*chunkPtr, force)
+                            : false;
+                        bool shouldFlushStatus = false;
                         {
                             std::lock_guard<std::mutex> lk(batch.mu);
                             if (batch.batchGen == seenGen) {
@@ -2229,15 +2617,24 @@ void HybridJitServer::RunServerLoop(int listenFd, HybridJitConfig cfg, HybridJit
                                     if (batch.chunkOk && ci < batch.chunkOk->size()) (*batch.chunkOk)[ci] = 1u;
                                 }
                                 batch.doneChunks++;
+                                stats->aotCurrentChunkDone.store(batch.doneChunks, std::memory_order_relaxed);
                                 if (tot > 0) {
                                     stats->aotProgressPct.store(
                                         static_cast<uint32_t>((batch.doneChunks * 100u) / tot),
                                         std::memory_order_relaxed);
                                 }
+                                shouldFlushStatus = true;
                                 if (batch.doneChunks >= tot) {
                                     batch.doneCv.notify_one();
                                 }
                             }
+                        }
+                        if (shouldFlushStatus) {
+                            writeAotStatusFile(false);
+                        }
+                        if (ci + 1u >= tot) {
+                            // Release compiled WasmModule native code space immediately when batch finishes!
+                            eng.notifyMemoryPressure(JSVM_MEMORY_PRESSURE_LEVEL_CRITICAL);
                         }
                     }
                 });
@@ -2272,7 +2669,43 @@ void HybridJitServer::RunServerLoop(int listenFd, HybridJitConfig cfg, HybridJit
                 std::snprintf(stats->aotCurrentTask, sizeof(stats->aotCurrentTask), "%s:%s",
                               job.pkgName.empty() ? "lib" : job.pkgName.c_str(), bn.c_str());
                 stats->aotProgressPct.store(1u, std::memory_order_relaxed);
-                writeAotStatusFile();
+                stats->aotCurrentChunkDone.store(0u, std::memory_order_relaxed);
+                stats->aotCurrentChunkTotal.store(0u, std::memory_order_relaxed);
+                writeAotStatusFile(true);
+
+                auto finishJob = [&](bool compiledNew) {
+                    bool cancelled = stats->aotCancelFlag.load(std::memory_order_acquire) != 0u;
+                    bool morePending = false;
+                    {
+                        std::lock_guard<std::mutex> lk(aotQueueMu);
+                        if (cancelled) {
+                            aotQueue.clear();
+                        }
+                        stats->aotBatchDone.fetch_add(1u, std::memory_order_relaxed);
+                        morePending = !aotQueue.empty();
+                        stats->aotQueuePending.store(static_cast<uint32_t>(aotQueue.size()), std::memory_order_relaxed);
+                        if (!morePending) {
+                            stats->aotPrecompileActive.store(0u, std::memory_order_release);
+                            stats->aotProgressPct.store(cancelled ? 0u : 100u, std::memory_order_relaxed);
+                            stats->aotCurrentChunkDone.store(0u, std::memory_order_relaxed);
+                            stats->aotCurrentChunkTotal.store(0u, std::memory_order_relaxed);
+                            stats->aotCurrentTask[0] = '\0';
+                        } else {
+                            stats->aotProgressPct.store(0u, std::memory_order_relaxed);
+                        }
+                    }
+                    writeAotStatusFile(true);
+                    if (!morePending || compiledNew) {
+                        if (!morePending) {
+                            (void)writeAotPkgStatsFile();
+                        }
+                    }
+                };
+
+                if (stats->aotCancelFlag.load(std::memory_order_acquire) != 0u) {
+                    finishJob(false);
+                    continue;
+                }
 
                 arm64_jit::WasmAotCompileOptions aopts{};
                 aopts.regXOff = static_cast<uint32_t>(offsetof(HybridGuestRegs, x));
@@ -2296,7 +2729,7 @@ void HybridJitServer::RunServerLoop(int listenFd, HybridJitConfig cfg, HybridJit
                 aopts.enableAtomics = mem0SharedOk;
                 aopts.enableLeafLibcInline = true;
                 aopts.allowStraightLine = true;
-                aopts.maxChunks = 1024u;
+                aopts.maxChunks = 2048u;
                 aopts.hotChunkMaxFuncs = 512u;
                 aopts.minFuncBytesForLargeLib = 64u;
 
@@ -2307,11 +2740,14 @@ void HybridJitServer::RunServerLoop(int listenFd, HybridJitConfig cfg, HybridJit
                     std::vector<uint8_t> codeBytes;
                     std::vector<std::pair<uint32_t, uint32_t>> funcRanges;
                     if (!aot_detail::loadDecryptedSnapshot(job.path, sha, execRelLo, codeBytes, funcRanges)) {
+                        HJ_LOGW("AOT skip snap %{public}s: loadDecryptedSnapshot failed", bn.c_str());
+                        finishJob(false);
                         continue;
                     }
                     if (!job.forceRecompile && sharedDiskCache.hasAotMeta(sha)) {
                         bool nm = false;
                         if (aotReg.findOrMount(sharedDiskCache, sha, nm) != nullptr) {
+                            finishJob(false);
                             continue;
                         }
                     }
@@ -2322,12 +2758,25 @@ void HybridJitServer::RunServerLoop(int listenFd, HybridJitConfig cfg, HybridJit
                         codeBytes.data(), codeBytes.size(), execRelLo, funcRanges, {}, aopts);
                 } else {
                     std::vector<uint8_t> elf;
-                    if (!aot_detail::readSmallOrElfFile(job.path, elf)) continue;
-                    if (signedFilter.isSignedNative(job.path, elf)) continue;
+                    if (!aot_detail::readSmallOrElfFile(job.path, elf)) {
+                        HJ_LOGW("AOT skip %{public}s: readSmallOrElfFile failed (path=%{public}s)",
+                                bn.c_str(), job.path.c_str());
+                        finishJob(false);
+                        continue;
+                    }
+                    if (signedFilter.isSignedNative(job.path, elf)) {
+                        if (job.forceRecompile || elf.size() >= 1024u * 1024u) {
+                            HJ_LOGW("AOT skip %{public}s: matched signed native pool (size=%{public}zu KiB)",
+                                    bn.c_str(), elf.size() / 1024u);
+                        }
+                        finishJob(false);
+                        continue;
+                    }
                     std::string sha = arm64_jit::computeElfContentSha256(elf.data(), elf.size());
                     if (!job.forceRecompile && sharedDiskCache.hasAotMeta(sha)) {
                         bool nm = false;
                         if (aotReg.findOrMount(sharedDiskCache, sha, nm) != nullptr) {
+                            finishJob(false);
                             continue;
                         }
                     }
@@ -2337,10 +2786,15 @@ void HybridJitServer::RunServerLoop(int listenFd, HybridJitConfig cfg, HybridJit
 
                 if (!libRes.ok || libRes.chunks.empty()) {
                     HJ_LOGW("AOT skip %{public}s: %{public}s", bn.c_str(), libRes.error.c_str());
+                    finishJob(false);
                     continue;
                 }
 
                 const size_t nChunks = libRes.chunks.size();
+                stats->aotCurrentChunkDone.store(0u, std::memory_order_relaxed);
+                stats->aotCurrentChunkTotal.store(static_cast<uint32_t>(nChunks), std::memory_order_relaxed);
+                writeAotStatusFile(true);
+
                 uint64_t tStart = nowNs();
                 uint32_t okCount = 0;
                 std::vector<uint8_t> chunkOk(nChunks, 0u);
@@ -2355,16 +2809,21 @@ void HybridJitServer::RunServerLoop(int listenFd, HybridJitConfig cfg, HybridJit
                     batch.okChunks = 0;
                     batch.batchGen++;
                     batch.workCv.notify_all();
-                    batch.doneCv.wait(lk, [&]() {
-                        return batch.doneChunks >= nChunks || stats->stopFlag.load(std::memory_order_acquire);
-                    });
+                    while (batch.doneChunks < nChunks &&
+                           !stats->stopFlag.load(std::memory_order_acquire) &&
+                           stats->aotCancelFlag.load(std::memory_order_acquire) == 0u) {
+                        batch.doneCv.wait_for(lk, std::chrono::milliseconds(100));
+                    }
                     okCount = batch.okChunks;
                     batch.chunks = nullptr;
                     batch.chunkOk = nullptr;
                 }
 
+                bool savedMeta = false;
                 // Partial-success persistence: never discard 84/85 good chunks if 1 chunk hits a V8 edge case!
-                if (okCount > 0u && !stats->stopFlag.load(std::memory_order_acquire)) {
+                if (okCount > 0u &&
+                    !stats->stopFlag.load(std::memory_order_acquire) &&
+                    stats->aotCancelFlag.load(std::memory_order_acquire) == 0u) {
                     uint32_t validFuncs = 0u;
                     for (size_t ci = 0; ci < nChunks; ++ci) {
                         if (!chunkOk[ci]) {
@@ -2378,6 +2837,11 @@ void HybridJitServer::RunServerLoop(int listenFd, HybridJitConfig cfg, HybridJit
                     libRes.compiledFuncs = validFuncs;
                     auto metaBytes = arm64_jit::serializeAotLibraryMeta(libRes);
                     if (sharedDiskCache.storeAotMeta(libRes.soSha256Hex, metaBytes.data(), metaBytes.size())) {
+                        savedMeta = true;
+                        if (job.forceRecompile) {
+                            aotReg.evict(libRes.soSha256Hex);
+                            aotClearGen.fetch_add(1u, std::memory_order_release);
+                        }
                         stats->aotCompiledLibs.fetch_add(1u, std::memory_order_relaxed);
                         stats->aotCompiledChunks.fetch_add(okCount, std::memory_order_relaxed);
                         stats->aotCompiledFuncs.fetch_add(validFuncs, std::memory_order_relaxed);
@@ -2392,18 +2856,7 @@ void HybridJitServer::RunServerLoop(int listenFd, HybridJitConfig cfg, HybridJit
                                 ms, libRes.soSha256Hex.c_str());
                     }
                 }
-                bool morePending = false;
-                {
-                    std::lock_guard<std::mutex> lk(aotQueueMu);
-                    morePending = !aotQueue.empty();
-                    stats->aotQueuePending.store(static_cast<uint32_t>(aotQueue.size()), std::memory_order_relaxed);
-                    if (!morePending) {
-                        stats->aotPrecompileActive.store(0u, std::memory_order_release);
-                        stats->aotProgressPct.store(100u, std::memory_order_relaxed);
-                        stats->aotCurrentTask[0] = '\0';
-                    }
-                }
-                writeAotStatusFile();
+                finishJob(savedMeta);
             }
             {
                 std::lock_guard<std::mutex> lk(batch.mu);
@@ -2454,12 +2907,17 @@ void HybridJitServer::RunServerLoop(int listenFd, HybridJitConfig cfg, HybridJit
                 iss >> verb >> arg1 >> arg2;
                 bool force = (arg1 == "force" || arg2 == "force");
                 if (verb == "status") {
-                    writeAotStatusFile();
+                    writeAotStatusFile(true);
                     std::ostringstream os;
                     os << "{\"ok\":true,\"fortAvailable\":" << (fortOk ? "true" : "false")
                        << ",\"active\":" << (stats->aotPrecompileActive.load() ? "true" : "false")
                        << ",\"progressPct\":" << stats->aotProgressPct.load()
+                       << ",\"overallPct\":" << stats->aotOverallPct.load()
                        << ",\"queuePending\":" << stats->aotQueuePending.load()
+                       << ",\"batchTotal\":" << stats->aotBatchTotal.load()
+                       << ",\"batchDone\":" << stats->aotBatchDone.load()
+                       << ",\"chunkDone\":" << stats->aotCurrentChunkDone.load()
+                       << ",\"chunkTotal\":" << stats->aotCurrentChunkTotal.load()
                        << ",\"currentTask\":\"" << jsonEscape(stats->aotCurrentTask) << "\""
                        << ",\"mountedLibs\":" << stats->aotMountedLibs.load()
                        << ",\"compiledLibs\":" << stats->aotCompiledLibs.load()
@@ -2468,12 +2926,70 @@ void HybridJitServer::RunServerLoop(int listenFd, HybridJitConfig cfg, HybridJit
                        << ",\"aotCalls\":" << stats->aotCalls.load()
                        << ",\"aotCacheHits\":" << stats->aotCacheHits.load()
                        << ",\"aotCrossChunkCalls\":" << stats->aotCrossChunkCalls.load()
+                       << ",\"aotExecNs\":" << stats->aotExecNs.load()
                        << ",\"aotLoadNs\":" << stats->aotLoadNs.load()
+                       << ",\"aotPaused\":" << (aotPaused.load() ? "true" : "false")
                        << ",\"snapshotsSaved\":" << stats->aotSnapshotsSaved.load()
                        << ",\"diskAotMetas\":" << sharedDiskCache.aotMetaCount()
                        << ",\"diskAotChunks\":" << sharedDiskCache.aotChunkCount()
                        << ",\"diskCacheBytes\":" << sharedDiskCache.totalBytes() << "}\n";
                     return os.str();
+                }
+                if (verb == "aot-pause") {
+                    aotPaused.store(1u, std::memory_order_release);
+                    return "{\"ok\":true,\"aotPaused\":true}\n";
+                }
+                if (verb == "aot-resume") {
+                    aotPaused.store(0u, std::memory_order_release);
+                    return "{\"ok\":true,\"aotPaused\":false}\n";
+                }
+                if (verb == "hot-reset") {
+                    std::lock_guard<std::mutex> lk(aotLiveMu);
+                    aotLiveStats.clear();
+                    return "{\"ok\":true,\"action\":\"hot-reset\"}\n";
+                }
+                if (verb == "hot-top") {
+                    std::vector<std::pair<uint64_t, AotLiveStat>> rows;
+                    {
+                        std::lock_guard<std::mutex> lk(aotLiveMu);
+                        rows.reserve(aotLiveStats.size());
+                        for (const auto& kv : aotLiveStats) rows.push_back(kv);
+                    }
+                    std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) {
+                        return a.second.totalNs > b.second.totalNs;
+                    });
+                    std::ostringstream os;
+                    os << "totalFuncs=" << rows.size() << " aotPaused=" << aotPaused.load() << "\n";
+                    size_t lim = std::min<size_t>(rows.size(), 25u);
+                    for (size_t i = 0; i < lim; ++i) {
+                        uint32_t lid = static_cast<uint32_t>(rows[i].first >> 32);
+                        uint32_t roff = static_cast<uint32_t>(rows[i].first & 0xFFFFFFFFULL);
+                        const auto& s = rows[i].second;
+                        uint64_t avgUs = s.calls ? (s.totalNs / (s.calls * 1000ULL)) : 0ULL;
+                        auto lib = aotReg.getById(lid);
+                        std::string sha8 = lib ? lib->soSha256Hex.substr(0, 8) : "?";
+                        os << "#" << i << " lib=" << lid << "(" << sha8 << ") chunk=" << s.chunkId
+                           << " rel=0x" << std::hex << roff << std::dec
+                           << " calls=" << s.calls << " ok=" << s.ok << " side=" << s.sideExit
+                           << " totalMs=" << (s.totalNs / 1000000ULL) << " avgUs=" << avgUs
+                           << " cross=" << s.crossCalls << "\n";
+                    }
+                    return os.str();
+                }
+                if (verb == "scan-apps") {
+                    std::string r = writeAotPkgStatsFile();
+                    writeAotStatusFile(true);
+                    return r;
+                }
+                if (verb == "cancel") {
+                    stats->aotCancelFlag.store(1u, std::memory_order_release);
+                    {
+                        std::lock_guard<std::mutex> lk(aotQueueMu);
+                        aotQueue.clear();
+                        stats->aotQueuePending.store(0u, std::memory_order_relaxed);
+                    }
+                    writeAotStatusFile(true);
+                    return "{\"ok\":true,\"action\":\"cancelled\"}\n";
                 }
                 if (verb == "list") {
                     auto metas = sharedDiskCache.listAotMetas();
@@ -2489,22 +3005,52 @@ void HybridJitServer::RunServerLoop(int listenFd, HybridJitConfig cfg, HybridJit
                     return os.str();
                 }
                 if (verb == "clear") {
+                    stats->aotCancelFlag.store(1u, std::memory_order_release);
                     {
                         std::lock_guard<std::mutex> lk(aotQueueMu);
                         aotQueue.clear();
+                        autoQueuedMissShas.clear();
                         stats->aotQueuePending.store(0u, std::memory_order_relaxed);
+                        stats->aotBatchTotal.store(0u, std::memory_order_relaxed);
+                        stats->aotBatchDone.store(0u, std::memory_order_relaxed);
+                        stats->aotProgressPct.store(0u, std::memory_order_relaxed);
+                        stats->aotOverallPct.store(0u, std::memory_order_relaxed);
                     }
                     aotReg.clear();
                     aotClearGen.fetch_add(1u, std::memory_order_release);
                     sharedDiskCache.clear();
                     stats->aotMountedLibs.store(0u, std::memory_order_relaxed);
-                    writeAotStatusFile();
+                    writeAotStatusFile(true);
+                    (void)writeAotPkgStatsFile();
                     return "{\"ok\":true,\"action\":\"cleared\"}\n";
+                }
+                if (verb == "compile-gms") {
+                    if (!fortOk) return "{\"ok\":false,\"error\":\"FORT unavailable\"}\n";
+                    auto libs = discoverGmsNativeLibs(cfg.gmsLayerDir, cfg.androidDataDir, "*");
+                    std::vector<AotPrecompileJob> jobs;
+                    for (const auto& l : libs) {
+                        jobs.push_back({false, force, l.pkgName, l.soPath});
+                    }
+                    size_t added = enqueueAotJobs(jobs);
+                    std::ostringstream os;
+                    os << "{\"ok\":true,\"action\":\"compile-gms\",\"enqueued\":" << added << "}\n";
+                    return os.str();
                 }
                 if (verb == "compile-pkg" || verb == "compile-all") {
                     if (!fortOk) return "{\"ok\":false,\"error\":\"FORT unavailable\"}\n";
                     std::string filter = (verb == "compile-all" || arg1 == "force") ? "*" : arg1;
                     auto libs = discoverAppNativeLibs(cfg.androidDataDir, filter);
+                    if (filter == "com.google.android.gms" || filter == "com.android.vending") {
+                        auto gmsLibs = discoverGmsNativeLibs(cfg.gmsLayerDir, cfg.androidDataDir, filter);
+                        libs.insert(libs.end(), gmsLibs.begin(), gmsLibs.end());
+                        std::sort(libs.begin(), libs.end(), [](const DiscoveredAppSo& a, const DiscoveredAppSo& b) {
+                            if (a.fileSize != b.fileSize) return a.fileSize < b.fileSize;
+                            return a.soPath < b.soPath;
+                        });
+                        libs.erase(std::unique(libs.begin(), libs.end(),
+                                               [](const DiscoveredAppSo& a, const DiscoveredAppSo& b) { return a.soPath == b.soPath; }),
+                                   libs.end());
+                    }
                     std::vector<AotPrecompileJob> jobs;
                     for (const auto& l : libs) {
                         jobs.push_back({false, force, l.pkgName, l.soPath});
@@ -2548,11 +3094,12 @@ void HybridJitServer::RunServerLoop(int listenFd, HybridJitConfig cfg, HybridJit
                     os << "{\"ok\":true,\"action\":\"compile-snapshots\",\"enqueued\":" << added << "}\n";
                     return os.str();
                 }
-                return "{\"ok\":false,\"error\":\"unknown cmd (use compile-pkg|compile-all|compile-so|compile-snapshots|status|list|clear)\"}\n";
+                return "{\"ok\":false,\"error\":\"unknown cmd (use compile-pkg|compile-all|compile-gms|compile-so|compile-snapshots|scan-apps|cancel|status|list|clear)\"}\n";
             };
 
             // Timing A: Snapshot existing installed apps on boot; only auto-compile NEW/UPDATED APKs!
             auto knownApps = snapshotInstalledAppDirs(cfg.androidDataDir);
+            (void)writeAotPkgStatsFile();
             auto lastWatchTs = std::chrono::steady_clock::now();
 
             while (!stats->stopFlag.load(std::memory_order_acquire)) {
@@ -2675,7 +3222,11 @@ void HybridJitServer::RunServerLoop(int listenFd, HybridJitConfig cfg, HybridJit
             if (engine.fortReady()) {
                 (void)engine.bindSession(sess);
                 if (item.preloadLib) {
-                    engine.queueChunkPreloadFront(item.preloadLib, item.preloadChunkId);
+                    if (item.preloadChunkId == 0u) {
+                        engine.queueChunkPreloadFront(item.preloadLib, 0u);
+                    } else {
+                        engine.queueChunkPreload(item.preloadLib, item.preloadChunkId);
+                    }
                 }
             }
 #endif
@@ -2777,12 +3328,21 @@ void HybridJitServer::RunServerLoop(int listenFd, HybridJitConfig cfg, HybridJit
                             stats->aotCalls.fetch_add(1, std::memory_order_relaxed);
                             stats->aotExecNs.fetch_add(dt, std::memory_order_relaxed);
                             if (cacheHit) stats->aotCacheHits.fetch_add(1, std::memory_order_relaxed);
-                            // Sample runtime hot relOffs for profile-guided Hot-Chunk 0 aggregation
+                            // Sample runtime hot relOffs for profile-guided Hot-Chunk 0 aggregation + live diag
                             if (slot->func_pc >= slot->range_lo && (slot->func_pc - slot->range_lo) < 0x100000000ULL) {
+                                uint32_t relOff = static_cast<uint32_t>(slot->func_pc - slot->range_lo);
                                 if (auto mlib = aotReg.getById(libId)) {
-                                    hotProfiler.recordHit(mlib->soSha256Hex,
-                                                          static_cast<uint32_t>(slot->func_pc - slot->range_lo),
-                                                          cfg.wasmCacheDir);
+                                    hotProfiler.recordHit(mlib->soSha256Hex, relOff, cfg.wasmCacheDir);
+                                }
+                                uint64_t fkey = (static_cast<uint64_t>(libId) << 32) | relOff;
+                                std::lock_guard<std::mutex> dlk(aotLiveMu);
+                                if (aotLiveStats.size() < 16384u || aotLiveStats.find(fkey) != aotLiveStats.end()) {
+                                    auto& ls = aotLiveStats[fkey];
+                                    ls.calls++;
+                                    if (st == kHybridStOk) ls.ok++; else ls.sideExit++;
+                                    ls.totalNs += dt;
+                                    ls.crossCalls += crossCalls;
+                                    ls.chunkId = chunkId;
                                 }
                             }
                         }
@@ -2887,7 +3447,34 @@ void HybridJitServer::RunServerLoop(int listenFd, HybridJitConfig cfg, HybridJit
                     const uint64_t aBase = hdr->arena_guest_base;
                     const uint64_t soBase = hdr->args[0];
                     const bool allowSnapshot = (hdr->args[1] != 0ULL);
-                    if (rHi <= rLo || rLo < aBase || (rHi - aBase) > engine.mem0Length()) {
+                    const uint64_t startOffset = hdr->args[2];
+                    const uint32_t pageLibId = static_cast<uint32_t>(hdr->args[3]);
+                    if (startOffset > 0ULL && pageLibId != 0u) {
+                        // Fast continuation page for mega-libs (>262K functions, e.g. 684K libil2cpp.so)
+                        auto lib = aotReg.getById(pageLibId);
+                        if (!lib) {
+                            hdr->status = kHybridStUnsupported;
+                        } else {
+                            std::lock_guard<std::mutex> mlk(lib->mountCacheMu);
+                            const size_t totalEntries = lib->cachedMountPacked.size();
+                            const size_t maxEntries = kHybridRpcScratchCap / sizeof(HybridAotMountEntry);
+                            if (startOffset >= totalEntries) {
+                                hdr->args[0] = lib->libId;
+                                hdr->args[1] = 0ULL;
+                                hdr->args[2] = totalEntries;
+                                hdr->status = kHybridStOk;
+                            } else {
+                                const size_t copyCount = std::min<size_t>(maxEntries, totalEntries - static_cast<size_t>(startOffset));
+                                std::memcpy(const_cast<uint8_t*>(engine.mem0Bytes()) + kHybridRpcScratchOff,
+                                            lib->cachedMountPacked.data() + startOffset,
+                                            copyCount * sizeof(HybridAotMountEntry));
+                                hdr->args[0] = lib->libId;
+                                hdr->args[1] = copyCount;
+                                hdr->args[2] = totalEntries;
+                                hdr->status = kHybridStOk;
+                            }
+                        }
+                    } else if (rHi <= rLo || rLo < aBase || (rHi - aBase) > engine.mem0Length()) {
                         hdr->status = kHybridStUnsupported;
                     } else {
                         const uint8_t* segPtr = engine.mem0Bytes() + (rLo - aBase);
@@ -2895,6 +3482,12 @@ void HybridJitServer::RunServerLoop(int listenFd, HybridJitConfig cfg, HybridJit
                         std::string sha = aot_detail::hashExecRangeFast(segPtr, segLen);
                         bool newlyMounted = false;
                         auto lib = aotReg.findOrMount(sharedDiskCache, sha, newlyMounted);
+                        if (!lib && segLen < 4096u && (rLo - aBase) + 4096u <= engine.mem0Length()) {
+                            // Compact single-page ELF (e.g. speed-profile base.odex): disk compiler hashes full 4 KiB page
+                            std::string shaPage = aot_detail::hashExecRangeFast(segPtr, 4096u);
+                            lib = aotReg.findOrMount(sharedDiskCache, shaPage, newlyMounted);
+                            if (lib) sha = shaPage;
+                        }
                         if (!lib && (segLen & 4095u) == 0u && segLen >= 8192u) {
                             // Fallback for page-rounded mprotect lengths (+1 trailing page vs unrounded mmap len)
                             std::string shaAlt = aot_detail::hashExecRangeFast(segPtr, segLen - 4096u);
@@ -2908,9 +3501,8 @@ void HybridJitServer::RunServerLoop(int listenFd, HybridJitConfig cfg, HybridJit
                             // Exact ELF load base (handles LLD --rosegment where p_vaddr != p_offset)
                             uint64_t exactSoBase = (rLo >= lib->meta.execRangeLo)
                                                        ? (rLo - lib->meta.execRangeLo) : soBase;
-                            // Detect true loop/SIMD compute kernels (>=48B with backward branch or >=192B with >=8 NEON/FP ops)
-                            // so inner-call MT-SB -> FORT Wasm AOT re-entry promotes tight loops (e.g. BLR/pointer-walk/C# foreach)
-                            // while short (<10us) loops auto-demote via runtime self-tuning and straight-line glue stays in MT-SB!
+                            // Detect true loop/SIMD compute kernels (>=48B with backward branch or >=256B with >=16 NEON/FP ops)
+                            // so inner-call MT-SB -> FORT Wasm AOT re-entry promotes tight loops while straight-line glue stays in MT-SB!
                             auto isComputeKernel = [&](uint32_t relOff, uint32_t byteSize) -> bool {
                                 if (byteSize < 48u) return false;
                                 uint64_t fVa = exactSoBase + relOff;
@@ -2921,72 +3513,200 @@ void HybridJitServer::RunServerLoop(int listenFd, HybridJitConfig cfg, HybridJit
                                 uint32_t simdCnt = 0u;
                                 for (uint32_t k = 0; k < n; ++k) {
                                     uint32_t w = words[k];
-                                    // Backward B (imm26<0), B.cc / CBZ / CBNZ (imm19<0), TBZ / TBNZ (imm14<0)
-                                    if ((w & 0xFC000000u) == 0x14000000u && (w & 0x02000000u) != 0u) return true;
-                                    if (((w & 0xFF000010u) == 0x54000000u || (w & 0x7E000000u) == 0x34000000u) &&
-                                        (w & 0x00800000u) != 0u) return true;
-                                    if ((w & 0x7E000000u) == 0x36000000u && (w & 0x00040000u) != 0u) return true;
-                                    if (byteSize >= 192u && (w & 0x0E000000u) == 0x0E000000u) {
-                                        if (++simdCnt >= 8u) return true;
+                                    // True intra-function backward branch (target stays inside [0, k); excludes external tail-calls!)
+                                    if ((w & 0xFC000000u) == 0x14000000u) { // B imm26
+                                        int32_t disp = static_cast<int32_t>(w << 6) >> 6;
+                                        if (disp < 0 && static_cast<int64_t>(k) + disp >= 0) return true;
+                                    } else if ((w & 0xFF000010u) == 0x54000000u || // B.cond imm19
+                                               (w & 0x7E000000u) == 0x34000000u) { // CBZ/CBNZ imm19
+                                        int32_t disp = static_cast<int32_t>(w << 8) >> 13;
+                                        if (disp < 0 && static_cast<int64_t>(k) + disp >= 0) return true;
+                                    } else if ((w & 0x7E000000u) == 0x36000000u) { // TBZ/TBNZ imm14
+                                        int32_t disp = static_cast<int32_t>(w << 13) >> 18;
+                                        if (disp < 0 && static_cast<int64_t>(k) + disp >= 0) return true;
+                                    }
+                                    if (byteSize >= 256u && ((w & 0x1E000000u) == 0x0E000000u || (w & 0x1E000000u) == 0x1E000000u)) {
+                                        if (++simdCnt >= 16u) return true;
                                     }
                                 }
                                 return false;
                             };
-                            // Copy compact HybridAotMountEntry[] table into kHybridRpcScratchOff!
-                            // Bit 15 (0x8000u) of chunk_id marks compute kernels eligible for inner-call promotion.
-                            const size_t maxEntries = kHybridRpcScratchCap / sizeof(HybridAotMountEntry);
-                            auto* dst = reinterpret_cast<HybridAotMountEntry*>(
-                                const_cast<uint8_t*>(engine.mem0Bytes()) + kHybridRpcScratchOff);
-                            size_t nEntries = 0;
+                            size_t totalEntries = 0;
                             size_t nKernels = 0;
-                            bool needSort = false;
-                            auto pushEntry = [&](const arm64_jit::AotLibraryMeta::FuncEntry& fe) {
-                                uint16_t cid = static_cast<uint16_t>(fe.chunkId & 0x7FFFu);
-                                if (isComputeKernel(fe.relOff, fe.byteSize)) {
-                                    cid |= 0x8000u;
-                                    ++nKernels;
+                            size_t pageCount = 0;
+                            {
+                                std::lock_guard<std::mutex> mlk(lib->mountCacheMu);
+                                if (lib->cachedMountPacked.empty()) {
+                                    lib->cachedMountPacked.reserve(lib->meta.funcs.size());
+                                    size_t kCnt = 0;
+                                    for (size_t i = 0; i < lib->meta.funcs.size(); ++i) {
+                                        const auto& fe = lib->meta.funcs[i];
+                                        if (fe.byteSize < 64u && fe.chunkId != 0u) continue;
+                                        uint16_t cid = static_cast<uint16_t>(fe.chunkId & 0x7FFFu);
+                                        if (isComputeKernel(fe.relOff, fe.byteSize)) {
+                                            cid |= 0x8000u;
+                                            ++kCnt;
+                                        }
+                                        HybridAotMountEntry ent{};
+                                        ent.rel_off = fe.relOff;
+                                        ent.chunk_id = cid;
+                                        ent.table_idx = static_cast<uint16_t>(fe.tableIdx);
+                                        uint64_t packed = 0;
+                                        std::memcpy(&packed, &ent, sizeof(packed));
+                                        lib->cachedMountPacked.push_back(packed);
+                                    }
+                                    if (lib->cachedMountPacked.size() > 1u) {
+                                        std::sort(lib->cachedMountPacked.begin(), lib->cachedMountPacked.end(),
+                                                  [](uint64_t a, uint64_t b) {
+                                                      return static_cast<uint32_t>(a) < static_cast<uint32_t>(b);
+                                                  });
+                                    }
+                                    lib->cachedMountKernels = kCnt;
                                 }
-                                dst[nEntries].rel_off = fe.relOff;
-                                dst[nEntries].chunk_id = cid;
-                                dst[nEntries].table_idx = static_cast<uint16_t>(fe.tableIdx);
-                                ++nEntries;
-                            };
-                            if (lib->meta.funcs.size() <= maxEntries) {
-                                for (size_t i = 0; i < lib->meta.funcs.size(); ++i) {
-                                    if (lib->meta.funcs[i].byteSize < 64u && lib->meta.funcs[i].chunkId != 0u) continue;
-                                    pushEntry(lib->meta.funcs[i]);
+                                totalEntries = lib->cachedMountPacked.size();
+                                nKernels = lib->cachedMountKernels;
+                                const size_t maxEntries = kHybridRpcScratchCap / sizeof(HybridAotMountEntry);
+                                pageCount = std::min<size_t>(maxEntries, totalEntries);
+                                if (pageCount > 0u) {
+                                    std::memcpy(const_cast<uint8_t*>(engine.mem0Bytes()) + kHybridRpcScratchOff,
+                                                lib->cachedMountPacked.data(),
+                                                pageCount * sizeof(HybridAotMountEntry));
                                 }
-                            } else {
-                                // Mega-lib (>262K funcs): guarantee all Hot-Chunk 0 entries first, then remaining >= 64B
-                                for (size_t i = 0; i < lib->meta.funcs.size() && nEntries < maxEntries; ++i) {
-                                    if (lib->meta.funcs[i].chunkId == 0u) pushEntry(lib->meta.funcs[i]);
-                                }
-                                for (size_t i = 0; i < lib->meta.funcs.size() && nEntries < maxEntries; ++i) {
-                                    if (lib->meta.funcs[i].chunkId == 0u || lib->meta.funcs[i].byteSize < 64u) continue;
-                                    pushEntry(lib->meta.funcs[i]);
-                                }
-                                needSort = true;
-                            }
-                            if (needSort && nEntries > 1u) {
-                                std::sort(dst, dst + nEntries,
-                                          [](const HybridAotMountEntry& a, const HybridAotMountEntry& b) {
-                                              return a.rel_off < b.rel_off;
-                                          });
                             }
                             hdr->args[0] = lib->libId;
-                            hdr->args[1] = nEntries;
-                            hdr->args[2] = lib->meta.chunks.size();
+                            hdr->args[1] = pageCount;
+                            hdr->args[2] = totalEntries;
                             hdr->args[3] = exactSoBase;
                             hdr->cache_hit = 1u;
                             hdr->status = kHybridStOk;
                             // Proactively share-bind this session's 4 GiB memfd and pre-deserialize Hot-Chunk 0
                             // across ALL 4 FORT Worker Isolates in parallel (~150ms cold start to full speed!)
                             broadcastPrebindAndPreload(sess, lib, 0u);
-                            HJ_LOGW("AOT MOUNT HIT libId=%{public}u funcs=%{public}zu/%{public}zu kernels=%{public}zu chunks=%{public}zu sha=%{public}.16s (4-worker Hot-Chunk 0 preload queued)",
-                                    lib->libId, nEntries, lib->meta.funcs.size(), nKernels, lib->meta.chunks.size(), sha.c_str());
+                            // Also proactively pre-queue top historical hot chunks (.hotprof) onto their owning sharded workers
+                            // so mega-games warm up startup + scene-load code immediately in background!
+                            size_t profPreloaded = 0u;
+                            if (lib->meta.chunks.size() > 1u && !cfg.wasmCacheDir.empty()) {
+                                auto hotRels = aot_detail::loadHotProfile(cfg.wasmCacheDir, sha);
+                                if (!hotRels.empty()) {
+                                    std::lock_guard<std::mutex> mlk(lib->mountCacheMu);
+                                    std::unordered_set<uint32_t> seenChunks;
+                                    seenChunks.insert(0u);
+                                    for (uint32_t rel : hotRels) {
+                                        if (profPreloaded >= 32u) break;
+                                        auto it = std::lower_bound(
+                                            lib->cachedMountPacked.begin(), lib->cachedMountPacked.end(), rel,
+                                            [](uint64_t packed, uint32_t r) {
+                                                return static_cast<uint32_t>(packed) < r;
+                                            });
+                                        if (it != lib->cachedMountPacked.end() && static_cast<uint32_t>(*it) == rel) {
+                                            HybridAotMountEntry ent{};
+                                            std::memcpy(&ent, &(*it), sizeof(ent));
+                                            uint32_t cid = static_cast<uint32_t>(ent.chunk_id & 0x7FFFu);
+                                            if (cid > 0u && cid < lib->meta.chunks.size() && seenChunks.insert(cid).second) {
+                                                uint32_t ownerW = (activeWorkerCount > 1u && lib->meta.chunks.size() > 8u)
+                                                    ? (cid % activeWorkerCount)
+                                                    : 0u;
+                                                WorkItem wi{};
+                                                wi.kind = WorkKind::kPrebindAndPreload;
+                                                wi.session = sess;
+                                                wi.preloadLib = lib;
+                                                wi.preloadChunkId = cid;
+                                                enqueueWorkDirect(ownerW, std::move(wi));
+                                                ++profPreloaded;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            HJ_LOGW("AOT MOUNT HIT libId=%{public}u funcs=%{public}zu/%{public}zu kernels=%{public}zu chunks=%{public}zu sha=%{public}.16s (4-worker Hot-Chunk 0 + %{public}zu prof chunks queued)",
+                                    lib->libId, totalEntries, lib->meta.funcs.size(), nKernels, lib->meta.chunks.size(), sha.c_str(), profPreloaded);
                         } else {
+                            bool diskPlaintextMatched = false;
+                            if (hdr->code_len > 0 && hdr->code_len < 256u) {
+                                const char* s = reinterpret_cast<const char*>(engine.mem0Bytes() + kHybridRpcCodeBufOff);
+                                std::string missPath(s, strnlen(s, hdr->code_len));
+                                if (missPath.find("/data/app/") != std::string::npos ||
+                                    aot_detail::endsWithCaseInsensitive(missPath, ".odex") ||
+                                    segLen >= 256u * 1024u) {
+                                    HJ_LOGW("AOT MOUNT MISS path=%{public}s segLen=%{public}zu sha=%{public}.16s allowSnap=%{public}d",
+                                            missPath.c_str(), segLen, sha.c_str(), allowSnapshot ? 1 : 0);
+                                }
+                                // Timing C (On-demand hot-library persistence):
+                                // When a running app loads an uncached third-party ARM64 .so from /data/app/,
+                                // verify in ~20us whether the disk ELF matches live code (plaintext vs packed):
+                                // - Plaintext on disk: queue full disk ELF with .eh_frame/.plt and skip redundant Timing B .snap!
+                                // - Packed/encrypted on disk: let Timing B capture the decrypted live SVSNAP02 snapshot.
+                                if (fortOk && !cfg.androidDataDir.empty() &&
+                                    missPath.rfind("/data/app/", 0) == 0 &&
+                                    aot_detail::endsWithCaseInsensitive(missPath, ".so") &&
+                                    !aot_detail::isForbiddenDexCodePath(missPath)) {
+                                    std::string hostSoPath = cfg.androidDataDir + missPath.substr(5);
+                                    struct stat hst{};
+                                    if (stat(hostSoPath.c_str(), &hst) == 0 &&
+                                        S_ISREG(hst.st_mode) && hst.st_size >= 4096) {
+                                        // Quick ELF PT_LOAD(PF_X) head comparison (first 64 bytes of largest exec segment)
+                                        int efd = open(hostSoPath.c_str(), O_RDONLY | O_CLOEXEC);
+                                        if (efd >= 0) {
+                                            Elf64_Ehdr eh{};
+                                            if (pread(efd, &eh, sizeof(eh), 0) == static_cast<ssize_t>(sizeof(eh)) &&
+                                                std::memcmp(eh.e_ident, ELFMAG, SELFMAG) == 0 &&
+                                                eh.e_ident[EI_CLASS] == ELFCLASS64 &&
+                                                eh.e_machine == EM_AARCH64 &&
+                                                eh.e_phnum > 0 && eh.e_phnum <= 64u &&
+                                                eh.e_phentsize == sizeof(Elf64_Phdr)) {
+                                                std::vector<Elf64_Phdr> phs(eh.e_phnum);
+                                                size_t phBytes = phs.size() * sizeof(Elf64_Phdr);
+                                                if (pread(efd, phs.data(), phBytes, static_cast<off_t>(eh.e_phoff)) == static_cast<ssize_t>(phBytes)) {
+                                                    uint64_t bestFilesz = 0;
+                                                    uint64_t bestFileOff = 0;
+                                                    for (const auto& ph : phs) {
+                                                        if (ph.p_type == PT_LOAD && (ph.p_flags & PF_X) && ph.p_filesz > bestFilesz) {
+                                                            bestFilesz = ph.p_filesz;
+                                                            bestFileOff = ph.p_offset & ~0xFFFULL;
+                                                        }
+                                                    }
+                                                    if (bestFilesz >= 64u && segLen >= 64u) {
+                                                        uint8_t headBuf[64]{};
+                                                        if (pread(efd, headBuf, 64, static_cast<off_t>(bestFileOff)) == 64 &&
+                                                            std::memcmp(headBuf, segPtr, 64) == 0) {
+                                                            diskPlaintextMatched = true;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            close(efd);
+                                        }
+                                        bool shouldAutoQueue = false;
+                                        if (diskPlaintextMatched) {
+                                            std::lock_guard<std::mutex> qlk(aotQueueMu);
+                                            if (autoQueuedMissShas.size() < 512u &&
+                                                autoQueuedMissShas.insert(sha).second) {
+                                                shouldAutoQueue = true;
+                                            }
+                                        }
+                                        if (shouldAutoQueue) {
+                                            std::string pkg = "auto";
+                                            size_t pos = 10; // after "/data/app/"
+                                            if (missPath.compare(pos, 2, "~~") == 0) {
+                                                size_t sl = missPath.find('/', pos);
+                                                if (sl != std::string::npos) pos = sl + 1;
+                                            }
+                                            size_t sl2 = missPath.find('/', pos);
+                                            if (sl2 != std::string::npos && sl2 > pos) {
+                                                pkg = extractPkgFromAppDirName(missPath.substr(pos, sl2 - pos));
+                                            }
+                                            enqueueAotJobs({{false, false, pkg, hostSoPath}});
+                                            HJ_LOGW("Timing C: Auto-queued plaintext hot lib %{public}s (%{public}s) for full ELF .wcache",
+                                                    aot_detail::baseNameOf(hostSoPath).c_str(), pkg.c_str());
+                                        }
+                                    }
+                                }
+                            } else if (segLen >= 256u * 1024u) {
+                                HJ_LOGW("AOT MOUNT MISS path=<anon> segLen=%{public}zu sha=%{public}.16s allowSnap=%{public}d",
+                                        segLen, sha.c_str(), allowSnapshot ? 1 : 0);
+                            }
                             // Timing B: Capture decrypted plaintext snapshot + in-memory .eh_frame for packed .so!
-                            if (allowSnapshot && !cfg.aotSnapshotDir.empty() && segLen >= 16384u) {
+                            if (allowSnapshot && !diskPlaintextMatched && !cfg.aotSnapshotDir.empty() && segLen >= 16384u) {
                                 std::string libName = "decrypted.so";
                                 if (hdr->code_len > 0 && hdr->code_len < 256u) {
                                     const char* s = reinterpret_cast<const char*>(engine.mem0Bytes() + kHybridRpcCodeBufOff);
@@ -2998,10 +3718,11 @@ void HybridJitServer::RunServerLoop(int listenFd, HybridJitConfig cfg, HybridJit
                                     size_t dumpLen = std::min<size_t>(segLen, aot_detail::kMaxSnapshotCodeBytes);
                                     std::vector<std::pair<uint32_t, uint32_t>> ehFuncRanges;
                                     // Parse live in-memory ELF header + PT_GNU_EH_FRAME (.eh_frame_hdr + .eh_frame)
-                                    // right from [soBase, rHi) in mem0 so virtual methods / delegates are 100% captured!
-                                    if (soBase >= aBase && soBase < rLo && (rHi - aBase) <= engine.mem0Length()) {
+                                    // right from mem0 so virtual methods / delegates are 100% captured!
+                                    if (soBase >= aBase && soBase <= rLo && (rHi - aBase) <= engine.mem0Length()) {
                                         const uint8_t* elfMem = engine.mem0Bytes() + (soBase - aBase);
-                                        size_t elfSpan = static_cast<size_t>(rHi - soBase);
+                                        size_t maxMemSpan = engine.mem0Length() - static_cast<size_t>(soBase - aBase);
+                                        size_t elfSpan = std::min<size_t>(maxMemSpan, std::max<size_t>(static_cast<size_t>(rHi - soBase), 4u * 1024u * 1024u));
                                         (void)arm64_jit::extractInMemoryElfFuncRanges(
                                             elfMem, elfSpan, execRelLo,
                                             static_cast<uint32_t>(execRelLo + dumpLen), ehFuncRanges);
@@ -3089,6 +3810,7 @@ void HybridJitServer::RunServerLoop(int listenFd, HybridJitConfig cfg, HybridJit
                     HJ_LOGW("Worker %{public}u JSVM init failed: %{public}s", wid, wDetail.c_str());
                     return;
                 }
+                workerEngine.setWorkerShard(wid, activeWorkerCount);
                 auto& wq = workerQueues[wid];
                 while (true) {
                     // Brief user-space spin on worker queue for sub-us SPSC wakeups
@@ -3099,7 +3821,9 @@ void HybridJitServer::RunServerLoop(int listenFd, HybridJitConfig cfg, HybridJit
                     bool gotItem = false;
                     {
                         std::unique_lock<std::mutex> qlk(wq.mu);
-                        if (wq.q.empty() && !workerEngine.hasPendingChunkLoads()) {
+                        const bool canPreloadNow = workerEngine.hasPendingChunkLoads() &&
+                                                   (activePreloadWorkers.load(std::memory_order_acquire) == 0u);
+                        if (wq.q.empty() && !canPreloadNow) {
                             wq.cv.wait_for(qlk, std::chrono::milliseconds(100), [&]() {
                                 return !wq.q.empty() || stats->stopFlag.load(std::memory_order_acquire);
                             });
@@ -3113,14 +3837,18 @@ void HybridJitServer::RunServerLoop(int listenFd, HybridJitConfig cfg, HybridJit
                         }
                     }
                     if (!gotItem) {
-                        if (workerEngine.hasPendingChunkLoads()) {
-                            wq.busyPreload.store(1u, std::memory_order_release);
-                            uint64_t lns = 0;
-                            if (workerEngine.preloadOnePendingChunk(lns) && lns > 0) {
-                                stats->aotLoadNs.fetch_add(lns, std::memory_order_relaxed);
+                        if (workerEngine.hasPendingChunkLoads() && wq.pending.load(std::memory_order_acquire) == 0u) {
+                            uint32_t expected = 0u;
+                            if (activePreloadWorkers.compare_exchange_strong(expected, 1u, std::memory_order_acq_rel)) {
+                                wq.busyPreload.store(1u, std::memory_order_release);
+                                uint64_t lns = 0;
+                                if (workerEngine.preloadOnePendingChunk(lns) && lns > 0) {
+                                    stats->aotLoadNs.fetch_add(lns, std::memory_order_relaxed);
+                                }
+                                wq.busyPreload.store(0u, std::memory_order_release);
+                                activePreloadWorkers.store(0u, std::memory_order_release);
+                                continue;
                             }
-                            wq.busyPreload.store(0u, std::memory_order_release);
-                            continue;
                         }
                         workerEngine.detachIfClosed();
                         if (stats->stopFlag.load(std::memory_order_acquire)) break;
@@ -3239,7 +3967,8 @@ void HybridJitServer::RunServerLoop(int listenFd, HybridJitConfig cfg, HybridJit
             }
 
             std::lock_guard<std::mutex> wlk(waitersMu);
-            waiters.emplace_back([sess, initHdrSeq, stats, fortOk, &enqueueWork, &hotProfiler, &cfg,
+            waiters.emplace_back([sess, initHdrSeq, stats, fortOk, activeWorkerCount, &workerQueues,
+                                  &aotPaused, &enqueueWork, &enqueueWorkDirect, &hotProfiler, &cfg,
                                   &compileReg, &compileMu, &compileCv, &compileQueue]() {
                 uint32_t lastSeq = initHdrSeq;
                 uint32_t slotLastSeq[kHybridRpcSpscSlotCount]{};
@@ -3273,6 +4002,36 @@ void HybridJitServer::RunServerLoop(int listenFd, HybridJitConfig cfg, HybridJit
                                         futexWakeOne(&sl->wake_seq);
                                     }
                                     continue;
+                                }
+                                if (sl->cmd == kHybridCmdExecAotFunc && aotPaused.load(std::memory_order_acquire) != 0u) {
+                                    sl->status = kHybridStPending;
+                                    stats->spscCalls.fetch_add(1, std::memory_order_relaxed);
+                                    __atomic_store_n(&sl->resp_seq, sSeq, __ATOMIC_RELEASE);
+                                    __atomic_fetch_add(&sl->wake_seq, 1u, __ATOMIC_ACQ_REL);
+                                    if (__atomic_load_n(&sl->guest_sleeping, __ATOMIC_ACQUIRE) != 0u) {
+                                        futexWakeOne(&sl->wake_seq);
+                                    }
+                                    continue;
+                                }
+                                if (sl->cmd == kHybridCmdExecAotFunc && activeWorkerCount > 1u) {
+                                    uint32_t chunkId = static_cast<uint32_t>(sl->func_hash >> 32);
+                                    if (chunkId > 0u) {
+                                        uint32_t ownerW = chunkId % activeWorkerCount;
+                                        if (workerQueues[ownerW].busyPreload.load(std::memory_order_acquire) != 0u) {
+                                            // Zero-stall fast path: owner worker is deserializing a .wcache chunk;
+                                            // reply kHybridStPending inline in <1us so UnityMain runs MT-SB immediately!
+                                            sl->status = kHybridStPending;
+                                            stats->spscCalls.fetch_add(1, std::memory_order_relaxed);
+                                            __atomic_store_n(&sl->resp_seq, sSeq, __ATOMIC_RELEASE);
+                                            __atomic_fetch_add(&sl->wake_seq, 1u, __ATOMIC_ACQ_REL);
+                                            if (__atomic_load_n(&sl->guest_sleeping, __ATOMIC_ACQUIRE) != 0u) {
+                                                futexWakeOne(&sl->wake_seq);
+                                            }
+                                            continue;
+                                        }
+                                        enqueueWorkDirect(ownerW, WorkItem{WorkKind::kRpc, sess, sSeq, static_cast<int32_t>(s), nullptr, 0u});
+                                        continue;
+                                    }
                                 }
                                 enqueueWork(sess->affinityWorker + s, WorkItem{WorkKind::kRpc, sess, sSeq, static_cast<int32_t>(s), nullptr, 0u});
                             }
@@ -3416,7 +4175,8 @@ void HybridJitServer::RunServerLoop(int listenFd, HybridJitConfig cfg, HybridJit
             std::unique_lock<std::mutex> qlk(primaryQ.mu);
             bool hasPendingChunks = false;
 #if SVBOX_HYBRID_HAS_JSVM
-            hasPendingChunks = primaryEngine.hasPendingChunkLoads();
+            hasPendingChunks = primaryEngine.hasPendingChunkLoads() &&
+                               (activePreloadWorkers.load(std::memory_order_acquire) == 0u);
 #endif
             if (primaryQ.q.empty() && !hasPendingChunks) {
                 primaryQ.cv.wait_for(qlk, std::chrono::milliseconds(100), [&]() {
@@ -3433,16 +4193,20 @@ void HybridJitServer::RunServerLoop(int listenFd, HybridJitConfig cfg, HybridJit
         }
         if (!gotPrimary) {
 #if SVBOX_HYBRID_HAS_JSVM
-            if (primaryEngine.hasPendingChunkLoads()) {
-                primaryQ.busyPreload.store(1u, std::memory_order_release);
-                uint64_t lns = 0;
-                if (primaryEngine.preloadOnePendingChunk(lns) && lns > 0) {
-                    stats->aotLoadNs.fetch_add(lns, std::memory_order_relaxed);
+            if (primaryEngine.hasPendingChunkLoads() && primaryQ.pending.load(std::memory_order_acquire) == 0u) {
+                uint32_t expected = 0u;
+                if (activePreloadWorkers.compare_exchange_strong(expected, 1u, std::memory_order_acq_rel)) {
+                    primaryQ.busyPreload.store(1u, std::memory_order_release);
+                    uint64_t lns = 0;
+                    if (primaryEngine.preloadOnePendingChunk(lns) && lns > 0) {
+                        stats->aotLoadNs.fetch_add(lns, std::memory_order_relaxed);
+                    }
+                    primaryQ.busyPreload.store(0u, std::memory_order_release);
+                    activePreloadWorkers.store(0u, std::memory_order_release);
                 }
-                primaryQ.busyPreload.store(0u, std::memory_order_release);
-                continue;
+            } else {
+                primaryEngine.detachIfClosed();
             }
-            primaryEngine.detachIfClosed();
 #endif
             auto nowTs = std::chrono::steady_clock::now();
                 if (nowTs - lastStatLogTs >= std::chrono::seconds(2)) {
@@ -3458,16 +4222,17 @@ void HybridJitServer::RunServerLoop(int listenFd, HybridJitConfig cfg, HybridJit
                     uint64_t sAotC = stats->aotCompiledLibs.load(std::memory_order_relaxed);
                     uint64_t sAotCall = stats->aotCalls.load(std::memory_order_relaxed);
                     uint64_t sAotHit  = stats->aotCacheHits.load(std::memory_order_relaxed);
+                    uint64_t sLoadMs  = stats->aotLoadNs.load(std::memory_order_relaxed) / 1'000'000ULL;
                     uint64_t h = sSess ^ (sL2b << 7) ^ (sSub << 13) ^ (sComp << 19) ^
                                  (sCall << 25) ^ (sHit << 31) ^ (sInt << 3) ^ (sSpsc << 11) ^
-                                 (sAotM << 17) ^ (sAotC << 23) ^ (sAotCall << 29) ^ (sAotHit << 5);
+                                 (sAotM << 17) ^ (sAotC << 23) ^ (sAotCall << 29) ^ (sAotHit << 5) ^ (sLoadMs << 9);
                     if (h != lastStatHash) {
                         lastStatHash = h;
                         lastStatLogTs = nowTs;
                         HJ_LOGW("Stats: sess=%{public}llu l2b=%{public}llu l3Sub=%{public}llu "
                                 "l3Comp=%{public}llu l3Calls=%{public}llu l3Hit=%{public}llu "
                                 "aotMnt=%{public}llu aotComp=%{public}llu aotCalls=%{public}llu aotHit=%{public}llu "
-                                "spsc=%{public}llu sharedMem0=%{public}u interp=%{public}llu",
+                                "loadMs=%{public}llu spsc=%{public}llu sharedMem0=%{public}u interp=%{public}llu",
                                 static_cast<unsigned long long>(sSess),
                                 static_cast<unsigned long long>(sL2b),
                                 static_cast<unsigned long long>(sSub),
@@ -3478,6 +4243,7 @@ void HybridJitServer::RunServerLoop(int listenFd, HybridJitConfig cfg, HybridJit
                                 static_cast<unsigned long long>(sAotC),
                                 static_cast<unsigned long long>(sAotCall),
                                 static_cast<unsigned long long>(sAotHit),
+                                static_cast<unsigned long long>(sLoadMs),
                                 static_cast<unsigned long long>(sSpsc),
                                 mem0SharedOk ? 1u : 0u,
                                 static_cast<unsigned long long>(sInt));

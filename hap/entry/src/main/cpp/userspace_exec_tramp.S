@@ -75,11 +75,17 @@ userspace_exec_tramp_start:
     ldp     x27, x28, [x20, #32] /* x27 = prot,     x28 = direct_ok */
     add     x20, x20, #48
     cbz     x28, .Lread_loop
-    /* Direct file-backed MAP_PRIVATE|MAP_FIXED mapping (zero mprotect(+X)) */
+    /* Direct file-backed MAP_PRIVATE|MAP_FIXED mapping (zero mprotect(+X)).
+     * Unmap [plo, phi) from Phase 2's RW anonymous placeholder first so the
+     * kernel installs a clean file-backed VMA without partial-replace quirks. */
     and     x9, x24, #~0xfff     /* plo = vaddr & ~4095 */
     add     x10, x24, x26        /* vaddr + memsz */
     add     x10, x10, #0xfff
     and     x10, x10, #~0xfff    /* phi = AlignUp(vaddr + memsz, 4096) */
+    sub     x1, x10, x9          /* len = phi - plo */
+    mov     x0, x9               /* addr = plo */
+    mov     x8, #215             /* __NR_munmap */
+    svc     #0
     sub     x1, x10, x9          /* len = phi - plo */
     mov     x0, x9               /* addr = plo */
     mov     x2, x27              /* prot */
@@ -89,7 +95,7 @@ userspace_exec_tramp_start:
     mov     x8, #222             /* __NR_mmap */
     svc     #0
     cmp     x0, x9
-    b.ne    .Lfail_mmap
+    b.ne    .Lfail_mmap_seg
     b       .Lseg_next
 .Lread_loop:
     cbz     x25, .Lseg_next
@@ -230,7 +236,22 @@ userspace_exec_tramp_start:
     br      x30
 
 .Lfail_mmap:
-    mov     x0, #126
+    neg     x1, x0
+    cmp     x1, #60
+    b.hi    1f
+    add     x0, x1, #160
+    b       .Lfail_exit
+1:
+    mov     x0, #159
+    b       .Lfail_exit
+.Lfail_mmap_seg:
+    neg     x1, x0
+    cmp     x1, #30
+    b.hi    2f
+    add     x0, x1, #220
+    b       .Lfail_exit
+2:
+    mov     x0, #123
     b       .Lfail_exit
 .Lfail_read:
     mov     x0, #125

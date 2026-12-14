@@ -5,7 +5,7 @@
 namespace svbox_hr {
 
 TrampMeta g_tramp_meta[kTrampPoolCount];
-uint32_t g_tramp_cache_epoch = 1u;
+extern "C" __attribute__((visibility("hidden"))) uint32_t svbox_hr_tramp_cache_epoch = 1u;
 
 namespace {
 
@@ -559,7 +559,7 @@ static void installSignedDlsymHooksOnce() {
     if (fd >= 0) {
         uint32_t vmaCount = 0u;
         size_t carry = 0u;
-        uintptr_t candBases[128];
+        uintptr_t candBases[512];
         uint32_t candCount = 0u;
         for (;;) {
             long n = g_api->raw_syscall(__NR_read, fd, reinterpret_cast<long>(g_hl_maps_buf + carry),
@@ -592,7 +592,7 @@ static void installSignedDlsymHooksOnce() {
                         if (off == 0 && strEndsWith(p, ".so") &&
                             !(lo >= 0x3f00000000ULL && lo < 0x4000000000ULL) &&
                             !inUnsignedRanges(lo, nullptr)) {
-                            if (candCount < 128u) {
+                            if (candCount < 512u) {
                                 candBases[candCount++] = static_cast<uintptr_t>(lo);
                             }
                         }

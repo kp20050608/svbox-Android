@@ -22,7 +22,16 @@ import {
   pollSharedWmEvents
 } from '../common/InputBridgeHelper';
 import { hostImeManager } from '../common/HostImeController';
-import { getDeviceFormFactor, isPcDevice, isTabletDevice, supportsPcKeymap } from '../common/DeviceProfile';
+import {
+  getDeviceFormFactor,
+  isPcDevice,
+  isPhoneStandaloneOnlyMode,
+  isWcmNativeTestAvailable,
+  isTabletDevice,
+  supportsFreeformAppWindow,
+  supportsMultiOpenWall,
+  supportsPcKeymap
+} from '../common/DeviceProfile';
 import {
   applyKeymapToNative,
   KeymapProfile,
@@ -36,7 +45,7 @@ import {
 import { BenchmarkSheet } from '../components/BenchmarkDialog';
 import { getSlotWindow, snapWindowToStageAspect, WindowSnapResult } from '../common/WindowHelper';
 import { daemonClient, DaemonRuntimeStatus, daemonXComponentId } from '../common/DaemonClient';
-import { DeviceInstance, instanceManager } from '../model/InstanceModel';
+import { DeviceInstance, instanceManager, normalizeExecutionMode } from '../model/InstanceModel';
 import { getAppLang, localizeRuntimeStatus, tr } from '../common/I18n';
 import { getAppBundleName, importMultipleFilesToDir, pickPhotosToDir } from '../common/UserDirHelper';
 
@@ -108,6 +117,8 @@ struct EmulatorWindowPage {
   @State private showKeymapEditor: boolean = false;
   @State private showMacroPanel: boolean = false;
   @State private showBenchmarkSheet: boolean = false;
+  @State private execMode: string = 'hybrid_jit';
+  @State private switchingExecMode: boolean = false;
   @State private floatBallExpanded: boolean = false;
   @State private floatBallRight: boolean = true;
   @State private floatBallYRatio: number = 0.72;
@@ -286,6 +297,29 @@ struct EmulatorWindowPage {
           }
           .width(38).height(38).backgroundColor('#33FFFFFF')
           .onClick(() => { this.floatBallExpanded = false; this.closeWindowKeepDaemon(); })
+        }
+
+        if (isPhoneStandaloneOnlyMode()) {
+          Button({ type: ButtonType.Capsule }) {
+            Text(this.execMode === 'native_wcm'
+              ? tr('当前：原生直通 (WCM) · 点此切模式', 'Native WCM · Tap to Switch', this.appLang)
+              : (this.execMode === 'no_accel'
+                ? tr('当前：无加速 · 点此切模式', 'No-Accel · Tap to Switch', this.appLang)
+                : tr('当前：FORT 加速 · 点此切模式', 'FORT On · Tap to Switch', this.appLang)))
+              .fontSize(FontSize.BADGE)
+              .fontWeight(FontWeight.Medium)
+              .fontColor('#FFFFFF')
+          }
+          .height(30)
+          .padding({ left: Spacing.MD, right: Spacing.MD })
+          .backgroundColor(this.execMode === 'native_wcm'
+            ? '#CC1F9D55'
+            : (this.execMode === 'no_accel' ? '#CCED6F21' : '#CC0A59F7'))
+          .enabled(!this.switchingExecMode)
+          .onClick(() => {
+            this.floatBallExpanded = false;
+            this.handleToggleNoAccelMode();
+          })
         }
       }
       .padding(Spacing.MD)
@@ -564,6 +598,7 @@ struct EmulatorWindowPage {
       this.dispH = inst.height;
       this.refreshRate = inst.refreshRate;
       this.followOrientation = inst.fullscreenFollowOrientation !== false;
+      this.execMode = normalizeExecutionMode(inst.executionMode);
     } else {
       const preset: ResolutionPresetItem = findPresetByKey('720x1280');
       this.dispW = preset.w;
@@ -690,6 +725,58 @@ struct EmulatorWindowPage {
     }
   }
 
+  private async handleSwitchExecMode(forcedMode?: string): Promise<void> {
+    if (this.switchingExecMode) return;
+    this.switchingExecMode = true;
+    const filesDir: string = this.getFilesDir();
+    const id: string = this.targetId();
+    const inst: DeviceInstance | undefined = instanceManager.getFreshById(filesDir, id);
+    if (!inst) {
+      this.switchingExecMode = false;
+      return;
+    }
+    const curNorm: string = normalizeExecutionMode(inst.executionMode);
+    const hasWcm: boolean = isWcmNativeTestAvailable();
+    let nextMode: string = 'hybrid_jit';
+    if (forcedMode && forcedMode.length > 0) {
+      nextMode = normalizeExecutionMode(forcedMode);
+    } else if (hasWcm) {
+      nextMode = curNorm === 'hybrid_jit' ? 'native_wcm'
+        : (curNorm === 'native_wcm' ? 'no_accel' : 'hybrid_jit');
+    } else {
+      nextMode = curNorm === 'no_accel' ? 'hybrid_jit' : 'no_accel';
+    }
+    try {
+      inst.executionMode = nextMode;
+      instanceManager.updateInstance(filesDir, inst);
+      native.setExecutionMode(nextMode);
+      this.execMode = nextMode;
+      const toastMsg: string = nextMode === 'native_wcm'
+        ? tr('已切换为「原生直通 (WCM 测试)」，正在重启设备...', 'Switched to Native Direct (WCM Test), restarting...', this.appLang)
+        : (nextMode === 'no_accel'
+          ? tr('已切换为「无加速模式（纯解释对比）」，正在重启设备...', 'Switched to No-Accel (Interpreter), restarting...', this.appLang)
+          : tr('已开启「FORT 混合加速」，正在重启设备...', 'Switched to FORT Hybrid Acceleration, restarting...', this.appLang));
+      this.showToast(toastMsg);
+      const tempDir: string = this.sandboxTempDir.length > 0
+        ? this.sandboxTempDir : '/data/storage/el2/base/haps/entry/temp';
+      this.rawStatus = 'Booting';
+      this.frames = 0;
+      this.wmAgentReady = false;
+      await daemonClient.stopInstance(id);
+      await daemonClient.startForInstance(inst, tempDir, this.svboxPath, this.androidDir, 'full');
+      native.daemonSetDisplayVisible(id, 0, true);
+    } catch (e) {
+      hilog.warn(0x0000, TAG, 'handleSwitchExecMode err: %{public}s', String(e));
+      this.showToast(tr('切换模式失败，请手动重启设备', 'Mode switch failed, please restart manually', this.appLang));
+    } finally {
+      this.switchingExecMode = false;
+    }
+  }
+
+  private async handleToggleNoAccelMode(): Promise<void> {
+    await this.handleSwitchExecMode();
+  }
+
   private closeWindowKeepDaemon(): void {
     try {
       native.daemonSetDisplayVisible(this.targetId(), 0, false);
@@ -700,6 +787,14 @@ struct EmulatorWindowPage {
   }
 
   private async handlePopOutCurrentApp(): Promise<void> {
+    if (!supportsFreeformAppWindow()) {
+      this.showToast(tr(
+        '手机模式当前仅支持传统模拟器独立窗口，自由窗口将在后续版本开放',
+        'Phone Mode currently supports Traditional Emulator standalone window only; Freeform window is coming soon',
+        this.appLang
+      ));
+      return;
+    }
     if (!this.wmAgentReady) {
       this.showToast(tr('等待 Android 14 窗口服务就绪', 'Waiting for Android 14 window service', this.appLang));
       return;
@@ -797,11 +892,13 @@ struct EmulatorWindowPage {
           this.muted = !this.muted;
           native.daemonSetMuted(this.targetId(), this.muted);
         })
-      MenuItem({ content: tr('收回管理器多开墙（不断线）', 'Dock to Multi-Wall (Keep Running)', this.appLang) })
-        .onClick(() => { this.dockToMultiOpenWall(); })
+      if (supportsMultiOpenWall()) {
+        MenuItem({ content: tr('收回管理器多开墙（不断线）', 'Dock to Multi-Wall (Keep Running)', this.appLang) })
+          .onClick(() => { this.dockToMultiOpenWall(); })
+      }
       MenuItem({ content: tr('关闭窗口并保持后台运行', 'Close Window & Keep Running', this.appLang) })
         .onClick(() => { this.closeWindowKeepDaemon(); })
-      if (!this.showPopOutInBar() && !this.emuEmbedded) {
+      if (supportsFreeformAppWindow() && !this.showPopOutInBar() && !this.emuEmbedded) {
         MenuItem({ content: tr('拆出前台应用到独立窗口', 'Pop Out Foreground App', this.appLang) })
           .enabled(this.wmAgentReady)
           .onClick(() => { this.handlePopOutCurrentApp(); })
@@ -827,6 +924,28 @@ struct EmulatorWindowPage {
       MenuItem({ content: tr('性能基准测试...', 'Performance Benchmark...', this.appLang) })
         .enabled(this.wmAgentReady)
         .onClick(() => { this.showBenchmarkSheet = true; })
+      if (isPhoneStandaloneOnlyMode()) {
+        if (isWcmNativeTestAvailable()) {
+          MenuItem({
+            content: this.execMode === 'native_wcm'
+              ? tr('切回 FORT 混合加速（重启生效）', 'Switch back to FORT Hybrid (Restart)', this.appLang)
+              : tr('切换原生直通（WCM 测试 · 重启生效）', 'Switch to Native Direct WCM Test (Restart)', this.appLang)
+          })
+            .enabled(!this.switchingExecMode)
+            .onClick(() => {
+              this.handleSwitchExecMode(this.execMode === 'native_wcm' ? 'hybrid_jit' : 'native_wcm');
+            })
+        }
+        MenuItem({
+          content: this.execMode === 'no_accel'
+            ? tr('开启 FORT 混合加速（重启生效）', 'Enable FORT Acceleration (Restart)', this.appLang)
+            : tr('切换无加速模式（纯解释对比 · 重启生效）', 'Switch to No-Accel Compare Mode (Restart)', this.appLang)
+        })
+          .enabled(!this.switchingExecMode)
+          .onClick(() => {
+            this.handleSwitchExecMode(this.execMode === 'no_accel' ? 'hybrid_jit' : 'no_accel');
+          })
+      }
       MenuItem({ content: tr('导入文件到设备...', 'Import Files to Device...', this.appLang) })
         .onClick(() => { this.handleImportFiles(); })
       MenuItem({ content: tr('导入相册图片/视频...', 'Import Photos / Videos...', this.appLang) })
@@ -1165,6 +1284,27 @@ struct EmulatorWindowPage {
               .maxLines(1)
               .flexShrink(0)
           }
+
+          if (isPhoneStandaloneOnlyMode()) {
+            Text(this.execMode === 'native_wcm'
+              ? tr('原生 WCM', 'Native WCM', this.appLang)
+              : (this.execMode === 'no_accel'
+                ? tr('无加速', 'No-Accel', this.appLang)
+                : (this.execMode === 'hybrid_jit' ? tr('FORT 加速', 'FORT', this.appLang) : tr('坚盾安全', 'Shield', this.appLang))))
+              .fontSize(FontSize.BADGE)
+              .fontWeight(FontWeight.Medium)
+              .fontColor((this.execMode === 'no_accel' || this.execMode === 'native_wcm') ? '#FFFFFF' : $r('sys.color.font_on_primary'))
+              .padding({ left: Spacing.SM, right: Spacing.SM, top: 2, bottom: 2 })
+              .borderRadius(Radius.BADGE)
+              .backgroundColor(this.execMode === 'native_wcm'
+                ? '#1F9D55'
+                : (this.execMode === 'no_accel'
+                  ? '#ED6F21'
+                  : (this.execMode === 'hybrid_jit' ? $r('sys.color.brand') : '#66758A')))
+              .maxLines(1)
+              .flexShrink(0)
+              .onClick(() => { this.handleToggleNoAccelMode(); })
+          }
         }
         .layoutWeight(1)
         .clip(true)
@@ -1196,7 +1336,7 @@ struct EmulatorWindowPage {
           this.topIconBtn($r('sys.symbol.screen_rotation'), this.isRotated90(), () => {
             this.handleToggleRotation();
           })
-          if (this.showPopOutInBar() && !this.emuEmbedded) {
+          if (supportsFreeformAppWindow() && this.showPopOutInBar() && !this.emuEmbedded) {
             this.topIconBtn($r('sys.symbol.arrow_up_right'), false, () => { this.handlePopOutCurrentApp(); })
           }
 

@@ -19,9 +19,12 @@ constexpr uint64_t kTrampRetSentinel = 0x0000003F50000008ULL;
 
 constexpr uint32_t kTrampFlagContinuation = 0x80000000u;
 
-constexpr uint32_t kTrampMetaFlagNoL3   = 1u << 0;
-constexpr uint32_t kTrampMetaFlagNoL2b  = 1u << 1;
-constexpr uint32_t kTrampMetaFlagHasAot = 1u << 2;
+constexpr uint32_t kTrampMetaFlagNoL3       = 1u << 0;
+constexpr uint32_t kTrampMetaFlagNoL2b      = 1u << 1;
+constexpr uint32_t kTrampMetaFlagHasAot     = 1u << 2;
+constexpr uint32_t kTrampMetaFlagPureLeaf   = 1u << 3;
+constexpr uint32_t kTrampMetaFlagPureLeafCS = 1u << 4; // PureLeaf touching only caller-saved x0..x17/XZR (no BridgeStack!)
+constexpr uint32_t kTrampMetaFlagArtFastJni = 1u << 5; // Verified Android 14 static-primitive art_jni_trampoline stub
 
 struct TrampMeta {
     uint64_t guest_pc;      // Target unsigned ARM64 function / continuation address
@@ -30,14 +33,15 @@ struct TrampMeta {
     uint64_t cached_hi;
     uint32_t call_count;    // Function-level hotness counter
     uint32_t eh_size;       // Exact function byte size from PT_GNU_EH_FRAME | kTrampFlagContinuation
-    uint32_t cached_epoch;  // Valid when == g_tramp_cache_epoch (!= 0)
+    uint32_t cached_epoch;  // Valid when == svbox_hr_tramp_cache_epoch (!= 0)
     uint32_t cached_flags;  // kTrampMetaFlag* bitmask
 };
 
-extern uint32_t g_tramp_cache_epoch;
+extern "C" uint32_t svbox_hr_tramp_cache_epoch;
+#define g_tramp_cache_epoch ::svbox_hr::svbox_hr_tramp_cache_epoch
 inline void bumpTrampCacheEpoch() {
-    uint32_t nxt = __atomic_fetch_add(&g_tramp_cache_epoch, 1u, __ATOMIC_RELEASE) + 1u;
-    if (nxt == 0u) __atomic_fetch_add(&g_tramp_cache_epoch, 1u, __ATOMIC_RELEASE);
+    uint32_t nxt = __atomic_fetch_add(&svbox_hr_tramp_cache_epoch, 1u, __ATOMIC_RELEASE) + 1u;
+    if (nxt == 0u) __atomic_fetch_add(&svbox_hr_tramp_cache_epoch, 1u, __ATOMIC_RELEASE);
 }
 
 struct ThreadBridgeStack {

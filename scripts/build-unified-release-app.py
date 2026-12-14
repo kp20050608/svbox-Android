@@ -96,9 +96,16 @@ def load_signing_material(bundle_name: str):
     with open(cfg_path, "r", encoding="utf-8") as f:
         cfg = json.load(f)
     profile_file, profile_json = find_matching_release_profile(bundle_name)
+    cert_file = os.path.join(SIGNING_DIR, cfg["certFile"])
+    if not os.path.exists(cert_file):
+        for alt in ("发布证书.cer", "release.cer"):
+            cand = os.path.join(SIGNING_DIR, alt)
+            if os.path.exists(cand):
+                cert_file = cand
+                break
     return {
         "storeFile": os.path.join(SIGNING_DIR, cfg["storeFile"]),
-        "certFile": os.path.join(SIGNING_DIR, cfg["certFile"]),
+        "certFile": cert_file,
         "profileFile": profile_file,
         "profileJson": profile_json,
         "keyAlias": cfg["keyAlias"],
@@ -227,6 +234,7 @@ def audit_all(
     expected_bundle: str,
     expected_ver_name: str,
     expected_ver_code: int,
+    with_fort: bool = False,
 ):
     print("\n==> Running Comprehensive Multi-Device Release Audit...")
 
@@ -247,7 +255,7 @@ def audit_all(
         assert "ohos.permission.kernel.ALLOW_EXECUTABLE_FORT_MEMORY" not in perms
         print(f"    [PASS] entry-default.hap: deviceTypes={mod['deviceTypes']} minAPI={app['minAPIVersion']}(23) perms={len(perms)} HNP=0 size={os.path.getsize(default_hap):,}B")
 
-    # 2. entry-phone.hap (ZERO sensitive ACLs!)
+    # 2. entry-phone.hap (0-WCM; optional FORT ACL when with_fort=True)
     with zipfile.ZipFile(phone_hap, "r") as zf:
         names = zf.namelist()
         if any("hnp" in n.lower() for n in names):
@@ -260,7 +268,12 @@ def audit_all(
         assert int(app["minAPIVersion"]) % 1000 == 23, f"expected minAPI=23, got {app['minAPIVersion']}"
         assert mod["deviceTypes"] == ["phone"], mod["deviceTypes"]
         perms = [p["name"] for p in mod.get("requestPermissions", [])]
-        leaked = sorted(set(perms) & PHONE_FORBIDDEN_PERMS)
+        forbidden = set(PHONE_FORBIDDEN_PERMS)
+        if with_fort:
+            forbidden.discard("ohos.permission.kernel.ALLOW_EXECUTABLE_FORT_MEMORY")
+            if "ohos.permission.kernel.ALLOW_EXECUTABLE_FORT_MEMORY" not in perms:
+                raise RuntimeError("entry-phone.hap missing requested FORT ACL")
+        leaked = sorted(set(perms) & forbidden)
         if leaked:
             raise RuntimeError(f"Sensitive ACLs leaked into entry-phone.hap: {leaked}")
         exts = [e.get("type") for e in mod.get("extensionAbilities", [])]
@@ -270,7 +283,8 @@ def audit_all(
         for marker in (b"tier1s_signed_hsp", b"Phone HAP build target", b"svbox-touchscreen"):
             if marker not in so:
                 raise RuntimeError(f"entry-phone libentry.so missing {marker!r}")
-        print(f"    [PASS] entry-phone.hap  : deviceTypes={mod['deviceTypes']} minAPI={app['minAPIVersion']}(23) perms={perms} ZERO_SENSITIVE_ACL=YES HNP=0 size={os.path.getsize(phone_hap):,}B")
+        acl_tag = "FORT=YES(0-WCM)" if with_fort else "ZERO_SENSITIVE_ACL=YES"
+        print(f"    [PASS] entry-phone.hap  : deviceTypes={mod['deviceTypes']} minAPI={app['minAPIVersion']}(23) perms={perms} {acl_tag} HNP=0 size={os.path.getsize(phone_hap):,}B")
 
     # 3. android14_core-phone.hsp
     with zipfile.ZipFile(phone_hsp, "r") as zf:
@@ -325,10 +339,12 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--skip-stage", action="store_true", help="Skip staging guest bundle & HSP ELFs")
     ap.add_argument("--skip-build", action="store_true", help="Reuse already-built unsigned HAP/HSPs")
+    ap.add_argument("--skip-hsp", action="store_true", help="Skip rebuilding android14_core HSP when already built")
+    ap.add_argument("--with-fort", action="store_true", help="Declare ALLOW_EXECUTABLE_FORT_MEMORY on entry@phone")
     args = ap.parse_args()
 
     bundle_name, ver_name, ver_code = read_app_meta()
-    env = make_build_env()
+    env = make_build_env({"SVBOX_PHONE_ADD_FORT": "1"} if args.with_fort else None)
 
     if not args.skip_stage:
         print("==> Staging guest bundle assets & signed HSP ELFs...")
@@ -336,11 +352,13 @@ def main():
         subprocess.run([sys.executable, os.path.join(REPO, "scripts", "stage-signed-hsp.py")], cwd=REPO, env=env, check=True)
 
     if not args.skip_build:
-        for stale in (
+        stale_dirs = [
             os.path.join(HAP_DIR, "entry", "build", "default", "outputs"),
             os.path.join(HAP_DIR, "entry", "build", "phone", "outputs"),
-            os.path.join(HAP_DIR, "android14_core", "build", "phone", "outputs"),
-        ):
+        ]
+        if not args.skip_hsp:
+            stale_dirs.append(os.path.join(HAP_DIR, "android14_core", "build", "phone", "outputs"))
+        for stale in stale_dirs:
             if os.path.exists(stale):
                 shutil.rmtree(stale)
 
@@ -350,17 +368,19 @@ def main():
             cwd=HAP_DIR, env=env, check=True,
         )
 
-        print("==> [2/3] Building entry@phone (Phone 0-ACL Release HAP)...")
+        phone_desc = "Phone +FORT (0-WCM) Release HAP" if args.with_fort else "Phone 0-ACL Release HAP"
+        print(f"==> [2/3] Building entry@phone ({phone_desc})...")
         subprocess.run(
             ["hvigorw", "assembleHap", "--mode", "module", "-p", "module=entry@phone", "-p", "product=phone", "-p", "buildMode=release", "--no-daemon"],
             cwd=HAP_DIR, env=env, check=True,
         )
 
-        print("==> [3/3] Building android14_core@phone (Phone Signed-ELF Release HSP)...")
-        subprocess.run(
-            ["hvigorw", "assembleHsp", "--mode", "module", "-p", "module=android14_core@phone", "-p", "product=phone", "-p", "buildMode=release", "--no-daemon"],
-            cwd=HAP_DIR, env=env, check=True,
-        )
+        if not args.skip_hsp:
+            print("==> [3/3] Building android14_core@phone (Phone Signed-ELF Release HSP)...")
+            subprocess.run(
+                ["hvigorw", "assembleHsp", "--mode", "module", "-p", "module=android14_core@phone", "-p", "product=phone", "-p", "buildMode=release", "--no-daemon"],
+                cwd=HAP_DIR, env=env, check=True,
+            )
 
     default_hap = os.path.join(HAP_DIR, "entry", "build", "default", "outputs", "default", "entry-default-unsigned.hap")
     phone_hap = os.path.join(HAP_DIR, "entry", "build", "phone", "outputs", "phone", "entry-phone-unsigned.hap")
@@ -370,8 +390,10 @@ def main():
         if not os.path.isfile(p):
             raise FileNotFoundError(f"Missing built package: {p}")
 
-    os.makedirs(OUT_DIR, exist_ok=True)
-    unsigned_app = os.path.join(OUT_DIR, f"svbox-Android-unified-{ver_name}-{ver_code}-release-unsigned.app")
+    ver_out_dir = os.path.join(OUT_DIR, f"v{ver_name}")
+    os.makedirs(ver_out_dir, exist_ok=True)
+    fort_tag = "-fort" if args.with_fort else ""
+    unsigned_app = os.path.join(ver_out_dir, f"svbox-Android-unified{fort_tag}-{ver_name}-{ver_code}-release-unsigned.app")
 
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="svbox_pack_") as td:
         # Copy with exact target names so ohos_packing_tool preserves entry names matching pack.info
@@ -407,13 +429,17 @@ def main():
             sys.stderr.write(res.stdout + "\n" + res.stderr + "\n")
             raise RuntimeError("ohos_packing_tool --mode app failed")
 
-    audit_all(default_hap, phone_hap, phone_hsp, unsigned_app, bundle_name, ver_name, ver_code)
+    audit_all(default_hap, phone_hap, phone_hsp, unsigned_app, bundle_name, ver_name, ver_code, with_fort=args.with_fort)
 
     mat = load_signing_material(bundle_name)
-    signed_default_hap = os.path.join(OUT_DIR, f"svbox-Android-pc-tablet-{ver_name}-{ver_code}-release-signed.hap")
-    signed_phone_hap = os.path.join(OUT_DIR, f"svbox-Android-phone-{ver_name}-{ver_code}-release-signed.hap")
-    signed_phone_hsp = os.path.join(OUT_DIR, f"svbox-Android-android14-core-{ver_name}-{ver_code}-release-signed.hsp")
-    signed_app = os.path.join(OUT_DIR, f"svbox-Android-unified-{ver_name}-{ver_code}-release-signed.app")
+    signed_default_hap = os.path.join(ver_out_dir, f"svbox-Android-pc-tablet-{ver_name}-{ver_code}-release-signed.hap")
+    signed_phone_hap = os.path.join(ver_out_dir, f"svbox-Android-phone{fort_tag}-{ver_name}-{ver_code}-release-signed.hap")
+    signed_phone_hsp = os.path.join(ver_out_dir, f"svbox-Android-android14-core-{ver_name}-{ver_code}-release-signed.hsp")
+    signed_app = os.path.join(ver_out_dir, f"svbox-Android-unified{fort_tag}-{ver_name}-{ver_code}-release-signed.app")
+
+    # Also copy unsigned phone HAP for cloud-test/debug re-signing convenience
+    unsigned_phone_hap_out = os.path.join(ver_out_dir, f"svbox-Android-phone{fort_tag}-{ver_name}-{ver_code}-release-unsigned.hap")
+    shutil.copy2(phone_hap, unsigned_phone_hap_out)
 
     sign_package(mat, default_hap, signed_default_hap, is_hap_or_hsp=True, compat_ver=23)
     verify_package(signed_default_hap)
@@ -426,6 +452,8 @@ def main():
 
     sign_package(mat, unsigned_app, signed_app, is_hap_or_hsp=False, compat_ver=23)
     verify_package(signed_app)
+    if os.path.isfile(unsigned_app):
+        os.remove(unsigned_app)
 
     print("\n=== UNIFIED MULTI-DEVICE RELEASE 0.2.0 READY ===")
     for label, path in [

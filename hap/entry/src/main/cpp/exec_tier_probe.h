@@ -26,14 +26,16 @@ struct SignedHspPaths {
 
 struct TierInfo {
     ExecutionTier tier = ExecutionTier::kTier1Native;
-    std::string id;                       // "tier1_native" | "tier1s_signed_hsp" | "hybrid_jit"
+    std::string id;                       // "tier1_native" | "tier1s_signed_hsp" | "hybrid_jit" | "no_accel"
     std::string label;                    // Human-readable badge label
     std::string detail;                   // Probe diagnostic detail
-    std::string requestedMode = "native"; // Canonical Two-Mode: "native" | "hybrid_jit"
+    std::string requestedMode = "native"; // "native" | "hybrid_jit" | "no_accel" | "native_wcm"
     bool wasmCacheEnabled = true;
     bool tier1HwAvailable = false;
+    bool wcmAvailable = false;
     bool fortAvailable = false;
     bool hybridJitActive = false;
+    bool hybridInterpreterOnly = false;
     bool shieldLocked = false;
     bool phoneTargetBuild = false;
 };

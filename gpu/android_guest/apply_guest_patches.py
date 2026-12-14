@@ -2102,6 +2102,27 @@ QemuPipeStream::QemuPipeStream(QEMU_PIPE_HANDLE sock, size_t bufSize) :
             } else if (extFormatAndroidPtr->externalFormat) {""",
         replace_all=True,
     )
+    # Expose standard Vulkan 1.1/1.2 extensions that both goldfish-opengl-r and host gfxstream
+    # marshal natively (intersected with host-supported extensions at runtime). Required by
+    # Unity 2022+ URP / compute shaders (#pragma require native16bit -> VK_KHR_16bit_storage).
+    patch_file(
+        "system/vulkan_enc/ResourceTracker.cpp",
+        """            "VK_KHR_sampler_ycbcr_conversion",
+            "VK_KHR_shader_float16_int8",""",
+        """            "VK_KHR_sampler_ycbcr_conversion",
+            "VK_KHR_shader_float16_int8",
+            "VK_KHR_16bit_storage",
+            "VK_KHR_8bit_storage",
+            "VK_KHR_storage_buffer_storage_class",
+            "VK_KHR_multiview",
+            "VK_KHR_driver_properties",
+            "VK_KHR_sampler_mirror_clamp_to_edge",
+            "VK_KHR_shader_float_controls",
+            "VK_KHR_spirv_1_4",
+            "VK_EXT_scalar_block_layout",
+            "VK_EXT_descriptor_indexing",
+            "VK_EXT_4444_formats",""",
+    )
     patch_file(
         "system/vulkan_enc/AndroidHardwareBuffer.cpp",
         """        ahbFormatProps->suggestedYcbcrModel =

@@ -49,6 +49,16 @@ public final class BenchNative {
 
     public static native long nativeJniPing(long x);
 
+    public static native int nativePrepareAnimBuf(int w, int h);
+    public static native int nativeComputePlasma(int w, int h, int load, int timeMs, int tx1000, int ty1000);
+    public static native int nativeComputeJulia(int w, int h, int load, int timeMs, int tx1000, int ty1000);
+    public static native int nativeComputeGalaxy(int w, int h, int load, int timeMs, int tx1000, int ty1000);
+    public static native int nativeCopyAnimBuf(int[] pixels, int count);
+
+    public static native int nativeRenderAnimFrame(
+            int[] pixels, int w, int h, int scene, int loadLevel,
+            float timeSec, float touchX, float touchY, float[] statsOut);
+
     public static AndroidExtras runAndroidExtras(Context ctx, ProgressCallback cb) {
         AndroidExtras ex = new AndroidExtras();
 

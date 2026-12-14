@@ -24,6 +24,7 @@ struct HybridJitConfig {
     std::string wasmCacheDir;       // e.g. <dataBase>/cache/hybrid_wcache
     std::string aotSnapshotDir;     // e.g. <dataBase>/cache/aot_decrypted_snapshots (Timing B)
     std::string androidDataDir;     // e.g. <dataBase>/data (host view of Android /data/app)
+    std::string gmsLayerDir;        // e.g. <filesDir>/gms_layer14 or microg_layer14 (GMS/Play AOT)
     std::string signedManifestPath; // e.g. <runBase>/signed_ro_file_map.tsv (skip L1/L2-A libs)
     std::string execDenyLogPath;    // e.g. <logDir>/exec_deny.log
     bool inProcess = false;         // true for standalone unit tests; false = isolated fork() worker
@@ -59,7 +60,12 @@ struct HybridJitStats {
     uint64_t aotSnapshotsSaved = 0;
     bool aotPrecompileActive = false;
     uint32_t aotProgressPct = 0;
+    uint32_t aotOverallPct = 0;
     uint32_t aotQueuePending = 0;
+    uint32_t aotBatchTotal = 0;
+    uint32_t aotBatchDone = 0;
+    uint32_t aotCurrentChunkDone = 0;
+    uint32_t aotCurrentChunkTotal = 0;
     std::string aotCurrentTask;
     uint64_t deniedCount = 0;
     std::string lastDeniedLib;
@@ -98,7 +104,13 @@ struct HybridJitSharedStats {
     std::atomic<uint64_t> aotSnapshotsSaved{0};
     std::atomic<uint32_t> aotPrecompileActive{0};
     std::atomic<uint32_t> aotProgressPct{0};
+    std::atomic<uint32_t> aotOverallPct{0};
     std::atomic<uint32_t> aotQueuePending{0};
+    std::atomic<uint32_t> aotBatchTotal{0};
+    std::atomic<uint32_t> aotBatchDone{0};
+    std::atomic<uint32_t> aotCurrentChunkDone{0};
+    std::atomic<uint32_t> aotCurrentChunkTotal{0};
+    std::atomic<uint32_t> aotCancelFlag{0};
     char aotCurrentTask[128]{};
     char detail[256]{};
 };

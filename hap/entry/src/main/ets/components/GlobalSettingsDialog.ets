@@ -16,7 +16,9 @@ import {
   getHostCapability,
   getMaxConcurrentSlots,
   isFoldableExpanded,
-  isSystemFreeformWindow
+  isSystemFreeformWindow,
+  supportsFreeformAppWindow,
+  supportsMultiOpenWall
 } from '../common/DeviceProfile';
 import { getAppLang, initAppLang, normalizeLangPref, tr } from '../common/I18n';
 import {
@@ -568,15 +570,19 @@ export struct GlobalSettingsSheet {
           .border({ width: 0.6, color: $r('sys.color.comp_divider') })
           .alignItems(HorizontalAlign.Start)
 
-          // 1. Global Single Fusion Mode Binding Card
+          // 1. Global Single Fusion Mode Binding Card (PC & Tablet only; Phone Mode is Traditional Emulator Standalone Window)
           Column({ space: Spacing.SM }) {
             Row({ space: Spacing.SM }) {
-              Text(tr('融合模式绑定设备', 'Fusion Mode Device', this.appLang))
+              Text(supportsFreeformAppWindow(this.hostCap)
+                ? tr('融合模式绑定设备', 'Fusion Mode Device', this.appLang)
+                : tr('窗口运行模式', 'Window Mode', this.appLang))
                 .fontSize(FontSize.BODY_MD)
                 .fontWeight(FontWeight.Medium)
                 .fontColor($r('sys.color.font_secondary'))
                 .layoutWeight(1)
-              Text(tr('全局限 1 台', 'Max 1 Device', this.appLang))
+              Text(supportsFreeformAppWindow(this.hostCap)
+                ? tr('全局限 1 台', 'Max 1 Device', this.appLang)
+                : tr('仅独立窗口', 'Standalone Only', this.appLang))
                 .fontSize(FontSize.BADGE)
                 .fontWeight(FontWeight.Medium)
                 .fontColor($r('sys.color.font_emphasize'))
@@ -586,9 +592,19 @@ export struct GlobalSettingsSheet {
             }
             .width('100%')
 
+            if (!supportsFreeformAppWindow(this.hostCap)) {
+              Text(tr(
+                '当前手机模式仅支持「传统模拟器（独立窗口）」运行完整安卓桌面，自由窗口与融合多窗模式将在后续版本开放。',
+                'Phone Mode currently runs in Traditional Emulator (Standalone Window) mode only. Freeform and App Fusion windows will open in a future release.',
+                this.appLang
+              ))
+                .fontSize(FontSize.MICRO)
+                .fontColor($r('sys.color.font_tertiary'))
+                .lineHeight(17)
+            } else {
             Text(tr(
-              '融合模式允许将安卓应用作为独立原生窗口与系统融合运行，支持分屏与任务切换。其余设备将自动以传统模式运行；当前绑定的设备关机后可随时切换。',
-              'Fusion Mode runs Android apps as standalone native windows with split-screen and task switching. Other devices run in Classic Mode; stop the active Fusion device to reassign.',
+              '融合模式允许将安卓应用作为独立原生窗口与系统融合运行，支持分屏与任务切换。其余设备将自动以传统模拟器模式运行；当前绑定的设备关机后可随时切换。',
+              'Fusion Mode runs Android apps as standalone native windows with split-screen and task switching. Other devices run in Classic Emulator mode; stop the active Fusion device to reassign.',
               this.appLang
             ))
               .fontSize(FontSize.MICRO)
@@ -700,7 +716,9 @@ export struct GlobalSettingsSheet {
             }
             .width('100%')
             .alignItems(VerticalAlign.Center)
+            }
 
+            if (supportsMultiOpenWall(this.hostCap)) {
             Divider().strokeWidth(0.5).color($r('sys.color.comp_divider'))
 
             Column({ space: Spacing.XS }) {
@@ -741,6 +759,7 @@ export struct GlobalSettingsSheet {
             }
             .width('100%')
             .alignItems(HorizontalAlign.Start)
+            }
           }
           .width('100%')
           .padding(this.isCompact() ? Spacing.MD : Spacing.LG)

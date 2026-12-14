@@ -20,6 +20,7 @@ constexpr long kNrGetdents64      = 61;
 constexpr long kNrOpenat          = 56;
 constexpr long kNrClose           = 57;
 constexpr long kNrRead            = 63;
+constexpr long kNrWrite           = 64;
 constexpr long kNrPread64         = 67;
 constexpr long kNrFcntl           = 25;
 constexpr long kNrSetTidAddress   = 96;
@@ -271,6 +272,112 @@ bool IsSpecialKernelVma(const char* line, uint64_t lo, uint64_t hi, uint64_t vds
            StrEq(bracket, "[vectors]") ||
            StrEq(bracket, "[kshare]") ||
            StrEq(bracket, "[shmm]");
+}
+
+bool IsProtectedDeviceVma(const char* line) {
+    // Check if the path token starts with "/dev/" (e.g. /dev/hvgr0 GPU aperture)
+    const char* p = line;
+    for (int col = 0; col < 5; ++col) {
+        while (*p && *p != ' ') ++p;
+        while (*p == ' ') ++p;
+    }
+    return p[0] == '/' && p[1] == 'd' && p[2] == 'e' && p[3] == 'v' && p[4] == '/';
+}
+
+bool FindAnyOverlap(uint64_t winLo, uint64_t winHi,
+                    char* conflictOut, size_t conflictCap) {
+    long fd = RawSyscall(kNrOpenat, AT_FDCWD,
+                         reinterpret_cast<long>("/proc/self/maps"),
+                         O_RDONLY | O_CLOEXEC, 0);
+    if (fd < 0) return false;
+    char buf[4096];
+    char line[512];
+    size_t lineLen = 0;
+    bool hit = false;
+
+    auto checkLine = [&]() {
+        if (hit || lineLen == 0) return;
+        line[lineLen] = '\0';
+        const char* p = line;
+        uint64_t lo = 0, hi = 0;
+        if (!ParseHex(&p, &lo) || *p != '-') return;
+        ++p;
+        if (!ParseHex(&p, &hi) || hi <= lo) return;
+        if (!RangesOverlap(lo, hi, winLo, winHi)) return;
+        hit = true;
+        if (conflictOut && conflictCap > 0) {
+            size_t n = lineLen < (conflictCap - 1) ? lineLen : (conflictCap - 1);
+            MemCpy(conflictOut, line, n);
+            conflictOut[n] = '\0';
+        }
+    };
+
+    while (!hit) {
+        long n = RawSyscall(kNrRead, fd, reinterpret_cast<long>(buf), sizeof(buf));
+        if (n == -EINTR) continue;
+        if (n <= 0) break;
+        for (long i = 0; i < n; ++i) {
+            if (buf[i] == '\n') {
+                checkLine();
+                lineLen = 0;
+                if (hit) break;
+            } else if (lineLen + 1 < sizeof(line)) {
+                line[lineLen++] = buf[i];
+            }
+        }
+    }
+    if (!hit && lineLen > 0) checkLine();
+    RawSyscall(kNrClose, fd);
+    return hit;
+}
+
+bool FindProtectedOverlap(uint64_t winLo, uint64_t winHi, uint64_t vdsoAddr,
+                          char* conflictOut, size_t conflictCap) {
+    long fd = RawSyscall(kNrOpenat, AT_FDCWD,
+                         reinterpret_cast<long>("/proc/self/maps"),
+                         O_RDONLY | O_CLOEXEC, 0);
+    if (fd < 0) return false;
+    char buf[4096];
+    char line[512];
+    size_t lineLen = 0;
+    bool hit = false;
+
+    auto checkLine = [&]() {
+        if (hit || lineLen == 0) return;
+        line[lineLen] = '\0';
+        const char* p = line;
+        uint64_t lo = 0, hi = 0;
+        if (!ParseHex(&p, &lo) || *p != '-') return;
+        ++p;
+        if (!ParseHex(&p, &hi) || hi <= lo) return;
+        if (!RangesOverlap(lo, hi, winLo, winHi)) return;
+        if (IsSpecialKernelVma(line, lo, hi, vdsoAddr) || IsProtectedDeviceVma(line)) {
+            hit = true;
+            if (conflictOut && conflictCap > 0) {
+                size_t n = lineLen < (conflictCap - 1) ? lineLen : (conflictCap - 1);
+                MemCpy(conflictOut, line, n);
+                conflictOut[n] = '\0';
+            }
+        }
+    };
+
+    while (!hit) {
+        long n = RawSyscall(kNrRead, fd, reinterpret_cast<long>(buf), sizeof(buf));
+        if (n == -EINTR) continue;
+        if (n <= 0) break;
+        for (long i = 0; i < n; ++i) {
+            if (buf[i] == '\n') {
+                checkLine();
+                lineLen = 0;
+                if (hit) break;
+            } else if (lineLen + 1 < sizeof(line)) {
+                line[lineLen++] = buf[i];
+            }
+        }
+    }
+    if (!hit && lineLen > 0) checkLine();
+    RawSyscall(kNrClose, fd);
+    return hit;
 }
 
 size_t CollectUnmaps(TrampUnmap* out, size_t cap,
@@ -1083,6 +1190,22 @@ extern "C" int UserspaceExecStaticElf(const char* elfPath,
     if (hasMmArg && !RangesOverlap(mmArgLo, mmArgHi, minPg, maxPg)) {
         keeps[keepCount++] = {mmArgLo, mmArgHi};
     }
+    {
+        char overlapLine[256];
+        overlapLine[0] = '\0';
+        if (FindProtectedOverlap(minPg, maxPg, vdsoAddr, overlapLine, sizeof(overlapLine))) {
+            static constexpr const char kPfx[] = "uexec: fixed ELF VA overlaps protected VMA: ";
+            RawSyscall(kNrWrite, 2, reinterpret_cast<long>(kPfx), sizeof(kPfx) - 1);
+            RawSyscall(kNrWrite, 2, reinterpret_cast<long>(overlapLine),
+                       static_cast<long>(StrLen(overlapLine)));
+            RawSyscall(kNrWrite, 2, reinterpret_cast<long>("\n"), 1);
+            RawSyscall(kNrMunmap, static_cast<long>(trampBase), static_cast<long>(trampMapLen));
+            RawSyscall(kNrMunmap, static_cast<long>(stackBase), static_cast<long>(kNewStackSize));
+            RawSyscall(kNrClose, elfFd);
+            errno = EADDRINUSE;
+            return -1;
+        }
+    }
     size_t unmapCount = CollectUnmaps(planUnmaps, kMaxUnmaps, keeps, keepCount, vdsoAddr);
 
     uint64_t randVal = 0;
@@ -1113,4 +1236,163 @@ extern "C" int UserspaceExecStaticElf(const char* elfPath,
 
     // Unreachable
     __builtin_unreachable();
+}
+
+namespace {
+constexpr uint64_t kSvboxVaWinBase[2] = { 0x3f00000000ULL, 0x3f80000000ULL };
+constexpr size_t   kSvboxVaWinLen[2]  = { 16u * 1024u * 1024u, 32u * 1024u * 1024u };
+constexpr int      kMapFixedNoreplace = 0x100000;
+volatile int       g_svboxVaWinReserved[2] = { 0, 0 };
+volatile long      g_svboxVaWinLastMr[2] = { 0, 0 };
+
+void AppendStr(char* out, size_t cap, size_t* pos, const char* s) {
+    if (!out || !s || cap == 0) return;
+    while (*s && *pos + 1 < cap) {
+        out[(*pos)++] = *s++;
+    }
+    out[*pos] = '\0';
+}
+
+void AppendHex64(char* out, size_t cap, size_t* pos, uint64_t v) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    char tmp[20];
+    int n = 0;
+    do {
+        tmp[n++] = kHex[v & 0xf];
+        v >>= 4;
+    } while (v && n < 16);
+    AppendStr(out, cap, pos, "0x");
+    while (n > 0 && *pos + 1 < cap) {
+        out[(*pos)++] = tmp[--n];
+    }
+    if (*pos < cap) out[*pos] = '\0';
+}
+
+bool StrContains(const char* hay, const char* needle) {
+    if (!hay || !needle || !needle[0]) return false;
+    for (const char* p = hay; *p; ++p) {
+        const char* a = p;
+        const char* b = needle;
+        while (*a && *b && *a == *b) { ++a; ++b; }
+        if (!*b) return true;
+    }
+    return false;
+}
+} // namespace
+
+extern "C" int ReserveSvboxExecVaWindows(char* conflictOut, size_t conflictCap) {
+    if (conflictOut && conflictCap > 0) conflictOut[0] = '\0';
+
+    HostScalarAuxv hostAuxv[16];
+    size_t hostAuxvCount = ReadHostScalarAuxv(hostAuxv, 16);
+    uint64_t vdsoAddr = 0;
+    for (size_t i = 0; i < hostAuxvCount; ++i) {
+        if (hostAuxv[i].type == 33 /* AT_SYSINFO_EHDR */) {
+            vdsoAddr = hostAuxv[i].val;
+            break;
+        }
+    }
+
+    int rc = 0;
+    for (int w = 0; w < 2; ++w) {
+        if (__atomic_load_n(&g_svboxVaWinReserved[w], __ATOMIC_ACQUIRE)) continue;
+        uint64_t base = kSvboxVaWinBase[w];
+        size_t len = kSvboxVaWinLen[w];
+        long mr = RawSyscall(kNrMmap, static_cast<long>(base), static_cast<long>(len),
+                             PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | kMapFixedNoreplace,
+                             -1, 0);
+        g_svboxVaWinLastMr[w] = mr;
+        if (static_cast<uint64_t>(mr) == base) {
+            __atomic_store_n(&g_svboxVaWinReserved[w], 1, __ATOMIC_RELEASE);
+            continue;
+        }
+        // Clean up if kernel ignored MAP_FIXED_NOREPLACE and returned a different VA
+        if (!(mr < 0 && mr > -4096)) {
+            RawSyscall(kNrMunmap, mr, static_cast<long>(len));
+        }
+        // Window 0 (0x3f_0000_0000, libsvbox_loader.so fixed ET_EXEC base) MUST be
+        // reserved cleanly; any pre-existing overlap (including anonymous/GPU VMAs)
+        // triggers an immediate fresh NativeChildProcess respawn.
+        if (w == 0) {
+            if (!FindAnyOverlap(base, base + len, conflictOut, conflictCap) &&
+                conflictOut && conflictCap > 0 && !conflictOut[0]) {
+                size_t p = 0;
+                AppendStr(conflictOut, conflictCap, &p, "w0_mmap_fail=");
+                AppendHex64(conflictOut, conflictCap, &p, static_cast<uint64_t>(mr));
+            }
+            rc = -1;
+        } else if (FindProtectedOverlap(base, base + len, vdsoAddr, conflictOut, conflictCap) ||
+                   !FindAnyOverlap(base, base + len, nullptr, 0)) {
+            if (conflictOut && conflictCap > 0 && !conflictOut[0]) {
+                size_t p = 0;
+                AppendStr(conflictOut, conflictCap, &p, "w1_mmap_fail=");
+                AppendHex64(conflictOut, conflictCap, &p, static_cast<uint64_t>(mr));
+            }
+            rc = -1;
+        }
+    }
+    return rc;
+}
+
+extern "C" void FormatSvboxVaMapsDiag(char* out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    size_t pos = 0;
+    AppendStr(out, cap, &pos, "w0=");
+    AppendStr(out, cap, &pos, __atomic_load_n(&g_svboxVaWinReserved[0], __ATOMIC_ACQUIRE) ? "1" : "0");
+    AppendStr(out, cap, &pos, "(");
+    AppendHex64(out, cap, &pos, static_cast<uint64_t>(g_svboxVaWinLastMr[0]));
+    AppendStr(out, cap, &pos, ") w1=");
+    AppendStr(out, cap, &pos, __atomic_load_n(&g_svboxVaWinReserved[1], __ATOMIC_ACQUIRE) ? "1" : "0");
+    AppendStr(out, cap, &pos, "(");
+    AppendHex64(out, cap, &pos, static_cast<uint64_t>(g_svboxVaWinLastMr[1]));
+    AppendStr(out, cap, &pos, ") maps=[");
+
+    long fd = RawSyscall(kNrOpenat, AT_FDCWD,
+                         reinterpret_cast<long>("/proc/self/maps"),
+                         O_RDONLY | O_CLOEXEC, 0);
+    if (fd >= 0) {
+        char buf[4096];
+        char line[512];
+        size_t lineLen = 0;
+        int hits = 0;
+        auto inspect = [&]() {
+            if (lineLen == 0) return;
+            line[lineLen] = '\0';
+            const char* p = line;
+            uint64_t lo = 0, hi = 0;
+            if (!ParseHex(&p, &lo) || *p != '-') return;
+            ++p;
+            if (!ParseHex(&p, &hi) || hi <= lo) return;
+            bool in3f = RangesOverlap(lo, hi, 0x3f00000000ULL, 0x3f02000000ULL) ||
+                        RangesOverlap(lo, hi, 0x3f80000000ULL, 0x3f82000000ULL);
+            bool bigOrDevGpu = ((hi - lo) >= 0x40000000ULL) || StrContains(line, "/dev/hvgr");
+            if ((in3f || bigOrDevGpu) && hits < 10 && pos + 8 < cap) {
+                if (hits > 0) AppendStr(out, cap, &pos, " | ");
+                AppendStr(out, cap, &pos, line);
+                ++hits;
+            }
+        };
+        for (;;) {
+            long n = RawSyscall(kNrRead, fd, reinterpret_cast<long>(buf), sizeof(buf));
+            if (n == -EINTR) continue;
+            if (n <= 0) break;
+            for (long i = 0; i < n; ++i) {
+                if (buf[i] == '\n') {
+                    inspect();
+                    lineLen = 0;
+                } else if (lineLen + 1 < sizeof(line)) {
+                    line[lineLen++] = buf[i];
+                }
+            }
+        }
+        if (lineLen > 0) inspect();
+        RawSyscall(kNrClose, fd);
+    }
+    AppendStr(out, cap, &pos, "]");
+}
+
+__attribute__((constructor(101)))
+static void SvboxEarlyReserveVaCtor() {
+    (void)ReserveSvboxExecVaWindows(nullptr, 0);
 }

@@ -4,16 +4,17 @@
 
 namespace svbox_hr {
 
-constexpr uint32_t kIrPoolPages = 16384u; // 64 MiB of ARM64 code, demand-paged (~268 MiB virtual)
-constexpr uint32_t kIrHtSets    = 4096u;  // 4-way set associative = 16384 entries
-constexpr uint32_t kIrHtWays    = 4u;
+constexpr uint32_t kIrPoolPages = 65536u; // 256 MiB of ARM64 code, demand-paged (~1 GiB virtual)
+constexpr uint32_t kIrHtSets    = 16384u; // 8-way set associative = 131072 fast lock-free slots
+constexpr uint32_t kIrHtWays    = 8u;
 
 static HrLock g_ir_lock{};
 static volatile uint32_t g_ir_epoch = 1u;
 static IrPage* g_ir_pool = nullptr;
+static uint32_t g_ir_pool_cap = 0u;
 static uint32_t g_ir_pool_used = 0u;
 static IrPage* g_ir_ht[kIrHtSets][kIrHtWays];
-static uint8_t g_ir_ht_rr[kIrHtSets];
+static IrPage* g_ir_overflow[kIrHtSets];
 
 static inline uint8_t decSrcReg(uint32_t r, bool spOn31 = false) {
     return (r == 31u) ? (spOn31 ? 31u : 32u) : static_cast<uint8_t>(r);
@@ -34,15 +35,25 @@ void invalidateIrPages(uintptr_t lo, uintptr_t hi) {
             for (uint32_t w = 0; w < kIrHtWays; ++w) {
                 __atomic_store_n(&g_ir_ht[s][w], static_cast<IrPage*>(nullptr), __ATOMIC_RELEASE);
             }
+            __atomic_store_n(&g_ir_overflow[s], static_cast<IrPage*>(nullptr), __ATOMIC_RELEASE);
         }
     } else {
         for (uint64_t p = pLo; p < pHi; p += 4096ULL) {
-            uint32_t s = static_cast<uint32_t>((p >> 12) ^ (p >> 24)) & (kIrHtSets - 1u);
+            uint32_t s = static_cast<uint32_t>((p >> 12) ^ (p >> 26)) & (kIrHtSets - 1u);
             for (uint32_t w = 0; w < kIrHtWays; ++w) {
                 IrPage* cur = g_ir_ht[s][w];
                 if (cur && cur->pageVa == p) {
                     __atomic_store_n(&g_ir_ht[s][w], static_cast<IrPage*>(nullptr), __ATOMIC_RELEASE);
                 }
+            }
+            // Clear overflow bucket if any matching page resides in it (rare; safe to drop chain)
+            IrPage* ov = g_ir_overflow[s];
+            while (ov) {
+                if (ov->pageVa == p) {
+                    __atomic_store_n(&g_ir_overflow[s], static_cast<IrPage*>(nullptr), __ATOMIC_RELEASE);
+                    break;
+                }
+                ov = ov->overflowNext;
             }
         }
     }
@@ -65,7 +76,7 @@ static inline void setIr(IrInsn& out, IrOp op, uint8_t rd = 33, uint8_t rn = 32,
     out.imm = imm;
 }
 
-static void decodeOneToIr(uint32_t raw, uint64_t pc, IrInsn& out) {
+void decodeOneToIr(uint32_t raw, uint64_t pc, IrInsn& out) {
     switch ((raw >> 25) & 0xFu) {
     case 10u:
     case 11u: {
@@ -853,10 +864,15 @@ static void fuseLayerASuperblocks(IrInsn* insns, uint32_t maxInsns) {
 
 __attribute__((noinline)) IrPage* getOrDecodeIrPage(uint64_t pc, uint64_t rangeHi) {
     uint64_t pageVa = pc & ~4095ULL;
-    uint32_t s = static_cast<uint32_t>((pageVa >> 12) ^ (pageVa >> 24)) & (kIrHtSets - 1u);
+    uint32_t s = static_cast<uint32_t>((pageVa >> 12) ^ (pageVa >> 26)) & (kIrHtSets - 1u);
     for (uint32_t w = 0; w < kIrHtWays; ++w) {
         IrPage* cached = __atomic_load_n(&g_ir_ht[s][w], __ATOMIC_ACQUIRE);
         if (cached && cached->pageVa == pageVa) return cached;
+    }
+    IrPage* ov = __atomic_load_n(&g_ir_overflow[s], __ATOMIC_ACQUIRE);
+    while (ov) {
+        if (ov->pageVa == pageVa) return ov;
+        ov = ov->overflowNext;
     }
 
     lock_acquire(&g_ir_lock);
@@ -869,22 +885,34 @@ __attribute__((noinline)) IrPage* getOrDecodeIrPage(uint64_t pc, uint64_t rangeH
         }
         if (!cached && freeWay < 0) freeWay = static_cast<int>(w);
     }
-    if (!g_ir_pool && g_api && g_api->raw_syscall) {
-        size_t totalBytes = static_cast<size_t>(kIrPoolPages) * sizeof(IrPage);
-        long mem = g_api->raw_syscall(__NR_mmap, 0, static_cast<long>(totalBytes),
-                                      3 /* PROT_READ|PROT_WRITE */,
-                                      0x22 /* MAP_PRIVATE|MAP_ANONYMOUS */, -1, 0);
-        if (mem > 0 && static_cast<unsigned long>(mem) < static_cast<unsigned long>(-4095)) {
-            g_ir_pool = reinterpret_cast<IrPage*>(mem);
+    for (IrPage* cur = g_ir_overflow[s]; cur != nullptr; cur = cur->overflowNext) {
+        if (cur->pageVa == pageVa) {
+            lock_release(&g_ir_lock);
+            return cur;
         }
     }
-    if (!g_ir_pool || g_ir_pool_used >= kIrPoolPages) {
+    if (!g_ir_pool && g_api && g_api->raw_syscall) {
+        static constexpr uint32_t kTryCaps[] = { kIrPoolPages, 32768u, 16384u };
+        for (uint32_t tryCap : kTryCaps) {
+            size_t totalBytes = static_cast<size_t>(tryCap) * sizeof(IrPage);
+            long mem = g_api->raw_syscall(__NR_mmap, 0, static_cast<long>(totalBytes),
+                                          3 /* PROT_READ|PROT_WRITE */,
+                                          0x22 /* MAP_PRIVATE|MAP_ANONYMOUS */, -1, 0);
+            if (mem > 0 && static_cast<unsigned long>(mem) < static_cast<unsigned long>(-4095)) {
+                g_ir_pool = reinterpret_cast<IrPage*>(mem);
+                g_ir_pool_cap = tryCap;
+                break;
+            }
+        }
+    }
+    if (!g_ir_pool || g_ir_pool_used >= g_ir_pool_cap) {
         lock_release(&g_ir_lock);
         return nullptr;
     }
     IrPage* page = &g_ir_pool[g_ir_pool_used++];
     page->pageVa = pageVa;
     page->epoch = g_ir_epoch;
+    page->overflowNext = nullptr;
 
     uint32_t maxInsns = 1024u;
     if (rangeHi > pageVa && rangeHi < pageVa + 4096ULL) {
@@ -901,9 +929,29 @@ __attribute__((noinline)) IrPage* getOrDecodeIrPage(uint64_t pc, uint64_t rangeH
     fuseLayerASuperblocks(page->insns, maxInsns);
     // Independent superblock_pack (libsvbox_superblocks.so): Whole-Loop Kernels + [[clang::musttail]] Block Engine
     superblockPackOptimizePage(page->insns, maxInsns, pageVa, pageVa, pageVa + (static_cast<uint64_t>(maxInsns) << 2));
-    uint32_t targetWay = (freeWay >= 0) ? static_cast<uint32_t>(freeWay)
-                                        : (g_ir_ht_rr[s]++ & (kIrHtWays - 1u));
-    __atomic_store_n(&g_ir_ht[s][targetWay], page, __ATOMIC_RELEASE);
+    // Scheme B-Inner: tag verified static-primitive Android 14 ART JNI stubs (sub sp, sp, #imm)
+    // so speed-compiled .odex loops hit the same PureLeaf fast-path as signed libart.so callers!
+    const uintptr_t effRangeHi = (rangeHi > pageVa)
+        ? static_cast<uintptr_t>(rangeHi)
+        : static_cast<uintptr_t>(pageVa + (static_cast<uint64_t>(maxInsns) << 2));
+    for (uint32_t i = 0; i < maxInsns; ++i) {
+        if ((code[i] & 0xFFC003FFu) == 0xD10003FFu) {
+            uint64_t stubPc = pageVa + (static_cast<uint64_t>(i) << 2);
+            if (isStaticPrimitiveArtJniStub(stubPc, static_cast<uintptr_t>(pageVa), effRangeHi)) {
+                uint32_t imm12 = (code[i] >> 10) & 0xFFFu;
+                uint32_t shift = (code[i] >> 22) & 1u;
+                setIr(page->insns[i], IR_ART_FAST_JNI, 31, 31, 0, 0,
+                      static_cast<int64_t>(shift ? (imm12 << 12) : imm12));
+            }
+        }
+    }
+    if (freeWay >= 0) {
+        __atomic_store_n(&g_ir_ht[s][static_cast<uint32_t>(freeWay)], page, __ATOMIC_RELEASE);
+    } else {
+        // Zero-leak overflow chain: never evict an active IrPage or re-decode its superblocks!
+        page->overflowNext = g_ir_overflow[s];
+        __atomic_store_n(&g_ir_overflow[s], page, __ATOMIC_RELEASE);
+    }
     lock_release(&g_ir_lock);
     return page;
 }

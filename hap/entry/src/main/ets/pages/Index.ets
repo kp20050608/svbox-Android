@@ -46,12 +46,15 @@ import {
   isFoldableExpanded,
   isMobileDevice,
   isPcDevice,
+  isPhoneStandaloneOnlyMode,
   isSystemFreeformWindow,
   isTabletDevice,
   MemoryBudgetCheckResult,
   RunningMemSummary,
   supportsConcurrentRunning,
+  supportsFreeformAppWindow,
   supportsMultiInstance,
+  supportsMultiOpenWall,
   useIntegratedWorkbench
 } from '../common/DeviceProfile';
 import { getAppLang, localizeRuntimeStatus, tr } from '../common/I18n';
@@ -73,6 +76,7 @@ import { GlobalSettingsSheet } from '../components/GlobalSettingsDialog';
 import { RunningInstanceBrief, SharedAppPoolDialog } from '../components/SharedAppPoolDialog';
 import { FirmwareManagerSheet } from '../components/FirmwareManagerDialog';
 import { BenchmarkSheet } from '../components/BenchmarkDialog';
+import { AotPrecompileSheet } from '../components/AotPrecompileDialog';
 import { MultiOpenWallView } from '../components/MultiOpenWallView';
 import { checkPhoneRuntimeInstalled, fetchPhoneRuntimeModule, PhoneRuntimeDownloadProgress } from '../common/PhoneRuntimeHelper';
 import { imageManager } from '../common/ImageManager';
@@ -157,6 +161,7 @@ struct Index {
   @State private showDeviceSettingsSheet: boolean = false;
   @State private showGmsRegisterSheet: boolean = false;
   @State private showBenchmarkSheet: boolean = false;
+  @State private showAotPrecompileSheet: boolean = false;
   @State private showBackupSheet: boolean = false;
   @State private showGlobalSettingsSheet: boolean = false;
   @State private editingInstance: DeviceInstance | undefined = undefined;
@@ -198,6 +203,10 @@ struct Index {
   @State private aotPrecompileActive: boolean = false;
   @State private aotProgressPct: number = 0;
   @State private aotCurrentTask: string = '';
+  @State private aotBatchDone: number = 0;
+  @State private aotBatchTotal: number = 0;
+  @State private aotAutoCompilePkg: string = '';
+  @State private aotAutoCompileLabel: string = '';
 
   // Lightweight Rename Dialog Controller
   private renameDialogCtrl: CustomDialogController | null = null;
@@ -239,6 +248,39 @@ struct Index {
   private getSandboxFilesDir(): string {
     const dir: string | undefined = AppStorage.get<string>('sandboxFilesDir');
     return dir && dir.length > 0 ? dir : '/data/storage/el2/base/haps/entry/files';
+  }
+
+  private openAotPrecompileSheet(inst?: DeviceInstance, autoPkg: string = '', autoLabel: string = ''): void {
+    this.editingInstance = inst ?? this.getInstanceById(this.activeInstanceId) ?? this.instances[0];
+    this.aotAutoCompilePkg = autoPkg;
+    this.aotAutoCompileLabel = autoLabel;
+    this.showAotPrecompileSheet = true;
+  }
+
+  private readDaemonAotStatusJson(instId: string): string {
+    const path: string = `${this.getSandboxTempDir()}/svbox-inst-${instId}/ipc/aot_status.json`;
+    try {
+      if (!fileIo.accessSync(path)) return '';
+      const st: fileIo.Stat = fileIo.statSync(path);
+      const sz: number = Math.min(st.size, 32768);
+      if (sz <= 0) return '';
+      const f: fileIo.File = fileIo.openSync(path, fileIo.OpenMode.READ_ONLY);
+      try {
+        const buf: ArrayBuffer = new ArrayBuffer(sz);
+        const n: number = fileIo.readSync(f.fd, buf);
+        if (n <= 0) return '';
+        const bytes: Uint8Array = new Uint8Array(buf, 0, n);
+        let s: string = '';
+        for (let i: number = 0; i < bytes.length; i++) {
+          s += String.fromCharCode(bytes[i]);
+        }
+        return s;
+      } finally {
+        fileIo.closeSync(f);
+      }
+    } catch (_e) {
+      return '';
+    }
   }
 
   private reloadInstances(animated: boolean = false): void {
@@ -699,13 +741,13 @@ struct Index {
       }
       const reqUi: string | undefined = AppStorage.get<string>('requestedUiMode');
       if (reqUi === 'emulator' || reqUi === 'multiwindow') {
-        primary.runMode = reqUi;
+        primary.runMode = (reqUi === 'multiwindow' && supportsFreeformAppWindow(this.hostCap)) ? 'multiwindow' : 'emulator';
         AppStorage.setOrCreate<string>('requestedUiMode', '');
         dirty = true;
       }
       const reqHost: string | undefined = AppStorage.get<string>('requestedDisplayHost');
       if (reqHost === 'embedded' || reqHost === 'standalone') {
-        primary.displayHost = reqHost;
+        primary.displayHost = (reqHost === 'embedded' && supportsMultiOpenWall(this.hostCap)) ? 'embedded' : 'standalone';
         AppStorage.setOrCreate<string>('requestedDisplayHost', '');
         dirty = true;
       }
@@ -723,13 +765,19 @@ struct Index {
         dirty = true;
       }
       const reqExecMode: string | undefined = AppStorage.get<string>('requestedExecutionMode');
-      if (reqExecMode === 'native' || reqExecMode === 'hybrid_jit' ||
+      if (reqExecMode === 'native' || reqExecMode === 'native_wcm' || reqExecMode === 'wcm' ||
+          reqExecMode === 'hybrid_jit' ||
+          reqExecMode === 'no_accel' || reqExecMode === 'interpreter' || reqExecMode === 'no_jit' ||
           reqExecMode === 'auto' || reqExecMode === 'tier1_native' ||
           reqExecMode === 'tier1s_signed_hsp' ||
           reqExecMode === 'tier2_wasm_jit' || reqExecMode === 'tier2_wasm_nocache' ||
           reqExecMode === 'tier3_zero_jit') {
-        primary.executionMode = (reqExecMode === 'hybrid_jit' || reqExecMode === 'tier2_wasm_jit' || reqExecMode === 'tier2_wasm_nocache')
-          ? 'hybrid_jit' : 'native';
+        primary.executionMode = (reqExecMode === 'native_wcm' || reqExecMode === 'wcm')
+          ? 'native_wcm'
+          : ((reqExecMode === 'no_accel' || reqExecMode === 'interpreter' || reqExecMode === 'no_jit')
+            ? 'no_accel'
+            : ((reqExecMode === 'hybrid_jit' || reqExecMode === 'tier2_wasm_jit' || reqExecMode === 'tier2_wasm_nocache')
+              ? 'hybrid_jit' : 'native'));
         AppStorage.setOrCreate<string>('requestedExecutionMode', '');
         dirty = true;
       }
@@ -834,12 +882,12 @@ struct Index {
         if (target) {
           const reqUi2: string | undefined = AppStorage.get<string>('requestedUiMode');
           if (reqUi2 === 'emulator' || reqUi2 === 'multiwindow') {
-            target.runMode = reqUi2;
+            target.runMode = (reqUi2 === 'multiwindow' && supportsFreeformAppWindow(this.hostCap)) ? 'multiwindow' : 'emulator';
             AppStorage.setOrCreate<string>('requestedUiMode', '');
           }
           const reqHost2: string | undefined = AppStorage.get<string>('requestedDisplayHost');
           if (reqHost2 === 'embedded' || reqHost2 === 'standalone') {
-            target.displayHost = reqHost2;
+            target.displayHost = (reqHost2 === 'embedded' && supportsMultiOpenWall(this.hostCap)) ? 'embedded' : 'standalone';
             AppStorage.setOrCreate<string>('requestedDisplayHost', '');
           }
           const reqGpu: string | undefined = AppStorage.get<string>('gpuMode');
@@ -867,13 +915,19 @@ struct Index {
             AppStorage.setOrCreate<string>('requestedSyscallMode', '');
           }
           const reqExecMode: string | undefined = AppStorage.get<string>('requestedExecutionMode');
-          if (reqExecMode === 'native' || reqExecMode === 'hybrid_jit' ||
+          if (reqExecMode === 'native' || reqExecMode === 'native_wcm' || reqExecMode === 'wcm' ||
+              reqExecMode === 'hybrid_jit' ||
+              reqExecMode === 'no_accel' || reqExecMode === 'interpreter' || reqExecMode === 'no_jit' ||
               reqExecMode === 'auto' || reqExecMode === 'tier1_native' ||
               reqExecMode === 'tier1s_signed_hsp' ||
               reqExecMode === 'tier2_wasm_jit' || reqExecMode === 'tier2_wasm_nocache' ||
               reqExecMode === 'tier3_zero_jit') {
-            target.executionMode = (reqExecMode === 'hybrid_jit' || reqExecMode === 'tier2_wasm_jit' || reqExecMode === 'tier2_wasm_nocache')
-              ? 'hybrid_jit' : 'native';
+            target.executionMode = (reqExecMode === 'native_wcm' || reqExecMode === 'wcm')
+              ? 'native_wcm'
+              : ((reqExecMode === 'no_accel' || reqExecMode === 'interpreter' || reqExecMode === 'no_jit')
+                ? 'no_accel'
+                : ((reqExecMode === 'hybrid_jit' || reqExecMode === 'tier2_wasm_jit' || reqExecMode === 'tier2_wasm_nocache')
+                  ? 'hybrid_jit' : 'native'));
             AppStorage.setOrCreate<string>('requestedExecutionMode', '');
           }
           const reqDiskGb: number | undefined = AppStorage.get<number>('requestedDiskLimitGb');
@@ -984,12 +1038,32 @@ struct Index {
       if (st.running) {
         this.statusText = localizeRuntimeStatus(st.status, st.running, st.wmAgentReady, st.paused, this.appLang);
         try {
+          const targetAotId: string = st.instanceId.length > 0 ? st.instanceId : this.activeInstanceId;
+          const daemonAotRaw: string = this.readDaemonAotStatusJson(targetAotId);
+          if (daemonAotRaw.length > 2 && daemonAotRaw.trim().startsWith('{')) {
+            const ao = JSON.parse(daemonAotRaw) as Record<string, Object>;
+            this.aotPrecompileActive = ao['active'] === true || (typeof ao['queuePending'] === 'number' && (ao['queuePending'] as number) > 0);
+            const ov: number = typeof ao['overallPct'] === 'number' ? (ao['overallPct'] as number) : 0;
+            const pr: number = typeof ao['progressPct'] === 'number' ? (ao['progressPct'] as number) : 0;
+            this.aotProgressPct = ov > 0 ? ov : pr;
+            this.aotBatchDone = typeof ao['batchDone'] === 'number' ? (ao['batchDone'] as number) : 0;
+            this.aotBatchTotal = typeof ao['batchTotal'] === 'number' ? (ao['batchTotal'] as number) : 0;
+            const ct: string = typeof ao['currentTask'] === 'string' ? (ao['currentTask'] as string) : '';
+            const colon: number = ct.indexOf(':');
+            this.aotCurrentTask = (colon >= 0 && colon + 1 < ct.length) ? ct.substring(colon + 1) : ct;
+          } else {
+            this.aotPrecompileActive = false;
+          }
           const hjRaw: string = native.getHybridJitStats();
           if (hjRaw && hjRaw.length > 2) {
             const hj = JSON.parse(hjRaw) as Record<string, Object>;
-            this.aotPrecompileActive = hj['aotPrecompileActive'] === true;
-            this.aotProgressPct = typeof hj['aotProgressPct'] === 'number' ? (hj['aotProgressPct'] as number) : 0;
-            this.aotCurrentTask = typeof hj['aotCurrentTask'] === 'string' ? (hj['aotCurrentTask'] as string) : '';
+            if (!this.aotPrecompileActive && hj['aotPrecompileActive'] === true) {
+              this.aotPrecompileActive = true;
+              this.aotProgressPct = typeof hj['aotOverallPct'] === 'number'
+                ? (hj['aotOverallPct'] as number)
+                : (typeof hj['aotProgressPct'] === 'number' ? (hj['aotProgressPct'] as number) : 0);
+              this.aotCurrentTask = typeof hj['aotCurrentTask'] === 'string' ? (hj['aotCurrentTask'] as string) : '';
+            }
             const cnt: number = typeof hj['deniedCount'] === 'number' ? (hj['deniedCount'] as number) : 0;
             const lastLib: string = typeof hj['lastDeniedLib'] === 'string' ? (hj['lastDeniedLib'] as string) : '';
             const curInst: DeviceInstance | undefined = this.instances.find((i: DeviceInstance) => i.id === this.activeInstanceId);
@@ -1223,8 +1297,15 @@ struct Index {
       if (res === 'OK') {
         this.showToast(tr('离线 APK 安装成功，正在后台预编译加速缓存...', 'APK installed, precompiling AOT cache in background...', this.appLang));
         try {
-          native.sendAotControlCommand('compile-all');
+          const trigPath: string = `${this.getSandboxTempDir()}/svbox-inst-${targetId}/ipc/aot_trigger.cmd`;
+          const tf: fileIo.File = fileIo.openSync(trigPath, fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC | fileIo.OpenMode.WRITE_ONLY);
+          try {
+            fileIo.writeSync(tf.fd, 'compile-all\n');
+          } finally {
+            fileIo.closeSync(tf);
+          }
         } catch (_aotErr) {
+          try { native.sendAotControlCommand('compile-all'); } catch (_e2) {}
         }
         await this.refreshApps(true);
       } else {
@@ -1330,6 +1411,51 @@ struct Index {
 
   private async openAndroidAppWindow(pkg: string, comp: string, label: string, moveTaskId: number): Promise<void> {
     try {
+      // Phone Mode is restricted to Traditional Emulator Standalone Window (Freeform / Fusion windows will open later).
+      if (!supportsFreeformAppWindow(this.hostCap)) {
+        const targetInst: DeviceInstance | undefined =
+          this.getInstanceById(this.activeInstanceId) ?? this.getInstanceById('inst_0') ?? this.instances[0];
+        if (!targetInst) return;
+        const appName: string = label.length > 0 ? label : pkg;
+        if (!daemonClient.isRunning(targetInst.id)) {
+          if (!this.isInstanceFirmwareReady(targetInst)) {
+            this.openFirmwareSheet(targetInst.baseImageId, targetInst.name);
+            return;
+          }
+          if (!this.checkBudgetBeforeStart(targetInst)) {
+            return;
+          }
+          this.activeInstanceId = targetInst.id;
+          AppStorage.setOrCreate<number>('refreshRate', targetInst.refreshRate);
+          instanceManager.markLastRun(this.getSandboxFilesDir(), targetInst.id);
+          this.showToast(tr(
+            `正在模拟器独立窗口中启动「${appName}」...`,
+            `Opening "${appName}" in emulator window...`,
+            this.appLang
+          ));
+          await daemonClient.startForInstance(
+            targetInst,
+            this.getSandboxTempDir(),
+            this.svboxPath,
+            this.androidDir,
+            'full'
+          );
+          this.refreshRunningInstances();
+        }
+        await this.openEmulatorWindow(targetInst);
+        // Wait briefly for wmAgentReady then launch app directly on Display 0 inside the standalone emulator window
+        for (let step: number = 0; step < 80; step++) {
+          if (!daemonClient.isRunning(targetInst.id)) return;
+          if (daemonClient.getStatus(targetInst.id, false).wmAgentReady) {
+            const compArg: string = comp.length > 0 ? ` ${comp}` : '';
+            native.daemonWmRpcAsync(targetInst.id, `LAUNCH_APP 0 ${pkg}${compArg}`).catch(() => {});
+            break;
+          }
+          await this.sleepMs(250);
+        }
+        return;
+      }
+
       // Fusion Mode ('融合模式'): if cold-starting, boot the Fusion daemon FIRST while staying
       // on the Apps page, then open the native-like AppWindowAbility once ready (no streaming wait screen!).
       const fusionId: string = this.globalSettings.fusionDeviceId;
@@ -1435,11 +1561,15 @@ struct Index {
   }
 
   private openDeviceViewport(inst: DeviceInstance): void {
+    if (!supportsFreeformAppWindow(this.hostCap)) {
+      this.openEmulatorWindow(inst);
+      return;
+    }
     if (inst.runMode === 'multiwindow') {
       this.switchNavAnimated('apps');
       return;
     }
-    if (daemonClient.isInWall(inst.id) || inst.displayHost === 'embedded') {
+    if ((daemonClient.isInWall(inst.id) || inst.displayHost === 'embedded') && supportsMultiOpenWall(this.hostCap)) {
       daemonClient.addToWall(inst.id);
       this.switchNavAnimated('wall');
       return;
@@ -1609,7 +1739,7 @@ struct Index {
     instanceManager.markLastRun(this.getSandboxFilesDir(), inst.id);
 
     // A. Fusion Mode ('融合模式'): headless background boot, NEVER opens desktop, switches straight to Apps list!
-    if (inst.runMode === 'multiwindow') {
+    if (inst.runMode === 'multiwindow' && supportsFreeformAppWindow(this.hostCap)) {
       if (this.globalSettings.bridgeNotifications !== false) {
         const ctx: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
         notificationBridge.ensurePermission(ctx);
@@ -1641,7 +1771,7 @@ struct Index {
     }
 
     // B. Traditional Mode ('传统模式') — Embedded in Manager Multi-Open Wall (uniform resolution & ratio!)
-    if (inst.displayHost === 'embedded' && supportsConcurrentRunning()) {
+    if (inst.displayHost === 'embedded' && supportsMultiOpenWall(this.hostCap)) {
       this.startIntoMultiOpenWall(inst);
       return;
     }
@@ -2108,6 +2238,13 @@ struct Index {
           : tr('60Hz 省电', '60Hz Power Saving', this.appLang)
       })
         .onClick(() => { this.setAppRefreshRate(app, 60); })
+      MenuItem({
+        content: tr('⚡ 预编译加速此应用', '⚡ Precompile This App (AOT)', this.appLang)
+      })
+        .onClick(() => {
+          const targetInst: DeviceInstance | undefined = this.getInstanceById(this.resolveAppsDaemonId()) ?? this.instances[0];
+          this.openAotPrecompileSheet(targetInst, app.packageName, app.label || app.packageName);
+        })
     }
   }
 
@@ -2311,6 +2448,13 @@ struct Index {
         setTimeout(() => {
           this.showBenchmarkSheet = true;
         }, 220);
+      },
+      onOpenAotPrecompile: () => {
+        const inst: DeviceInstance | undefined = this.editingInstance;
+        this.showDeviceSettingsSheet = false;
+        setTimeout(() => {
+          this.openAotPrecompileSheet(inst);
+        }, 220);
       }
     })
   }
@@ -2321,6 +2465,25 @@ struct Index {
       instance: this.editingInstance ?? this.getInstanceById(this.activeInstanceId) ?? this.instances[0],
       compactLayout: this.bp === 'sm' || this.winWidthVp < 680,
       onClose: (): void => { this.showBenchmarkSheet = false; },
+      onToast: (msg: string): void => { this.showToast(msg); }
+    })
+  }
+
+  @Builder
+  private aotPrecompileSheetBuilder() {
+    AotPrecompileSheet({
+      instance: this.editingInstance ?? this.getInstanceById(this.activeInstanceId) ?? this.instances[0],
+      apps: this.appList,
+      iconsDir: this.iconsDir,
+      filesDir: this.getSandboxFilesDir(),
+      compactLayout: this.bp === 'sm' || this.winWidthVp < 680,
+      autoCompilePkg: this.aotAutoCompilePkg,
+      autoCompileLabel: this.aotAutoCompileLabel,
+      onClose: (): void => {
+        this.showAotPrecompileSheet = false;
+        this.aotAutoCompilePkg = '';
+        this.aotAutoCompileLabel = '';
+      },
       onToast: (msg: string): void => { this.showToast(msg); }
     })
   }
@@ -2540,6 +2703,9 @@ struct Index {
             onOpenBenchmark: () => {
               this.editingInstance = this.getMobileSettingsTargetInstance();
               this.showBenchmarkSheet = true;
+            },
+            onOpenAotPrecompile: () => {
+              this.openAotPrecompileSheet(this.getMobileSettingsTargetInstance());
             }
           })
         }
@@ -2616,6 +2782,10 @@ struct Index {
           this.editingInstance = inst;
           this.showBenchmarkSheet = true;
         })
+      MenuItem({ content: tr('应用预编译加速...', 'App Precompile (AOT)...', this.appLang) })
+        .onClick(() => {
+          this.openAotPrecompileSheet(inst);
+        })
       if (inst.gmsMode === 'full') {
         MenuItem({ content: tr('Google 认证向导（GSF ID）', 'Google Certification (GSF ID)', this.appLang) })
           .onClick(() => {
@@ -2623,7 +2793,7 @@ struct Index {
             this.showGmsRegisterSheet = true;
           })
       }
-      if (inst.runMode === 'multiwindow') {
+      if (inst.runMode === 'multiwindow' && supportsFreeformAppWindow(this.hostCap)) {
         MenuItem({ content: tr('打开应用列表', 'Open Apps', this.appLang) })
           .onClick(() => {
             if (!this.isInstanceRunning(inst)) {
@@ -2640,7 +2810,7 @@ struct Index {
             this.openEmulatorWindow(inst);
           })
       } else {
-        if (supportsConcurrentRunning()) {
+        if (supportsMultiOpenWall(this.hostCap)) {
           MenuItem({ content: tr('加入多开墙（嵌入管理器）', 'Add to Multi-Wall', this.appLang) })
             .onClick(() => { this.startIntoMultiOpenWall(inst); })
         }
@@ -3409,215 +3579,395 @@ struct Index {
     Column({ space: this.bp === 'sm' ? Spacing.MD : Spacing.LG }) {
       // Responsive Action Toolbar (Normal Mode <-> Batch Mode)
       if (!this.batchMode) {
-        Flex({
-          wrap: FlexWrap.Wrap,
-          justifyContent: FlexAlign.SpaceBetween,
-          alignItems: ItemAlign.Center,
-          space: { main: { value: Spacing.SM, unit: LengthUnit.VP }, cross: { value: Spacing.SM, unit: LengthUnit.VP } }
-        }) {
-          Row({ space: Spacing.SM }) {
-            if (supportsMultiInstance()) {
-              Button({ type: ButtonType.Capsule }) {
-                Row({ space: Spacing.XS + 2 }) {
-                  SymbolGlyph($r('sys.symbol.plus'))
-                    .fontSize(IconSize.SM)
-                    .fontColor([$r('sys.color.icon_on_primary')])
-                  Text(this.bp === 'sm' ? tr('新建', 'New', this.appLang) : tr('新建设备', 'New Device', this.appLang))
-                    .fontSize(FontSize.BODY_MD)
-                    .fontWeight(FontWeight.Medium)
-                    .fontColor($r('sys.color.font_on_primary'))
+        if (this.bp === 'sm') {
+          // Mobile / Narrow Phone Toolbar: 2 crisp full-width aligned rows (flush left & right)
+          Column({ space: Spacing.SM }) {
+            Row({ space: Spacing.XS + 2 }) {
+              if (supportsMultiInstance()) {
+                Button({ type: ButtonType.Capsule }) {
+                  Row({ space: 4 }) {
+                    SymbolGlyph($r('sys.symbol.plus'))
+                      .fontSize(IconSize.XS + 2)
+                      .fontColor([$r('sys.color.icon_on_primary')])
+                    Text(tr('新建', 'New', this.appLang))
+                      .fontSize(FontSize.CAPTION)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor($r('sys.color.font_on_primary'))
+                  }
                 }
-              }
-              .height(ControlSize.BTN_MD)
-              .padding({ left: Spacing.MD, right: Spacing.LG })
-              .backgroundColor($r('sys.color.brand'))
-              .hoverEffect(HoverEffect.Highlight)
-              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
-              .onClick(() => {
-                this.openCreateSheet();
-              })
+                .height(ControlSize.BTN_SM)
+                .padding({ left: Spacing.MD, right: Spacing.MD })
+                .backgroundColor($r('sys.color.brand'))
+                .hoverEffect(HoverEffect.Highlight)
+                .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
+                .onClick(() => {
+                  this.openCreateSheet();
+                })
 
+                Blank()
+
+                Button({ type: ButtonType.Capsule }) {
+                  Row({ space: 4 }) {
+                    SymbolGlyph($r('sys.symbol.checkmark_square'))
+                      .fontSize(IconSize.XS + 2)
+                      .fontColor([$r('sys.color.icon_primary')])
+                    Text(tr('批量', 'Batch', this.appLang))
+                      .fontSize(FontSize.CAPTION)
+                      .fontColor($r('sys.color.font_primary'))
+                  }
+                }
+                .height(ControlSize.BTN_SM)
+                .padding({ left: Spacing.SM + 2, right: Spacing.SM + 2 })
+                .backgroundColor($r('sys.color.comp_background_primary'))
+                .border({ width: 0.6, color: $r('sys.color.comp_divider') })
+                .hoverEffect(HoverEffect.Highlight)
+                .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
+                .onClick(() => {
+                  this.setBatchModeAnimated(true);
+                })
+
+                Button({ type: ButtonType.Capsule }) {
+                  Row({ space: 4 }) {
+                    SymbolGlyph($r('sys.symbol.square_grid_2x2'))
+                      .fontSize(IconSize.XS + 2)
+                      .fontColor([$r('sys.color.icon_emphasize')])
+                    Text(tr('共享库', 'Shared', this.appLang))
+                      .fontSize(FontSize.CAPTION)
+                      .fontColor($r('sys.color.font_primary'))
+                  }
+                }
+                .height(ControlSize.BTN_SM)
+                .padding({ left: Spacing.SM + 2, right: Spacing.SM + 2 })
+                .backgroundColor($r('sys.color.comp_background_primary'))
+                .border({ width: 0.6, color: $r('sys.color.comp_divider') })
+                .hoverEffect(HoverEffect.Highlight)
+                .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
+                .onClick(() => {
+                  this.showSharedPoolSheet = true;
+                })
+                .bindSheet($$this.showSharedPoolSheet, this.sharedPoolSheetBuilder(), {
+                  preferType: this.computeSheetType(),
+                  width: this.computeSheetWidth(760),
+                  height: this.computeSheetHeight(620),
+                  blurStyle: BlurStyle.COMPONENT_ULTRA_THICK,
+                  dragBar: false,
+                  showClose: false,
+                  shadow: ShadowStyle.OUTER_DEFAULT_LG
+                })
+
+                Button({ type: ButtonType.Capsule }) {
+                  Row({ space: 4 }) {
+                    SymbolGlyph($r('sys.symbol.cloud_and_arrow_down'))
+                      .fontSize(IconSize.XS + 2)
+                      .fontColor([$r('sys.color.icon_emphasize')])
+                    Text(isPhoneStandaloneOnlyMode(this.hostCap)
+                      ? tr('GMS', 'GMS', this.appLang)
+                      : tr('固件', 'Firmware', this.appLang))
+                      .fontSize(FontSize.CAPTION)
+                      .fontColor($r('sys.color.font_primary'))
+                  }
+                }
+                .height(ControlSize.BTN_SM)
+                .padding({ left: Spacing.SM + 2, right: Spacing.SM + 2 })
+                .backgroundColor($r('sys.color.comp_background_primary'))
+                .border({ width: 0.6, color: $r('sys.color.comp_divider') })
+                .hoverEffect(HoverEffect.Highlight)
+                .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
+                .onClick(() => {
+                  this.openFirmwareSheet('', '');
+                })
+                .bindSheet($$this.showFirmwareSheet, this.firmwareSheetBuilder(), {
+                  preferType: this.computeSheetType(),
+                  width: this.computeSheetWidth(640),
+                  height: this.computeSheetHeight(560),
+                  blurStyle: BlurStyle.COMPONENT_ULTRA_THICK,
+                  dragBar: false,
+                  showClose: false,
+                  shadow: ShadowStyle.OUTER_DEFAULT_LG,
+                  onDisappear: (): void => {
+                    this.fwEpoch += 1;
+                  }
+                })
+              }
+            }
+            .width('100%')
+            .alignItems(VerticalAlign.Center)
+
+            Row({ space: Spacing.SM }) {
               Button({ type: ButtonType.Capsule }) {
-                Row({ space: Spacing.XS + 2 }) {
-                  SymbolGlyph($r('sys.symbol.checkmark_square'))
-                    .fontSize(IconSize.SM)
-                    .fontColor([$r('sys.color.icon_primary')])
-                  Text(this.bp === 'sm' ? tr('批量', 'Batch', this.appLang) : tr('批量操作', 'Batch', this.appLang))
-                    .fontSize(FontSize.BODY_MD)
-                    .fontColor($r('sys.color.font_primary'))
+                Row({ space: 4 }) {
+                  SymbolGlyph($r('sys.symbol.sort'))
+                    .fontSize(IconSize.XS + 2)
+                    .fontColor([$r('sys.color.icon_secondary')])
+                  Text(this.sortBy === 'time'
+                    ? tr('按时间', 'By Time', this.appLang)
+                    : (this.sortBy === 'name'
+                      ? tr('按名称', 'By Name', this.appLang)
+                      : tr('按编号', 'By Index', this.appLang)))
+                    .fontSize(FontSize.MICRO + 1)
+                    .fontColor($r('sys.color.font_secondary'))
+                  SymbolGlyph($r('sys.symbol.chevron_down'))
+                    .fontSize(IconSize.XS)
+                    .fontColor([$r('sys.color.icon_tertiary')])
                 }
               }
-              .height(ControlSize.BTN_MD)
-              .padding({ left: Spacing.MD, right: Spacing.MD })
+              .height(28)
+              .padding({ left: Spacing.SM + 2, right: Spacing.SM + 2 })
               .backgroundColor($r('sys.color.comp_background_primary'))
               .border({ width: 0.6, color: $r('sys.color.comp_divider') })
               .hoverEffect(HoverEffect.Highlight)
-              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
-              .onClick(() => {
-                this.setBatchModeAnimated(true);
-              })
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+              .bindMenu(this.sortMenuBuilder())
 
-              Button({ type: ButtonType.Capsule }) {
-                Row({ space: Spacing.XS + 2 }) {
-                  SymbolGlyph($r('sys.symbol.square_grid_2x2'))
-                    .fontSize(IconSize.SM)
-                    .fontColor([$r('sys.color.icon_emphasize')])
-                  Text(this.bp === 'sm' ? tr('共享库', 'Shared', this.appLang) : tr('共享应用库', 'Shared Apps', this.appLang))
-                    .fontSize(FontSize.BODY_MD)
-                    .fontColor($r('sys.color.font_primary'))
-                }
-              }
-              .height(ControlSize.BTN_MD)
-              .padding({ left: Spacing.MD, right: Spacing.MD })
-              .backgroundColor($r('sys.color.comp_background_primary'))
-              .border({ width: 0.6, color: $r('sys.color.comp_divider') })
-              .hoverEffect(HoverEffect.Highlight)
-              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
-              .onClick(() => {
-                this.showSharedPoolSheet = true;
-              })
-              .bindSheet($$this.showSharedPoolSheet, this.sharedPoolSheetBuilder(), {
-                preferType: this.computeSheetType(),
-                width: this.computeSheetWidth(760),
-                height: this.computeSheetHeight(620),
-                blurStyle: BlurStyle.COMPONENT_ULTRA_THICK,
-                dragBar: false,
-                showClose: false,
-                shadow: ShadowStyle.OUTER_DEFAULT_LG
-              })
-
-              Button({ type: ButtonType.Capsule }) {
-                Row({ space: Spacing.XS + 2 }) {
-                  SymbolGlyph($r('sys.symbol.cloud_and_arrow_down'))
-                    .fontSize(IconSize.SM)
-                    .fontColor([$r('sys.color.icon_emphasize')])
-                  Text(this.bp === 'sm' ? tr('固件', 'Firmware', this.appLang) : tr('系统固件', 'Firmware', this.appLang))
-                    .fontSize(FontSize.BODY_MD)
-                    .fontColor($r('sys.color.font_primary'))
-                }
-              }
-              .height(ControlSize.BTN_MD)
-              .padding({ left: Spacing.MD, right: Spacing.MD })
-              .backgroundColor($r('sys.color.comp_background_primary'))
-              .border({ width: 0.6, color: $r('sys.color.comp_divider') })
-              .hoverEffect(HoverEffect.Highlight)
-              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
-              .onClick(() => {
-                this.openFirmwareSheet('', '');
-              })
-              .bindSheet($$this.showFirmwareSheet, this.firmwareSheetBuilder(), {
-                preferType: this.computeSheetType(),
-                width: this.computeSheetWidth(640),
-                height: this.computeSheetHeight(560),
-                blurStyle: BlurStyle.COMPONENT_ULTRA_THICK,
-                dragBar: false,
-                showClose: false,
-                shadow: ShadowStyle.OUTER_DEFAULT_LG,
-                onDisappear: (): void => {
-                  this.fwEpoch += 1;
-                }
-              })
+              Blank()
 
               if (this.getRunningInstanceCount() > 1) {
                 Button({ type: ButtonType.Capsule }) {
-                  Row({ space: Spacing.XS + 2 }) {
+                  Row({ space: 4 }) {
                     SymbolGlyph($r('sys.symbol.power'))
-                      .fontSize(IconSize.SM)
+                      .fontSize(IconSize.XS + 2)
                       .fontColor([$r('sys.color.warning')])
                     Text(tr(`全部停止 (${this.getRunningInstanceCount()})`, `Stop All (${this.getRunningInstanceCount()})`, this.appLang))
-                      .fontSize(FontSize.BODY_MD)
+                      .fontSize(FontSize.MICRO + 1)
                       .fontColor($r('sys.color.warning'))
                   }
                 }
-                .height(ControlSize.BTN_MD)
-                .padding({ left: Spacing.MD, right: Spacing.MD })
+                .height(28)
+                .padding({ left: Spacing.SM + 2, right: Spacing.SM + 2 })
                 .backgroundColor('#1AE84026')
                 .hoverEffect(HoverEffect.Highlight)
                 .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
                 .onClick(() => {
                   this.stopAllRunningInstances();
                 })
+              } else {
+                Text(tr(
+                  `共 ${this.instances.length} 台 · ${this.getRunningInstanceCount()} 台运行中`,
+                  `${this.instances.length} devices · ${this.getRunningInstanceCount()} running`,
+                  this.appLang
+                ))
+                  .fontSize(FontSize.MICRO + 1)
+                  .fontColor($r('sys.color.font_tertiary'))
               }
+            }
+            .width('100%')
+            .alignItems(VerticalAlign.Center)
+          }
+          .width('100%')
+          .transition(Motion.toolbarSwapTransition())
+        } else {
+          Flex({
+            wrap: FlexWrap.Wrap,
+            justifyContent: FlexAlign.SpaceBetween,
+            alignItems: ItemAlign.Center,
+            space: { main: { value: Spacing.SM, unit: LengthUnit.VP }, cross: { value: Spacing.SM, unit: LengthUnit.VP } }
+          }) {
+            Row({ space: Spacing.SM }) {
+              if (supportsMultiInstance()) {
+                Button({ type: ButtonType.Capsule }) {
+                  Row({ space: Spacing.XS + 2 }) {
+                    SymbolGlyph($r('sys.symbol.plus'))
+                      .fontSize(IconSize.SM)
+                      .fontColor([$r('sys.color.icon_on_primary')])
+                    Text(tr('新建设备', 'New Device', this.appLang))
+                      .fontSize(FontSize.BODY_MD)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor($r('sys.color.font_on_primary'))
+                  }
+                }
+                .height(ControlSize.BTN_MD)
+                .padding({ left: Spacing.MD, right: Spacing.LG })
+                .backgroundColor($r('sys.color.brand'))
+                .hoverEffect(HoverEffect.Highlight)
+                .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
+                .onClick(() => {
+                  this.openCreateSheet();
+                })
+
+                Button({ type: ButtonType.Capsule }) {
+                  Row({ space: Spacing.XS + 2 }) {
+                    SymbolGlyph($r('sys.symbol.checkmark_square'))
+                      .fontSize(IconSize.SM)
+                      .fontColor([$r('sys.color.icon_primary')])
+                    Text(tr('批量操作', 'Batch', this.appLang))
+                      .fontSize(FontSize.BODY_MD)
+                      .fontColor($r('sys.color.font_primary'))
+                  }
+                }
+                .height(ControlSize.BTN_MD)
+                .padding({ left: Spacing.MD, right: Spacing.MD })
+                .backgroundColor($r('sys.color.comp_background_primary'))
+                .border({ width: 0.6, color: $r('sys.color.comp_divider') })
+                .hoverEffect(HoverEffect.Highlight)
+                .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
+                .onClick(() => {
+                  this.setBatchModeAnimated(true);
+                })
+
+                Button({ type: ButtonType.Capsule }) {
+                  Row({ space: Spacing.XS + 2 }) {
+                    SymbolGlyph($r('sys.symbol.square_grid_2x2'))
+                      .fontSize(IconSize.SM)
+                      .fontColor([$r('sys.color.icon_emphasize')])
+                    Text(tr('共享应用库', 'Shared Apps', this.appLang))
+                      .fontSize(FontSize.BODY_MD)
+                      .fontColor($r('sys.color.font_primary'))
+                  }
+                }
+                .height(ControlSize.BTN_MD)
+                .padding({ left: Spacing.MD, right: Spacing.MD })
+                .backgroundColor($r('sys.color.comp_background_primary'))
+                .border({ width: 0.6, color: $r('sys.color.comp_divider') })
+                .hoverEffect(HoverEffect.Highlight)
+                .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
+                .onClick(() => {
+                  this.showSharedPoolSheet = true;
+                })
+                .bindSheet($$this.showSharedPoolSheet, this.sharedPoolSheetBuilder(), {
+                  preferType: this.computeSheetType(),
+                  width: this.computeSheetWidth(760),
+                  height: this.computeSheetHeight(620),
+                  blurStyle: BlurStyle.COMPONENT_ULTRA_THICK,
+                  dragBar: false,
+                  showClose: false,
+                  shadow: ShadowStyle.OUTER_DEFAULT_LG
+                })
+
+                Button({ type: ButtonType.Capsule }) {
+                  Row({ space: Spacing.XS + 2 }) {
+                    SymbolGlyph($r('sys.symbol.cloud_and_arrow_down'))
+                      .fontSize(IconSize.SM)
+                      .fontColor([$r('sys.color.icon_emphasize')])
+                    Text(isPhoneStandaloneOnlyMode(this.hostCap)
+                      ? tr('Google 服务', 'Google Services', this.appLang)
+                      : tr('系统固件', 'Firmware', this.appLang))
+                      .fontSize(FontSize.BODY_MD)
+                      .fontColor($r('sys.color.font_primary'))
+                  }
+                }
+                .height(ControlSize.BTN_MD)
+                .padding({ left: Spacing.MD, right: Spacing.MD })
+                .backgroundColor($r('sys.color.comp_background_primary'))
+                .border({ width: 0.6, color: $r('sys.color.comp_divider') })
+                .hoverEffect(HoverEffect.Highlight)
+                .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
+                .onClick(() => {
+                  this.openFirmwareSheet('', '');
+                })
+                .bindSheet($$this.showFirmwareSheet, this.firmwareSheetBuilder(), {
+                  preferType: this.computeSheetType(),
+                  width: this.computeSheetWidth(640),
+                  height: this.computeSheetHeight(560),
+                  blurStyle: BlurStyle.COMPONENT_ULTRA_THICK,
+                  dragBar: false,
+                  showClose: false,
+                  shadow: ShadowStyle.OUTER_DEFAULT_LG,
+                  onDisappear: (): void => {
+                    this.fwEpoch += 1;
+                  }
+                })
+
+                if (this.getRunningInstanceCount() > 1) {
+                  Button({ type: ButtonType.Capsule }) {
+                    Row({ space: Spacing.XS + 2 }) {
+                      SymbolGlyph($r('sys.symbol.power'))
+                        .fontSize(IconSize.SM)
+                        .fontColor([$r('sys.color.warning')])
+                      Text(tr(`全部停止 (${this.getRunningInstanceCount()})`, `Stop All (${this.getRunningInstanceCount()})`, this.appLang))
+                        .fontSize(FontSize.BODY_MD)
+                        .fontColor($r('sys.color.warning'))
+                    }
+                  }
+                  .height(ControlSize.BTN_MD)
+                  .padding({ left: Spacing.MD, right: Spacing.MD })
+                  .backgroundColor('#1AE84026')
+                  .hoverEffect(HoverEffect.Highlight)
+                  .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
+                  .onClick(() => {
+                    this.stopAllRunningInstances();
+                  })
+                }
+              }
+            }
+
+            Row({ space: Spacing.SM }) {
+              Button({ type: ButtonType.Capsule }) {
+                Row({ space: Spacing.XS + 2 }) {
+                  SymbolGlyph($r('sys.symbol.sort'))
+                    .fontSize(IconSize.SM)
+                    .fontColor([$r('sys.color.icon_secondary')])
+                  Text(this.sortBy === 'time'
+                    ? tr('按时间', 'By Time', this.appLang)
+                    : (this.sortBy === 'name'
+                      ? tr('按名称', 'By Name', this.appLang)
+                      : tr('按编号', 'By Index', this.appLang)))
+                    .fontSize(FontSize.CAPTION)
+                    .fontColor($r('sys.color.font_secondary'))
+                  SymbolGlyph($r('sys.symbol.chevron_down'))
+                    .fontSize(IconSize.XS)
+                    .fontColor([$r('sys.color.icon_tertiary')])
+                }
+              }
+              .height(ControlSize.BTN_MD)
+              .padding({ left: Spacing.MD, right: Spacing.MD })
+              .backgroundColor($r('sys.color.comp_background_primary'))
+              .border({ width: 0.6, color: $r('sys.color.comp_divider') })
+              .hoverEffect(HoverEffect.Highlight)
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+              .bindMenu(this.sortMenuBuilder())
+
+              Stack({ alignContent: Alignment.Start }) {
+                Column()
+                  .width(34)
+                  .height(28)
+                  .borderRadius(14)
+                  .backgroundColor($r('sys.color.comp_emphasize_tertiary'))
+                  .translate({ x: this.viewMode === 'card' ? 0 : 36 })
+                  .animation({ duration: Motion.DUR_SHORT, curve: Motion.SPRING_SNAPPY })
+
+                Row({ space: 2 }) {
+                  Button({ type: ButtonType.Normal }) {
+                    SymbolGlyph($r('sys.symbol.rectangle_grid_1x2'))
+                      .fontSize(IconSize.SM)
+                      .fontColor([
+                        this.viewMode === 'card'
+                          ? $r('sys.color.icon_emphasize')
+                          : $r('sys.color.icon_secondary')
+                      ])
+                  }
+                  .width(34)
+                  .height(28)
+                  .padding(0)
+                  .borderRadius(14)
+                  .backgroundColor(Color.Transparent)
+                  .onClick(() => { this.updateViewMode('card'); })
+
+                  Button({ type: ButtonType.Normal }) {
+                    SymbolGlyph($r('sys.symbol.list_bullet'))
+                      .fontSize(IconSize.SM)
+                      .fontColor([
+                        this.viewMode === 'compact'
+                          ? $r('sys.color.icon_emphasize')
+                          : $r('sys.color.icon_secondary')
+                      ])
+                  }
+                  .width(34)
+                  .height(28)
+                  .padding(0)
+                  .borderRadius(14)
+                  .backgroundColor(Color.Transparent)
+                  .onClick(() => { this.updateViewMode('compact'); })
+                }
+              }
+              .padding(3)
+              .borderRadius(Radius.CAPSULE)
+              .backgroundColor($r('sys.color.comp_background_primary'))
+              .border({ width: 0.6, color: $r('sys.color.comp_divider') })
             }
           }
-
-          Row({ space: Spacing.SM }) {
-            Button({ type: ButtonType.Capsule }) {
-              Row({ space: Spacing.XS + 2 }) {
-                SymbolGlyph($r('sys.symbol.sort'))
-                  .fontSize(IconSize.SM)
-                  .fontColor([$r('sys.color.icon_secondary')])
-                Text(this.sortBy === 'time'
-                  ? tr('按时间', 'By Time', this.appLang)
-                  : (this.sortBy === 'name'
-                    ? tr('按名称', 'By Name', this.appLang)
-                    : tr('按编号', 'By Index', this.appLang)))
-                  .fontSize(FontSize.CAPTION)
-                  .fontColor($r('sys.color.font_secondary'))
-                SymbolGlyph($r('sys.symbol.chevron_down'))
-                  .fontSize(IconSize.XS)
-                  .fontColor([$r('sys.color.icon_tertiary')])
-              }
-            }
-            .height(ControlSize.BTN_MD)
-            .padding({ left: Spacing.MD, right: Spacing.MD })
-            .backgroundColor($r('sys.color.comp_background_primary'))
-            .border({ width: 0.6, color: $r('sys.color.comp_divider') })
-            .hoverEffect(HoverEffect.Highlight)
-            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-            .bindMenu(this.sortMenuBuilder())
-
-            Stack({ alignContent: Alignment.Start }) {
-              Column()
-                .width(34)
-                .height(28)
-                .borderRadius(14)
-                .backgroundColor($r('sys.color.comp_emphasize_tertiary'))
-                .translate({ x: this.viewMode === 'card' ? 0 : 36 })
-                .animation({ duration: Motion.DUR_SHORT, curve: Motion.SPRING_SNAPPY })
-
-              Row({ space: 2 }) {
-                Button({ type: ButtonType.Normal }) {
-                  SymbolGlyph($r('sys.symbol.rectangle_grid_1x2'))
-                    .fontSize(IconSize.SM)
-                    .fontColor([
-                      this.viewMode === 'card'
-                        ? $r('sys.color.icon_emphasize')
-                        : $r('sys.color.icon_secondary')
-                    ])
-                }
-                .width(34)
-                .height(28)
-                .padding(0)
-                .borderRadius(14)
-                .backgroundColor(Color.Transparent)
-                .onClick(() => { this.updateViewMode('card'); })
-
-                Button({ type: ButtonType.Normal }) {
-                  SymbolGlyph($r('sys.symbol.list_bullet'))
-                    .fontSize(IconSize.SM)
-                    .fontColor([
-                      this.viewMode === 'compact'
-                        ? $r('sys.color.icon_emphasize')
-                        : $r('sys.color.icon_secondary')
-                    ])
-                }
-                .width(34)
-                .height(28)
-                .padding(0)
-                .borderRadius(14)
-                .backgroundColor(Color.Transparent)
-                .onClick(() => { this.updateViewMode('compact'); })
-              }
-            }
-            .padding(3)
-            .borderRadius(Radius.CAPSULE)
-            .backgroundColor($r('sys.color.comp_background_primary'))
-            .border({ width: 0.6, color: $r('sys.color.comp_divider') })
-          }
+          .width('100%')
+          .transition(Motion.toolbarSwapTransition())
         }
-        .width('100%')
-        .transition(Motion.toolbarSwapTransition())
       } else {
         Flex({
           wrap: FlexWrap.Wrap,
@@ -3845,6 +4195,33 @@ struct Index {
       }
 
       Button({ type: ButtonType.Capsule }) {
+        Row({ space: 4 }) {
+          SymbolGlyph($r('sys.symbol.bolt_fill'))
+            .fontSize(IconSize.SM)
+            .fontColor([this.running ? $r('sys.color.icon_emphasize') : $r('sys.color.icon_tertiary')])
+          Text(this.aotPrecompileActive
+            ? (this.bp === 'sm' ? `${this.aotProgressPct}%` : tr(`预编译 ${this.aotProgressPct}%`, `AOT ${this.aotProgressPct}%`, this.appLang))
+            : (this.bp === 'sm' ? tr('预编译', 'AOT', this.appLang) : tr('预编译加速', 'Precompile', this.appLang)))
+            .fontSize(FontSize.CAPTION)
+            .fontWeight(this.aotPrecompileActive ? FontWeight.Medium : FontWeight.Normal)
+            .fontColor(this.running ? $r('sys.color.font_emphasize') : $r('sys.color.font_tertiary'))
+            .maxLines(1)
+        }
+      }
+      .height(ControlSize.BTN_MD)
+      .padding({ left: this.bp === 'sm' ? Spacing.SM + 2 : Spacing.MD, right: this.bp === 'sm' ? Spacing.SM + 2 : Spacing.MD })
+      .backgroundColor(this.aotPrecompileActive ? $r('sys.color.comp_emphasize_tertiary') : $r('sys.color.comp_background_primary'))
+      .border({ width: 0.6, color: this.aotPrecompileActive ? $r('sys.color.brand') : $r('sys.color.comp_divider') })
+      .enabled(this.running)
+      .opacity(this.running ? 1.0 : 0.55)
+      .hoverEffect(HoverEffect.Highlight)
+      .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
+      .onClick(() => {
+        const targetInst: DeviceInstance | undefined = this.getInstanceById(this.resolveAppsDaemonId()) ?? this.instances[0];
+        this.openAotPrecompileSheet(targetInst);
+      })
+
+      Button({ type: ButtonType.Capsule }) {
         Row({ space: Spacing.XS + 2 }) {
           SymbolGlyph($r('sys.symbol.plus_square'))
             .fontSize(IconSize.SM)
@@ -3935,11 +4312,17 @@ struct Index {
             SymbolGlyph($r('sys.symbol.info_circle'))
               .fontSize(IconSize.SM)
               .fontColor([$r('sys.color.icon_emphasize')])
-            Text(tr(
-              '离线应用列表（融合模式）：点击任意应用图标即可自动启动融合设备并在独立原生窗口中运行',
-              'Offline App List (Fusion Mode): click any app to auto-start and open in its own window',
-              this.appLang
-            ))
+            Text(supportsFreeformAppWindow(this.hostCap)
+              ? tr(
+                  '离线应用列表（融合模式）：点击任意应用图标即可自动启动融合设备并在独立原生窗口中运行',
+                  'Offline App List (Fusion Mode): click any app to auto-start and open in its own window',
+                  this.appLang
+                )
+              : tr(
+                  '离线应用列表：手机模式当前以传统模拟器独立窗口运行，点击应用将直接在该窗口中打开（自由窗口将在后续版本开放）',
+                  'Offline App List: Phone Mode runs in Traditional Emulator standalone window; tap an app to open it there (Freeform window coming soon)',
+                  this.appLang
+                ))
               .fontSize(FontSize.CAPTION)
               .fontColor($r('sys.color.font_emphasize'))
               .layoutWeight(1)
@@ -3969,11 +4352,17 @@ struct Index {
               .fontSize(FontSize.TITLE_SM)
               .fontWeight(FontWeight.Medium)
               .fontColor($r('sys.color.font_primary'))
-            Text(tr(
-              '首次启动设备完成应用同步后，关机状态下也可直接在此点击应用自动开机并打开独立窗口',
-              'After the first boot syncs apps, you can launch any app directly from here even when stopped',
-              this.appLang
-            ))
+            Text(supportsFreeformAppWindow(this.hostCap)
+              ? tr(
+                  '首次启动设备完成应用同步后，关机状态下也可直接在此点击应用自动开机并打开独立窗口',
+                  'After the first boot syncs apps, you can launch any app directly from here even when stopped',
+                  this.appLang
+                )
+              : tr(
+                  '首次启动设备完成应用同步后，可直接在此点击应用并在传统模拟器独立窗口中打开',
+                  'After the first boot syncs apps, you can tap any app here to open it inside the standalone emulator window',
+                  this.appLang
+                ))
               .fontSize(FontSize.CAPTION)
               .fontColor($r('sys.color.font_tertiary'))
               .textAlign(TextAlign.Center)
@@ -4046,6 +4435,7 @@ struct Index {
                     this.openAndroidAppWindow(app.packageName, app.component, app.label, -1);
                   })
 
+                  if (supportsFreeformAppWindow(this.hostCap)) {
                   Row({ space: Spacing.XS + 2 }) {
                     Button({ type: ButtonType.Normal }) {
                       Row({ space: 3 }) {
@@ -4109,6 +4499,40 @@ struct Index {
                   }
                   .width('100%')
                   .justifyContent(FlexAlign.SpaceBetween)
+                  } else {
+                    Row({ space: Spacing.XS }) {
+                      Button(tr('打开', 'Open', this.appLang), { type: ButtonType.Capsule })
+                        .layoutWeight(1)
+                        .height(ControlSize.BTN_XS)
+                        .padding({ left: Spacing.SM, right: Spacing.SM })
+                        .fontSize(FontSize.BADGE)
+                        .fontColor($r('sys.color.font_emphasize'))
+                        .backgroundColor($r('sys.color.comp_emphasize_tertiary'))
+                        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
+                        .onClick(() => {
+                          this.openAndroidAppWindow(app.packageName, app.component, app.label, -1);
+                        })
+
+                      Button({ type: ButtonType.Circle }) {
+                        SymbolGlyph($r('sys.symbol.bolt_fill'))
+                          .fontSize(IconSize.XS)
+                          .fontColor([this.running ? $r('sys.color.icon_emphasize') : $r('sys.color.icon_tertiary')])
+                      }
+                      .width(ControlSize.BTN_XS)
+                      .height(ControlSize.BTN_XS)
+                      .backgroundColor($r('sys.color.background_secondary'))
+                      .border({ width: 0.5, color: $r('sys.color.comp_divider') })
+                      .enabled(this.running)
+                      .opacity(this.running ? 1.0 : 0.45)
+                      .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.92 })
+                      .onClick(() => {
+                        const targetInst: DeviceInstance | undefined = this.getInstanceById(this.resolveAppsDaemonId()) ?? this.instances[0];
+                        this.openAotPrecompileSheet(targetInst, app.packageName, app.label || app.packageName);
+                      })
+                    }
+                    .width('100%')
+                    .alignItems(VerticalAlign.Center)
+                  }
                 }
                 .width('100%')
                 .padding({ left: 10, right: 10, top: Spacing.LG, bottom: Spacing.MD })
@@ -4585,14 +5009,14 @@ struct Index {
                 .translate({
                   y: (this.activeNav === 'devices'
                     ? 0
-                    : (this.activeNav === 'wall' ? 1 : (supportsConcurrentRunning() ? 2 : 1))) *
+                    : (this.activeNav === 'wall' ? 1 : (supportsMultiOpenWall(this.hostCap) ? 2 : 1))) *
                     (NAV_RAIL_ITEM_H + NAV_RAIL_ITEM_GAP)
                 })
                 .animation({ duration: Motion.DUR_SHORT, curve: Motion.SPRING_SNAPPY })
 
               Column({ space: NAV_RAIL_ITEM_GAP }) {
                 this.navRailItem('devices', tr('设备', 'Devices', this.appLang), $r('sys.symbol.display'), 0)
-                if (supportsConcurrentRunning()) {
+                if (supportsMultiOpenWall(this.hostCap)) {
                   this.navRailItem('wall', tr('多开墙', 'Wall', this.appLang), $r('sys.symbol.rectangle_on_rectangle'), this.wallInstanceIds.length)
                 }
                 this.navRailItem('apps', tr('应用', 'Apps', this.appLang), $r('sys.symbol.square_grid_2x2'), this.appList.length)
@@ -4762,17 +5186,72 @@ struct Index {
         width: this.computeSheetWidth(680),
         height: this.computeSheetHeight(640),
         blurStyle: BlurStyle.COMPONENT_ULTRA_THICK,
-        dragBar: this.bp === 'sm',
-        showClose: true,
+        dragBar: false,
+        showClose: false,
         onDisappear: (): void => {
           this.fwEpoch += 1;
         },
-        title: {
-          title: tr('新建 Android 设备', 'New Android Device', this.appLang),
-          subtitle: tr('选择系统版本与配置方案，每台设备拥有独立存储空间', 'Choose system version and preset; each device has isolated storage', this.appLang)
-        },
         shadow: ShadowStyle.OUTER_DEFAULT_LG
       })
+
+      // Dedicated permanent anchor for AOT Precompile Sheet (never collides with DeviceSettingsSheet!)
+      Row()
+        .width(0)
+        .height(0)
+        .bindSheet($$this.showAotPrecompileSheet, this.aotPrecompileSheetBuilder(), {
+          preferType: this.computeSheetType(),
+          width: this.computeSheetWidth(640),
+          height: this.computeSheetHeight(640),
+          blurStyle: BlurStyle.COMPONENT_ULTRA_THICK,
+          dragBar: false,
+          showClose: false,
+          shadow: ShadowStyle.OUTER_DEFAULT_LG,
+          onDisappear: (): void => {
+            this.showAotPrecompileSheet = false;
+            this.aotAutoCompilePkg = '';
+            this.aotAutoCompileLabel = '';
+          }
+        })
+
+      // Global Live AOT Precompile Progress Banner (visible on Phone Mode across all tabs!)
+      if (!this.workbenchFullscreen && this.bp === 'sm' && this.aotPrecompileActive) {
+        Column({ space: 4 }) {
+          Row({ space: Spacing.SM }) {
+            LoadingProgress().width(14).height(14).color($r('sys.color.brand')).flexShrink(0)
+            Text(tr(
+              `应用预编译 ${this.aotProgressPct}%${this.aotBatchTotal > 0 ? ` (${Math.min(this.aotBatchDone + 1, this.aotBatchTotal)}/${this.aotBatchTotal}库)` : ''}${this.aotCurrentTask.length > 0 ? ` · ${this.aotCurrentTask}` : ''}`,
+              `Precompiling ${this.aotProgressPct}%${this.aotBatchTotal > 0 ? ` (${Math.min(this.aotBatchDone + 1, this.aotBatchTotal)}/${this.aotBatchTotal})` : ''}${this.aotCurrentTask.length > 0 ? ` · ${this.aotCurrentTask}` : ''}`,
+              this.appLang
+            ))
+              .fontSize(FontSize.MICRO)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('sys.color.font_emphasize'))
+              .layoutWeight(1)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+            Text(tr('详情 ▸', 'Details ▸', this.appLang))
+              .fontSize(FontSize.MICRO)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('sys.color.brand'))
+              .flexShrink(0)
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Center)
+
+          Progress({ value: Math.max(1, this.aotProgressPct), total: 100, type: ProgressType.Linear })
+            .width('100%')
+            .height(3)
+            .color($r('sys.color.brand'))
+            .backgroundColor('#220A59F7')
+        }
+        .width('100%')
+        .padding({ left: Spacing.LG, right: Spacing.LG, top: 7, bottom: 7 })
+        .backgroundColor($r('sys.color.comp_emphasize_tertiary'))
+        .border({ width: { top: 0.6 }, color: $r('sys.color.comp_divider') })
+        .onClick(() => {
+          this.openAotPrecompileSheet(this.getInstanceById(this.activeInstanceId) ?? this.instances[0]);
+        })
+      }
 
       // 3. Bottom Bar: HarmonyOS Mobile Bottom Navigation (sm) OR Status Footer (md/lg)
       // Anchor for Backup & Restore Half-Modal Sheet
@@ -4829,8 +5308,8 @@ struct Index {
               Row({ space: Spacing.XS + 2 }) {
                 LoadingProgress().width(14).height(14).color($r('sys.color.brand'))
                 Text(tr(
-                  `正在预编译原生加速缓存 ${this.aotProgressPct}%${this.aotCurrentTask.length > 0 ? ` · ${this.aotCurrentTask}` : ''}`,
-                  `Precompiling AOT cache ${this.aotProgressPct}%${this.aotCurrentTask.length > 0 ? ` · ${this.aotCurrentTask}` : ''}`,
+                  `正在预编译 ${this.aotProgressPct}%${this.aotBatchTotal > 0 ? ` (${Math.min(this.aotBatchDone + 1, this.aotBatchTotal)}/${this.aotBatchTotal}库)` : ''}${this.aotCurrentTask.length > 0 ? ` · ${this.aotCurrentTask}` : ''}`,
+                  `Precompiling ${this.aotProgressPct}%${this.aotBatchTotal > 0 ? ` (${Math.min(this.aotBatchDone + 1, this.aotBatchTotal)}/${this.aotBatchTotal})` : ''}${this.aotCurrentTask.length > 0 ? ` · ${this.aotCurrentTask}` : ''}`,
                   this.appLang
                 ))
                   .fontSize(FontSize.MICRO)
@@ -4839,6 +5318,9 @@ struct Index {
                   .textOverflow({ overflow: TextOverflow.Ellipsis })
               }
               .layoutWeight(1)
+              .onClick(() => {
+                this.openAotPrecompileSheet(this.getInstanceById(this.activeInstanceId) ?? this.instances[0]);
+              })
               .transition(Motion.pillPopTransition())
             } else {
               Text(`· ${this.getFooterStatusText()}`)

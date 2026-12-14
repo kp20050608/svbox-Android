@@ -25,7 +25,7 @@
 
 namespace arm64_jit {
 
-constexpr uint32_t kWasmAotCompilerAbiVersion = 0x50494309u; // "PIC\x09" (Wave 4b: BB-general calleeSaveDMask + kDupVec f32 + pinned soBase + MOVZ/MOVK fold)
+constexpr uint32_t kWasmAotCompilerAbiVersion = 0x5049430Fu; // "PIC\x0f" (Wave 6e: scalar SIMD SCVTF/UCVTF/FCVTZS/FCVTZU Sd/Dd)
 
 struct WasmAotCompileOptions {
     uint32_t regXOff = 0;               // HybridGuestRegs::x offset in mem1
@@ -41,7 +41,8 @@ struct WasmAotCompileOptions {
     uint32_t maxFuncsPerChunk = 384;    // 256..512 functions per Wasm Chunk Module
     uint32_t maxChunkArm64Bytes = 192u * 1024u; // Soft ARM64 byte budget per chunk (keeps .wcache <= ~6 MiB & <80ms load)
     uint32_t maxInsnsPerFunc = 4096;    // max ARM64 insns per compiled function
-    uint32_t stepBudget = 4000000;      // shared basic-block step budget per invocation
+    uint32_t stepBudget = 0x03000000u;  // shared basic-block step budget per invocation (50.3M = 768 * 65536 backedges)
+    bool isArtOat = false;              // true when compiling Android ART .odex/.oat ELF (enables x21 suspend-check & null-check guards)
     bool sharedMem0 = true;             // 4 GiB WebAssembly.Memory(shared: true)
     uint32_t mem0Pages = 65536;         // 65536 * 64 KiB = 4 GiB
     bool useSlowMemImports = true;      // env.slow_load / env.slow_store

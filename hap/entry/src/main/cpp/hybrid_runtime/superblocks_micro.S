@@ -557,3 +557,8 @@ BEGIN_OP AESIMC
     str     q0, [x14]
     DISPATCH_NEXT
 END_OP
+
+/* 215: IR_ART_FAST_JNI (Scheme B-Inner: static-primitive ART JNI stub fast-path) */
+BEGIN_OP ART_FAST_JNI
+    b       .L_slow_ART_FAST_JNI
+END_OP

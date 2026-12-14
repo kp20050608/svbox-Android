@@ -9,6 +9,7 @@ import {
   Radius,
   Spacing
 } from '../common/DesignTokens';
+import { getHostCapability, isPhoneStandaloneOnlyMode } from '../common/DeviceProfile';
 import { getAppLang, tr } from '../common/I18n';
 import {
   ImageDownloadProgress,
@@ -55,7 +56,9 @@ struct FirmwareCardItem {
   onImportLocal: () => void = (): void => {};
   onDelete: () => void = (): void => {};
   onCancel: () => void = (): void => {};
+  showDownload: boolean = true;
   showImportLocal: boolean = true;
+  importLocalLabel: string = '';
   deleteLabel: string = '';
 
   build() {
@@ -155,32 +158,40 @@ struct FirmwareCardItem {
           alignItems: ItemAlign.Center,
           space: { main: { value: Spacing.SM, unit: LengthUnit.VP }, cross: { value: Spacing.SM, unit: LengthUnit.VP } }
         }) {
-          Button(
-            this.installed
-              ? tr('重新下载校验', 'Re-download & Verify', this.appLang)
-              : tr('一键下载安装', 'Download & Install', this.appLang),
-            { type: ButtonType.Capsule }
-          )
-            .height(ControlSize.BTN_SM)
-            .padding({ left: Spacing.MD, right: Spacing.MD })
-            .fontSize(FontSize.CAPTION)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(this.installed ? $r('sys.color.font_primary') : $r('sys.color.font_on_primary'))
-            .backgroundColor(this.installed ? $r('sys.color.comp_background_tertiary') : $r('sys.color.brand'))
-            .enabled(!this.anyBusy)
-            .opacity(!this.anyBusy ? 1.0 : 0.45)
-            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
-            .onClick((): void => {
-              this.onDownload();
-            })
-
-          if (this.showImportLocal) {
-            Button(tr('从本地导入 (.tar/.tar.gz)', 'Import Local (.tar/.tar.gz)', this.appLang), { type: ButtonType.Capsule })
+          if (this.showDownload) {
+            Button(
+              this.installed
+                ? tr('重新下载校验', 'Re-download & Verify', this.appLang)
+                : tr('一键下载安装', 'Download & Install', this.appLang),
+              { type: ButtonType.Capsule }
+            )
               .height(ControlSize.BTN_SM)
               .padding({ left: Spacing.MD, right: Spacing.MD })
               .fontSize(FontSize.CAPTION)
-              .fontColor($r('sys.color.font_primary'))
-              .backgroundColor($r('sys.color.comp_background_tertiary'))
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.installed ? $r('sys.color.font_primary') : $r('sys.color.font_on_primary'))
+              .backgroundColor(this.installed ? $r('sys.color.comp_background_tertiary') : $r('sys.color.brand'))
+              .enabled(!this.anyBusy)
+              .opacity(!this.anyBusy ? 1.0 : 0.45)
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
+              .onClick((): void => {
+                this.onDownload();
+              })
+          }
+
+          if (this.showImportLocal) {
+            Button(
+              this.importLocalLabel.length > 0
+                ? this.importLocalLabel
+                : tr('从本地导入 (.tar/.tar.gz)', 'Import Local (.tar/.tar.gz)', this.appLang),
+              { type: ButtonType.Capsule }
+            )
+              .height(ControlSize.BTN_SM)
+              .padding({ left: Spacing.MD, right: Spacing.MD })
+              .fontSize(FontSize.CAPTION)
+              .fontWeight(!this.showDownload && !this.installed ? FontWeight.Medium : FontWeight.Normal)
+              .fontColor(!this.showDownload && !this.installed ? $r('sys.color.font_on_primary') : $r('sys.color.font_primary'))
+              .backgroundColor(!this.showDownload && !this.installed ? $r('sys.color.brand') : $r('sys.color.comp_background_tertiary'))
               .enabled(!this.anyBusy)
               .opacity(!this.anyBusy ? 1.0 : 0.45)
               .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
@@ -244,8 +255,10 @@ export struct FirmwareManagerSheet {
   @State private receivedMb: number = 0;
   @State private totalMb: number = 0;
   @State private detailText: string = '';
+  @State private isPhoneHspMode: boolean = false;
 
   aboutToAppear(): void {
+    this.isPhoneHspMode = isPhoneStandaloneOnlyMode(getHostCapability(this.filesDir));
     this.refreshStatuses();
   }
 
@@ -325,7 +338,15 @@ export struct FirmwareManagerSheet {
       const docPicker: picker.DocumentViewPicker = new picker.DocumentViewPicker(ctx);
       const opts: picker.DocumentSelectOptions = new picker.DocumentSelectOptions();
       opts.maxSelectNumber = 1;
-      opts.fileSuffixFilters = [tr('系统固件包|.tar,.gz,.tgz,.zip', 'Firmware Package|.tar,.gz,.tgz,.zip', this.appLang)];
+      const isGmsFull: boolean = itemId === 'gms_full';
+      const isMicrog: boolean = itemId === 'gms_microg';
+      if (isGmsFull) {
+        opts.fileSuffixFilters = [tr('GMS 扩展包|.zip,.tar,.gz,.tgz', 'GMS Add-on|.zip,.tar,.gz,.tgz', this.appLang)];
+      } else if (isMicrog) {
+        opts.fileSuffixFilters = [tr('microG 扩展包|.zip,.apk,.tar,.gz,.tgz', 'microG Add-on|.zip,.apk,.tar,.gz,.tgz', this.appLang)];
+      } else {
+        opts.fileSuffixFilters = [tr('系统固件包|.tar,.gz,.tgz,.zip', 'Firmware Package|.tar,.gz,.tgz,.zip', this.appLang)];
+      }
       const uris: string[] = await docPicker.select(opts);
       if (!uris || uris.length === 0 || !uris[0]) {
         return;
@@ -334,7 +355,9 @@ export struct FirmwareManagerSheet {
       this.progressPct = 5;
       this.receivedMb = 0;
       this.totalMb = 0;
-      this.detailText = tr('正在读取本地固件包...', 'Reading local firmware package...', this.appLang);
+      this.detailText = (isGmsFull || isMicrog)
+        ? tr('正在读取本地扩展包...', 'Reading local add-on package...', this.appLang)
+        : tr('正在读取本地固件包...', 'Reading local firmware package...', this.appLang);
       const res: string = await imageManager.importLocalFirmware(
         itemId,
         uris[0],
@@ -350,7 +373,9 @@ export struct FirmwareManagerSheet {
       await this.refreshStatuses();
       this.onFirmwareChanged();
       if (res === 'OK') {
-        this.onToast(tr('本地固件导入完成，现在可以启动设备了', 'Local firmware imported. You can now start your device.', this.appLang));
+        this.onToast((isGmsFull || isMicrog)
+          ? tr('Google 服务扩展包本地导入完成，可在设备设置中启用', 'Google Services add-on imported. Enable it in Device Settings.', this.appLang)
+          : tr('本地固件导入完成，现在可以启动设备了', 'Local firmware imported. You can now start your device.', this.appLang));
       } else {
         this.onToast(res.replace('ERR:', ''));
       }
@@ -386,15 +411,23 @@ export struct FirmwareManagerSheet {
     Column() {
       Row() {
         Column({ space: 2 }) {
-          Text(tr('系统固件与 Google 服务管理', 'Firmware & Google Services', this.appLang))
+          Text(this.isPhoneHspMode
+            ? tr('Google 服务扩展包管理', 'Google Services Add-ons', this.appLang)
+            : tr('系统固件与 Google 服务管理', 'Firmware & Google Services', this.appLang))
             .fontSize(FontSize.TITLE_SM)
             .fontWeight(FontWeight.Bold)
             .fontColor($r('sys.color.font_primary'))
-          Text(tr(
-            '统一管理 Android 14 系统固件与 GMS / microG 扩展包的下载、校验与清理',
-            'Manage downloads, verification, and cleanup of Android 14 firmware and GMS / microG add-ons',
-            this.appLang
-          ))
+          Text(this.isPhoneHspMode
+            ? tr(
+                'Android 14 核心系统已内置签名就绪；此处可在线下载或本地导入 GMS / microG 扩展包',
+                'Android 14 core is built-in and pre-signed; download or locally import GMS / microG add-ons below',
+                this.appLang
+              )
+            : tr(
+                '统一管理 Android 14 系统固件与 GMS / microG 扩展包的下载、校验与清理',
+                'Manage downloads, verification, and cleanup of Android 14 firmware and GMS / microG add-ons',
+                this.appLang
+              ))
             .fontSize(FontSize.MICRO)
             .fontColor($r('sys.color.font_tertiary'))
         }
@@ -442,59 +475,88 @@ export struct FirmwareManagerSheet {
             .transition(Motion.pillPopTransition())
           }
 
-          FirmwareCardItem({
-            itemId: 'redroid14',
-            title: tr('Android 14 标准版', 'Android 14 Standard', this.appLang),
-            desc: tr(
-              '默认设备推荐固件：轻量纯净 64 位，原生硬件图形加速，内存占用更低、启动更快。',
-              'Recommended default firmware: lightweight 64-bit with hardware graphics acceleration, lower RAM usage, and faster boot.',
-              this.appLang
-            ),
-            archTag: tr('64 位', '64-bit', this.appLang),
-            estLabel: tr('约 643 MB', '~643 MB', this.appLang),
-            installed: this.status64.installed,
-            installedMb: this.status64.installedMb,
-            canDeleteInstalled: this.status64.canDeleteInstalled,
-            refDeviceCount: this.countDevicesUsing('redroid14'),
-            isHighlighted: this.highlightItemId === 'redroid14',
-            isActive: this.activeId === 'redroid14',
-            anyBusy: this.activeId.length > 0,
-            progressPct: this.progressPct,
-            receivedMb: this.receivedMb,
-            totalMb: this.totalMb,
-            detailText: this.detailText,
-            onDownload: (): void => { this.handleDownload('redroid14'); },
-            onImportLocal: (): void => { this.handleImportLocal('redroid14'); },
-            onDelete: (): void => { this.handleDelete(this.status64); },
-            onCancel: (): void => { imageManager.cancelActiveDownload(); }
-          })
+          if (this.isPhoneHspMode) {
+            Row({ space: Spacing.SM }) {
+              SymbolGlyph($r('sys.symbol.checkmark_circle_fill'))
+                .fontSize(IconSize.MD)
+                .fontColor(['#19A957'])
+              Column({ space: 2 }) {
+                Text(tr('Android 14 内置系统镜像 · 已就绪', 'Built-in Android 14 Core · Ready', this.appLang))
+                  .fontSize(FontSize.BODY_MD)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor($r('sys.color.font_primary'))
+                Text(tr(
+                  '手机版已内置签名系统运行环境，无需额外下载系统固件；下方按需安装 Google 服务扩展包即可。',
+                  'Pre-signed Android 14 core is bundled with Phone Mode — no base firmware download needed. Install optional Google Services below.',
+                  this.appLang
+                ))
+                  .fontSize(FontSize.MICRO)
+                  .fontColor($r('sys.color.font_secondary'))
+                  .lineHeight(17)
+              }
+              .alignItems(HorizontalAlign.Start)
+              .layoutWeight(1)
+            }
+            .width('100%')
+            .padding(Spacing.MD)
+            .borderRadius(Radius.CARD)
+            .backgroundColor('#1219A957')
+            .border({ width: 0.6, color: '#3319A957' })
+          } else {
+            FirmwareCardItem({
+              itemId: 'redroid14',
+              title: tr('Android 14 标准版', 'Android 14 Standard', this.appLang),
+              desc: tr(
+                '默认设备推荐固件：轻量纯净 64 位，原生硬件图形加速，内存占用更低、启动更快。',
+                'Recommended default firmware: lightweight 64-bit with hardware graphics acceleration, lower RAM usage, and faster boot.',
+                this.appLang
+              ),
+              archTag: tr('64 位', '64-bit', this.appLang),
+              estLabel: tr('约 643 MB', '~643 MB', this.appLang),
+              installed: this.status64.installed,
+              installedMb: this.status64.installedMb,
+              canDeleteInstalled: this.status64.canDeleteInstalled,
+              refDeviceCount: this.countDevicesUsing('redroid14'),
+              isHighlighted: this.highlightItemId === 'redroid14',
+              isActive: this.activeId === 'redroid14',
+              anyBusy: this.activeId.length > 0,
+              progressPct: this.progressPct,
+              receivedMb: this.receivedMb,
+              totalMb: this.totalMb,
+              detailText: this.detailText,
+              onDownload: (): void => { this.handleDownload('redroid14'); },
+              onImportLocal: (): void => { this.handleImportLocal('redroid14'); },
+              onDelete: (): void => { this.handleDelete(this.status64); },
+              onCancel: (): void => { imageManager.cancelActiveDownload(); }
+            })
 
-          FirmwareCardItem({
-            itemId: 'redroid14_3264',
-            title: tr('Android 14 兼容版', 'Android 14 Compatible', this.appLang),
-            desc: tr(
-              '同时兼容 32 位与 64 位应用及游戏，适合运行较老的 32 位手游与经典应用。',
-              'Supports both 32-bit and 64-bit apps and games, ideal for legacy 32-bit titles.',
-              this.appLang
-            ),
-            archTag: tr('32/64 位', '32/64-bit', this.appLang),
-            estLabel: tr('约 763 MB', '~763 MB', this.appLang),
-            installed: this.status3264.installed,
-            installedMb: this.status3264.installedMb,
-            canDeleteInstalled: this.status3264.canDeleteInstalled,
-            refDeviceCount: this.countDevicesUsing('redroid14_3264'),
-            isHighlighted: this.highlightItemId === 'redroid14_3264',
-            isActive: this.activeId === 'redroid14_3264',
-            anyBusy: this.activeId.length > 0,
-            progressPct: this.progressPct,
-            receivedMb: this.receivedMb,
-            totalMb: this.totalMb,
-            detailText: this.detailText,
-            onDownload: (): void => { this.handleDownload('redroid14_3264'); },
-            onImportLocal: (): void => { this.handleImportLocal('redroid14_3264'); },
-            onDelete: (): void => { this.handleDelete(this.status3264); },
-            onCancel: (): void => { imageManager.cancelActiveDownload(); }
-          })
+            FirmwareCardItem({
+              itemId: 'redroid14_3264',
+              title: tr('Android 14 兼容版', 'Android 14 Compatible', this.appLang),
+              desc: tr(
+                '同时兼容 32 位与 64 位应用及游戏，适合运行较老的 32 位手游与经典应用。',
+                'Supports both 32-bit and 64-bit apps and games, ideal for legacy 32-bit titles.',
+                this.appLang
+              ),
+              archTag: tr('32/64 位', '32/64-bit', this.appLang),
+              estLabel: tr('约 763 MB', '~763 MB', this.appLang),
+              installed: this.status3264.installed,
+              installedMb: this.status3264.installedMb,
+              canDeleteInstalled: this.status3264.canDeleteInstalled,
+              refDeviceCount: this.countDevicesUsing('redroid14_3264'),
+              isHighlighted: this.highlightItemId === 'redroid14_3264',
+              isActive: this.activeId === 'redroid14_3264',
+              anyBusy: this.activeId.length > 0,
+              progressPct: this.progressPct,
+              receivedMb: this.receivedMb,
+              totalMb: this.totalMb,
+              detailText: this.detailText,
+              onDownload: (): void => { this.handleDownload('redroid14_3264'); },
+              onImportLocal: (): void => { this.handleImportLocal('redroid14_3264'); },
+              onDelete: (): void => { this.handleDelete(this.status3264); },
+              onCancel: (): void => { imageManager.cancelActiveDownload(); }
+            })
+          }
 
           Text(tr('Google 服务扩展包（可选）', 'Google Services Add-ons (Optional)', this.appLang))
             .fontSize(FontSize.CAPTION)
@@ -524,22 +586,25 @@ export struct FirmwareManagerSheet {
             receivedMb: this.receivedMb,
             totalMb: this.totalMb,
             detailText: this.detailText,
-            showImportLocal: false,
+            showDownload: imageManager.isGmsOnlineDownloadEnabled(),
+            showImportLocal: true,
+            importLocalLabel: tr('从本地导入 (.zip/.tar.gz)', 'Import Local (.zip/.tar.gz)', this.appLang),
             deleteLabel: tr('删除扩展包', 'Delete Add-on', this.appLang),
             onDownload: (): void => { this.handleDownload('gms_full'); },
+            onImportLocal: (): void => { this.handleImportLocal('gms_full'); },
             onDelete: (): void => { this.handleDelete(this.statusGmsFull); },
             onCancel: (): void => { imageManager.cancelActiveDownload(); }
           })
 
           FirmwareCardItem({
             itemId: 'gms_microg',
-            title: tr('轻量 microG（开源兼容框架）', 'Lightweight microG (Open-Source)', this.appLang),
+            title: tr('轻量 microG（实验性 · 开源兼容框架）', 'Lightweight microG (Experimental)', this.appLang),
             desc: tr(
-              '开源轻量 Google API 兼容层，内存占用更低且无需设备认证，适合仅依赖基础 GMS 接口的应用。',
-              'Lightweight open-source Google API compatibility layer with low RAM usage and no device certification required.',
+              '开源轻量 Google API 兼容层，内存占用更低；注：部分依赖签名伪装的接口仍在补齐中，日常使用 Google Play 推荐上方「完整 GMS」。',
+              'Lightweight open-source Google API layer with low RAM usage. Note: full signature-spoofing support is still in progress; Full GMS above is recommended for Google Play.',
               this.appLang
             ),
-            archTag: tr('轻量开源', 'microG', this.appLang),
+            archTag: tr('实验性', 'Experimental', this.appLang),
             estLabel: tr('约 108 MB', '~108 MB', this.appLang),
             installed: this.statusMicrog.installed,
             installedMb: this.statusMicrog.installedMb,
@@ -552,9 +617,12 @@ export struct FirmwareManagerSheet {
             receivedMb: this.receivedMb,
             totalMb: this.totalMb,
             detailText: this.detailText,
-            showImportLocal: false,
+            showDownload: imageManager.isGmsOnlineDownloadEnabled(),
+            showImportLocal: true,
+            importLocalLabel: tr('从本地导入 (.zip/.apk)', 'Import Local (.zip/.apk)', this.appLang),
             deleteLabel: tr('删除扩展包', 'Delete Add-on', this.appLang),
             onDownload: (): void => { this.handleDownload('gms_microg'); },
+            onImportLocal: (): void => { this.handleImportLocal('gms_microg'); },
             onDelete: (): void => { this.handleDelete(this.statusMicrog); },
             onCancel: (): void => { imageManager.cancelActiveDownload(); }
           })
@@ -600,11 +668,17 @@ export struct FirmwareManagerSheet {
             .border({ width: 0.6, color: $r('sys.color.comp_divider') })
           }
 
-          Text(tr(
-            '下载完成后固件会供本机所有同版本设备共用，无需重复下载；删除固件前需先删除使用该固件的设备；离线环境也可通过「从本地导入」载入 .tar / .tar.gz 固件包。',
-            'Downloaded firmware is shared across matching devices. Remove devices using a firmware before deleting it. Offline .tar / .tar.gz packages can also be imported locally.',
-            this.appLang
-          ))
+          Text(this.isPhoneHspMode
+            ? tr(
+                '安装后的 Google 服务扩展包会供本机所有启用 GMS 的设备共用，无需重复下载；离线或国内网络环境可直接通过「从本地导入」载入 MindTheGapps 14 (.zip) 或预组装 .tar.gz 包。',
+                'Installed Google Services add-ons are shared across devices. For offline setups, use "Import Local" to load MindTheGapps 14 (.zip) or pre-assembled .tar.gz archives.',
+                this.appLang
+              )
+            : tr(
+                '下载完成后固件与扩展包会供本机所有同版本设备共用，无需重复下载；删除固件前需先删除使用该固件的设备；离线环境也可通过「从本地导入」载入 .tar/.tar.gz/.zip 固件或 GMS 扩展包。',
+                'Downloaded firmware and add-ons are shared across matching devices. Remove devices using a firmware before deleting it. Offline .tar/.tar.gz/.zip packages can also be imported locally.',
+                this.appLang
+              ))
             .fontSize(FontSize.MICRO)
             .fontColor($r('sys.color.font_tertiary'))
             .lineHeight(17)

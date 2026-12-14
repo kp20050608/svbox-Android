@@ -651,6 +651,8 @@ enum IrOp : uint8_t {
     IR_AESD,
     IR_AESMC,
     IR_AESIMC,
+    // Scheme B-Inner: static-primitive Android 14 ART JNI stub fast-path for speed-compiled .odex callers
+    IR_ART_FAST_JNI,
     IR_OP_COUNT
 };
 
@@ -671,6 +673,7 @@ struct IrPage {
     uint64_t pageVa;
     uint32_t epoch;
     uint32_t _pad;
+    IrPage*  overflowNext;
     IrInsn insns[1025]; // 1024 instructions + 1 IR_PAGE_END sentinel
 };
 
@@ -723,9 +726,12 @@ extern "C" int svbox_asm_exec_run(AsmExecCtx* ctx);
 extern "C" int svbox_hr_asm_retarget(AsmExecCtx* ctx);
 extern "C" int svbox_hr_asm_fallback(AsmExecCtx* ctx);
 extern "C" void svbox_hr_asm_unblock_sigs(AsmExecCtx* ctx);
+extern "C" int svbox_hr_asm_art_fast_jni(uint64_t stubPc, uint64_t* reg);
+bool isStaticPrimitiveArtJniStub(uint64_t entryPc, uintptr_t rangeLo, uintptr_t rangeHi);
 extern "C" int svbox_hr_ext_superblock_dispatch(AsmExecCtx* ctx, const IrInsn* ins);
 int svboxHrFastNativeCall(uint64_t targetPc, uint64_t* reg, uint8_t* vregs);
 uint8_t svboxHrResolveFastNative(uint64_t targetPc);
+int svboxHrIsLiveAotKernel(uint64_t targetPc);
 int arenaFastMallocReg(uint64_t* reg);
 int arenaFastFreeReg(uint64_t* reg);
 
@@ -753,6 +759,7 @@ IrPage* getOrDecodeIrPage(uint64_t pc, uint64_t rangeHi);
 void ensureRangeScanned(const hybrid_exec_range* r);
 uint32_t lookupL2bSym(uint64_t pc);
 bool dispatchL2bFromCpu(uint32_t symId, arm64_jit::Arm64CpuState& cpu);
+void decodeOneToIr(uint32_t raw, uint64_t pc, IrInsn& out);
 void maybeMountAotForRange(const hybrid_exec_range* range);
 bool hasMountedAotInRange(uintptr_t lo, uintptr_t hi);
 int dispatchMountedAotInner(uint64_t* reg, uint64_t& curPc, uint64_t& nzcv,

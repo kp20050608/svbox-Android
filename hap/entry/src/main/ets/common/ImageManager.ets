@@ -110,6 +110,12 @@ export const MINDTHEGAPPS14_URL: string =
   'https://github.com/MindTheGapps/14.0.0-arm64/releases/download/MindTheGapps-14.0.0-arm64-20250203_200051/MindTheGapps-14.0.0-arm64-20250203_200051.zip';
 export const MINDTHEGAPPS14_EST_BYTES: number = 432000000;
 
+/**
+ * Toggle for showing online GMS / microG download actions alongside Local Import.
+ * Set to false when cutting a local-import-only commercial store build.
+ */
+export const GMS_ONLINE_DOWNLOAD_ENABLED: boolean = true;
+
 const MICROG_APKS: MicrogApkEntry[] = [
   {
     fileName: 'com.google.android.gms-252432036.apk',
@@ -799,6 +805,10 @@ class ImageManagerService {
     return 'OK';
   }
 
+  public isGmsOnlineDownloadEnabled(): boolean {
+    return GMS_ONLINE_DOWNLOAD_ENABLED;
+  }
+
   public async importLocalFirmware(
     itemId: string,
     srcUri: string,
@@ -808,11 +818,204 @@ class ImageManagerService {
     if (this.activeItemId.length > 0) {
       return `ERR:${tr('已有正在进行的下载或导入任务，请稍候', 'Another download or import task is already running')}`;
     }
-    if (itemId !== 'redroid14' && itemId !== 'redroid14_3264') {
-      return `ERR:${tr('不支持该固件类型的本地导入', 'Local import is not supported for this firmware')}`;
+    if (itemId !== 'redroid14' && itemId !== 'redroid14_3264' &&
+        itemId !== 'gms_full' && itemId !== 'gms_microg') {
+      return `ERR:${tr('不支持该类型的本地导入', 'Local import is not supported for this package')}`;
     }
     this.activeItemId = itemId;
     this.cancelRequested = false;
+
+    const lowerUri: string = srcUri.toLowerCase();
+    const isZipUri: boolean = lowerUri.endsWith('.zip');
+    const isApkUri: boolean = lowerUri.endsWith('.apk');
+
+    // Local import for Full GMS (MindTheGapps 14 .zip or pre-assembled gms_layer14 .tar/.tar.gz)
+    if (itemId === 'gms_full') {
+      const tmpArchive: string = `${filesDir}/image_cache/_import_gms_full_${Date.now()}${isZipUri ? '.zip' : '.tar.gz'}`;
+      const stageDir: string = `${filesDir}/image_cache/gms_stage_tmp`;
+      const outDir: string = `${filesDir}/gms_layer14`;
+      try {
+        native.ensureDir(`${filesDir}/image_cache`);
+        onProgress({
+          itemId: itemId,
+          phase: 'downloading',
+          percent: 15,
+          receivedMb: 0,
+          totalMb: 0,
+          detail: tr('正在读取本地 GMS 扩展包...', 'Reading local GMS package...'),
+        });
+        copyFileSync(srcUri, tmpArchive);
+        const szMb: number = fileSizeSync(tmpArchive) / (1024 * 1024);
+        if (szMb < 5) {
+          try { fileIo.unlinkSync(tmpArchive); } catch (_e) {}
+          return `ERR:${tr('所选文件体积过小，请选择有效的 MindTheGapps 14 (.zip) 或 gms_layer14 (.tar.gz) 扩展包', 'Selected file is too small. Choose a valid MindTheGapps 14 (.zip) or gms_layer14 (.tar.gz) package.')}`;
+        }
+        onProgress({
+          itemId: itemId,
+          phase: 'extracting',
+          percent: 55,
+          receivedMb: szMb,
+          totalMb: szMb,
+          detail: tr(`正在解压并配置完整 GMS（${szMb.toFixed(0)} MB）...`, `Extracting and configuring Full GMS (${szMb.toFixed(0)} MB)...`),
+        });
+        await native.deleteManagedPathAsync(stageDir);
+        native.ensureDir(stageDir);
+        const extRes: string = isZipUri
+          ? await native.extractZip64Async(tmpArchive, stageDir)
+          : await native.extractTarGzAsync(tmpArchive, stageDir);
+        try { fileIo.unlinkSync(tmpArchive); } catch (_e2) {}
+        if (!extRes.startsWith('OK')) {
+          await native.deleteManagedPathAsync(stageDir);
+          return extRes;
+        }
+        onProgress({
+          itemId: itemId,
+          phase: 'extracting',
+          percent: 85,
+          receivedMb: szMb,
+          totalMb: szMb,
+          detail: tr('正在校验并组装 Google 服务层...', 'Verifying and assembling Google Services layer...'),
+        });
+        // Support both raw MindTheGapps zips (system/product/priv-app/GmsCore) and pre-assembled gms_layer14 tarballs
+        let asmOk: boolean = false;
+        const asmRes: string = await native.assembleGmsLayerAsync(stageDir, outDir);
+        if (asmRes.startsWith('OK') && pathExistsSync(`${outDir}/system/priv-app/GmsCore/GmsCore.apk`)) {
+          asmOk = true;
+        } else if (pathExistsSync(`${stageDir}/gms_layer14/system/priv-app/GmsCore/GmsCore.apk`)) {
+          const asmNested: string = await native.assembleGmsLayerAsync(`${stageDir}/gms_layer14`, outDir);
+          asmOk = asmNested.startsWith('OK') && pathExistsSync(`${outDir}/system/priv-app/GmsCore/GmsCore.apk`);
+        }
+        await native.deleteManagedPathAsync(stageDir);
+        if (!asmOk) {
+          return `ERR:${tr('未在包内检测到有效的 GmsCore.apk（请确认是 Android 14 arm64 MindTheGapps 扩展包）', 'Valid GmsCore.apk not found in archive (use Android 14 arm64 MindTheGapps package).')}`;
+        }
+        onProgress({
+          itemId: itemId,
+          phase: 'done',
+          percent: 100,
+          receivedMb: szMb,
+          totalMb: szMb,
+          detail: tr('完整 GMS 本地导入完成', 'Full GMS local import completed'),
+        });
+        return 'OK';
+      } catch (e) {
+        try { fileIo.unlinkSync(tmpArchive); } catch (_e3) {}
+        await native.deleteManagedPathAsync(stageDir);
+        return `ERR:${tr(`本地导入失败：${formatErrorMsg(e)}`, `Local import failed: ${formatErrorMsg(e)}`)}`;
+      } finally {
+        this.activeItemId = '';
+      }
+    }
+
+    // Local import for microG (.apk directly, or .zip / .tar.gz containing GmsCore.apk / microg_layer14)
+    if (itemId === 'gms_microg') {
+      const tmpExt: string = isApkUri ? '.apk' : (isZipUri ? '.zip' : '.tar.gz');
+      const tmpArchive: string = `${filesDir}/image_cache/_import_microg_${Date.now()}${tmpExt}`;
+      const stageDir: string = `${filesDir}/image_cache/microg_stage_tmp`;
+      const outDir: string = `${filesDir}/microg_layer14`;
+      try {
+        native.ensureDir(`${filesDir}/image_cache`);
+        onProgress({
+          itemId: itemId,
+          phase: 'downloading',
+          percent: 20,
+          receivedMb: 0,
+          totalMb: 0,
+          detail: tr('正在读取本地 microG 安装包...', 'Reading local microG package...'),
+        });
+        copyFileSync(srcUri, tmpArchive);
+        const szMb: number = fileSizeSync(tmpArchive) / (1024 * 1024);
+        if (szMb < 1) {
+          try { fileIo.unlinkSync(tmpArchive); } catch (_e) {}
+          return `ERR:${tr('所选文件体积过小，不是有效的 microG 扩展包', 'Selected file is too small to be a valid microG package')}`;
+        }
+        onProgress({
+          itemId: itemId,
+          phase: 'extracting',
+          percent: 65,
+          receivedMb: szMb,
+          totalMb: szMb,
+          detail: tr(`正在配置 microG 扩展层（${szMb.toFixed(1)} MB）...`, `Configuring microG layer (${szMb.toFixed(1)} MB)...`),
+        });
+        if (isApkUri) {
+          await native.deleteManagedPathAsync(outDir);
+          copyFileSync(tmpArchive, `${outDir}/system/priv-app/GmsCore/GmsCore.apk`);
+          try { fileIo.unlinkSync(tmpArchive); } catch (_e2) {}
+          writeTextFileSync(`${outDir}/system/etc/permissions/privapp-permissions-microg.xml`, MICROG_PRIVAPP_XML);
+          writeTextFileSync(`${outDir}/.microg_ready`, `imported_apk=${Date.now()}\n`);
+        } else {
+          await native.deleteManagedPathAsync(stageDir);
+          native.ensureDir(stageDir);
+          const extRes: string = isZipUri
+            ? await native.extractZip64Async(tmpArchive, stageDir)
+            : await native.extractTarGzAsync(tmpArchive, stageDir);
+          try { fileIo.unlinkSync(tmpArchive); } catch (_e2) {}
+          if (!extRes.startsWith('OK')) {
+            await native.deleteManagedPathAsync(stageDir);
+            return extRes;
+          }
+          await native.deleteManagedPathAsync(outDir);
+          let foundCore: boolean = false;
+          const coreCandidates: string[] = [
+            `${stageDir}/system/priv-app/GmsCore/GmsCore.apk`,
+            `${stageDir}/microg_layer14/system/priv-app/GmsCore/GmsCore.apk`,
+            `${stageDir}/GmsCore.apk`,
+          ];
+          for (let ci: number = 0; ci < coreCandidates.length; ci++) {
+            if (pathExistsSync(coreCandidates[ci])) {
+              copyFileSync(coreCandidates[ci], `${outDir}/system/priv-app/GmsCore/GmsCore.apk`);
+              foundCore = true;
+              break;
+            }
+          }
+          const storeCandidates: string[] = [
+            `${stageDir}/system/priv-app/Phonesky/Phonesky.apk`,
+            `${stageDir}/microg_layer14/system/priv-app/Phonesky/Phonesky.apk`,
+            `${stageDir}/Phonesky.apk`,
+            `${stageDir}/FakeStore.apk`,
+          ];
+          for (let si: number = 0; si < storeCandidates.length; si++) {
+            if (pathExistsSync(storeCandidates[si])) {
+              copyFileSync(storeCandidates[si], `${outDir}/system/priv-app/Phonesky/Phonesky.apk`);
+              break;
+            }
+          }
+          const gsfCandidates: string[] = [
+            `${stageDir}/system/priv-app/GsfProxy/GsfProxy.apk`,
+            `${stageDir}/microg_layer14/system/priv-app/GsfProxy/GsfProxy.apk`,
+            `${stageDir}/GsfProxy.apk`,
+          ];
+          for (let gi: number = 0; gi < gsfCandidates.length; gi++) {
+            if (pathExistsSync(gsfCandidates[gi])) {
+              copyFileSync(gsfCandidates[gi], `${outDir}/system/priv-app/GsfProxy/GsfProxy.apk`);
+              break;
+            }
+          }
+          await native.deleteManagedPathAsync(stageDir);
+          if (!foundCore) {
+            return `ERR:${tr('未在压缩包内找到 GmsCore.apk，请确认 microG 包格式正确', 'GmsCore.apk not found in archive. Verify the microG package.')}`;
+          }
+          writeTextFileSync(`${outDir}/system/etc/permissions/privapp-permissions-microg.xml`, MICROG_PRIVAPP_XML);
+          writeTextFileSync(`${outDir}/.microg_ready`, `imported_archive=${Date.now()}\n`);
+        }
+        onProgress({
+          itemId: itemId,
+          phase: 'done',
+          percent: 100,
+          receivedMb: szMb,
+          totalMb: szMb,
+          detail: tr('microG 本地导入完成', 'microG local import completed'),
+        });
+        return 'OK';
+      } catch (e) {
+        try { fileIo.unlinkSync(tmpArchive); } catch (_e3) {}
+        await native.deleteManagedPathAsync(stageDir);
+        return `ERR:${tr(`本地导入失败：${formatErrorMsg(e)}`, `Local import failed: ${formatErrorMsg(e)}`)}`;
+      } finally {
+        this.activeItemId = '';
+      }
+    }
+
     const label: string = itemId === 'redroid14_3264'
       ? tr('Android 14 兼容版（32/64 位）', 'Android 14 Compatible (32/64-bit)')
       : tr('Android 14 标准版（64 位）', 'Android 14 Standard (64-bit)');
@@ -1150,15 +1353,19 @@ class ImageManagerService {
         });
         return 'CANCELLED';
       }
+      const isGmsItem: boolean = itemId === 'gms_full' || itemId === 'gms_microg';
+      const friendlyMsg: string = isGmsItem
+        ? tr(`${msg}（若国内网络无法直连，请点击「从本地导入」载入已下载的扩展包）`, `${msg} (If blocked by network, use "Import Local" instead)`)
+        : msg;
       onProgress({
         itemId: itemId,
         phase: 'error',
         percent: 0,
         receivedMb: 0,
         totalMb: 0,
-        detail: tr(`下载失败：${msg}`, `Download failed: ${msg}`),
+        detail: tr(`下载失败：${friendlyMsg}`, `Download failed: ${friendlyMsg}`),
       });
-      return `ERR:${msg}`;
+      return `ERR:${friendlyMsg}`;
     } finally {
       this.activeItemId = '';
       this.activeReq = undefined;

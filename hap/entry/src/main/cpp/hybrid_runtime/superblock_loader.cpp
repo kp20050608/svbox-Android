@@ -113,6 +113,7 @@ static void populateHostApi(SvboxSbHostApiV1& api) {
     api.resolve_fast_native  = svboxHrResolveFastNative;
     api.fast_arena_malloc    = arenaFastMallocReg;
     api.fast_arena_free      = arenaFastFreeReg;
+    api.is_live_aot_kernel   = svboxHrIsLiveAotKernel;
 }
 
 static const SvboxSuperblockPackV1* tryLoadPieElf(const char* path) {

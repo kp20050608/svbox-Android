@@ -213,6 +213,7 @@ export interface HostCapabilityInfo {
   executionTierDetail?: string;
   wasmCacheEnabled?: boolean;
   tier1HwAvailable?: boolean;
+  wcmAvailable?: boolean;
   tier2HwAvailable?: boolean;
   phoneTargetBuild?: boolean;
 }

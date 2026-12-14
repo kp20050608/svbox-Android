@@ -15,8 +15,12 @@ import {
   formatMbToGb,
   getHostCapability,
   isPcDevice,
+  isPhoneStandaloneOnlyMode,
+  isWcmNativeTestAvailable,
   isSystemFreeformWindow,
-  requiresSameAspectResolution
+  requiresSameAspectResolution,
+  supportsFreeformAppWindow,
+  supportsMultiOpenWall
 } from '../common/DeviceProfile';
 import {
   ControlSize,
@@ -170,6 +174,7 @@ export struct DeviceSettingsSheet {
   onResetGmsCache: () => void = (): void => {};
   onOpenFirmwareManager: (highlightId: string) => void = (_highlightId: string): void => {};
   onOpenBenchmark: () => void = (): void => {};
+  onOpenAotPrecompile: () => void = (): void => {};
 
   @StorageProp('appLang') appLang: string = getAppLang();
 
@@ -402,14 +407,20 @@ export struct DeviceSettingsSheet {
   }
 
   private getShortcutItems(): ShortcutRow[] {
-    return [
+    const rows: ShortcutRow[] = [
       { action: tr('返回上一级', 'Go Back', this.appLang), keys: tr('Esc / 顶栏返回按钮', 'Esc / Top Bar Back', this.appLang) },
       { action: tr('回到桌面', 'Go Home', this.appLang), keys: tr('顶栏主页按钮', 'Top Bar Home', this.appLang) },
       { action: tr('切换多任务', 'Recent Apps', this.appLang), keys: tr('顶栏多任务按钮', 'Top Bar Recents', this.appLang) },
       { action: tr('横竖屏切换', 'Rotate Screen', this.appLang), keys: tr('顶栏旋转按钮', 'Top Bar Rotate', this.appLang) },
       { action: tr('鼠标滚轮滚动页面', 'Scroll with Mouse Wheel', this.appLang), keys: tr('滚轮上下滚动', 'Scroll Wheel Up/Down', this.appLang) },
-      { action: tr('将当前应用拆出为融合窗口', 'Pop Out App to Fusion Window', this.appLang), keys: tr('顶栏「拆出」按钮', 'Top Bar Pop-out Button', this.appLang) },
     ];
+    if (supportsFreeformAppWindow(this.hostCap)) {
+      rows.push({
+        action: tr('将当前应用拆出为融合窗口', 'Pop Out App to Fusion Window', this.appLang),
+        keys: tr('顶栏「拆出」按钮', 'Top Bar Pop-out Button', this.appLang),
+      });
+    }
+    return rows;
   }
 
   private formatResolutionPresetLabel(item: ResolutionPresetItem): string {
@@ -1367,7 +1378,8 @@ export struct DeviceSettingsSheet {
       .border({ width: 0.6, color: $r('sys.color.comp_divider') })
       .alignItems(HorizontalAlign.Start)
 
-      // 32-bit App Compatibility Acceleration Panel
+      // 32-bit App Compatibility Acceleration Panel (PC / Tablet 32/64-bit mode only; hidden in Phone 64-bit-only mode)
+      if (!isPhoneStandaloneOnlyMode(this.hostCap)) {
       Column({ space: Spacing.MD }) {
         Row({ space: Spacing.SM }) {
           Text(tr('32 位应用加速引擎', '32-bit App Accelerator', this.appLang))
@@ -1646,6 +1658,7 @@ export struct DeviceSettingsSheet {
       .backgroundColor($r('sys.color.comp_background_primary'))
       .border({ width: 0.6, color: $r('sys.color.comp_divider') })
       .alignItems(HorizontalAlign.Start)
+      }
 
       // Execution Engine & Built-in Performance Benchmark
       Column({ space: Spacing.MD }) {
@@ -1705,26 +1718,47 @@ export struct DeviceSettingsSheet {
             this.onOpenBenchmark();
           })
 
-          Button(
-            this.showAdvancedEngine
-              ? tr('收起高级引擎选项', 'Hide Advanced Engine Options', this.appLang)
-              : tr('高级引擎选项（开发者）', 'Advanced Engine (Dev)', this.appLang),
-            { type: ButtonType.Capsule }
-          )
-            .height(ControlSize.BTN_SM)
-            .padding({ left: Spacing.MD, right: Spacing.MD })
-            .fontSize(FontSize.CAPTION)
-            .fontColor($r('sys.color.font_secondary'))
-            .backgroundColor($r('sys.color.comp_background_tertiary'))
-            .onClick(() => {
-              this.animateOption(() => {
-                this.showAdvancedEngine = !this.showAdvancedEngine;
-              });
-            })
+          Button({ type: ButtonType.Capsule }) {
+            Row({ space: Spacing.XS + 2 }) {
+              SymbolGlyph($r('sys.symbol.bolt_fill'))
+                .fontSize(IconSize.XS)
+                .fontColor([$r('sys.color.icon_emphasize')])
+              Text(tr('应用预编译加速', 'App Precompile (AOT)', this.appLang))
+                .fontSize(FontSize.CAPTION)
+                .fontWeight(FontWeight.Medium)
+                .fontColor($r('sys.color.font_emphasize'))
+            }
+          }
+          .height(ControlSize.BTN_SM)
+          .padding({ left: Spacing.MD, right: Spacing.MD })
+          .backgroundColor($r('sys.color.comp_emphasize_tertiary'))
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
+          .onClick(() => {
+            this.onOpenAotPrecompile();
+          })
+
+          if (!isPhoneStandaloneOnlyMode()) {
+            Button(
+              this.showAdvancedEngine
+                ? tr('收起高级引擎选项', 'Hide Advanced Engine Options', this.appLang)
+                : tr('高级引擎选项（开发者）', 'Advanced Engine (Dev)', this.appLang),
+              { type: ButtonType.Capsule }
+            )
+              .height(ControlSize.BTN_SM)
+              .padding({ left: Spacing.MD, right: Spacing.MD })
+              .fontSize(FontSize.CAPTION)
+              .fontColor($r('sys.color.font_secondary'))
+              .backgroundColor($r('sys.color.comp_background_tertiary'))
+              .onClick(() => {
+                this.animateOption(() => {
+                  this.showAdvancedEngine = !this.showAdvancedEngine;
+                });
+              })
+          }
         }
         .width('100%')
 
-        if (this.showAdvancedEngine) {
+        if (this.showAdvancedEngine || isPhoneStandaloneOnlyMode()) {
           Divider().color($r('sys.color.comp_divider')).opacity(0.35)
 
           Flex({
@@ -1732,21 +1766,33 @@ export struct DeviceSettingsSheet {
             space: { main: { value: Spacing.SM, unit: LengthUnit.VP }, cross: { value: Spacing.SM, unit: LengthUnit.VP } }
           }) {
             SettingsOptionPill({
-              label: tr('原生运行（推荐 / 坚盾兼容）', 'Native (Recommended / Shield Safe)', this.appLang),
-              active: normalizeExecutionMode(this.draftExecutionMode) === 'native',
-              onTap: () => { this.animateOption(() => { this.draftExecutionMode = 'native'; }); }
-            })
-            SettingsOptionPill({
-              label: tr('混合 JIT（FORT 加速）', 'Hybrid JIT (FORT)', this.appLang),
+              label: tr('FORT 混合加速', 'FORT Hybrid Acceleration', this.appLang),
               active: normalizeExecutionMode(this.draftExecutionMode) === 'hybrid_jit',
               onTap: () => { this.animateOption(() => { this.draftExecutionMode = 'hybrid_jit'; }); }
+            })
+            SettingsOptionPill({
+              label: tr('无加速模式（纯解释对比）', 'No-Accel (Interpreter)', this.appLang),
+              active: normalizeExecutionMode(this.draftExecutionMode) === 'no_accel',
+              onTap: () => { this.animateOption(() => { this.draftExecutionMode = 'no_accel'; }); }
+            })
+            if (isWcmNativeTestAvailable(this.hostCap)) {
+              SettingsOptionPill({
+                label: tr('原生直通（WCM 对比测试）', 'Native Direct (WCM Test)', this.appLang),
+                active: normalizeExecutionMode(this.draftExecutionMode) === 'native_wcm',
+                onTap: () => { this.animateOption(() => { this.draftExecutionMode = 'native_wcm'; }); }
+              })
+            }
+            SettingsOptionPill({
+              label: tr('坚盾纯签名（仅系统库）', 'Shield Signed-Only', this.appLang),
+              active: normalizeExecutionMode(this.draftExecutionMode) === 'native',
+              onTap: () => { this.animateOption(() => { this.draftExecutionMode = 'native'; }); }
             })
           }
           .width('100%')
 
           Text(tr(
-            '原生运行：系统与已签名库以 1.0× 原生执行，零 JIT，完全兼容坚盾守护模式（未签名第三方库将被拦截提示）。\n混合 JIT（FORT）：在原生运行基础上启用 FORT Wasm 桥接与缓存加速，兼容含未签名原生库的应用与游戏；开启坚盾守护或无 FORT 权限时自动锁定原生运行。修改后需重启设备生效。',
-            'Native: 1.0x native execution with zero JIT, fully compatible with Shield Mode (unsigned native libs are blocked with notice).\nHybrid JIT (FORT): adds FORT Wasm bridge + cache for third-party unsigned native libraries; auto-locks to Native when Shield Mode is on or FORT is unavailable. Restart device to apply.',
+            'FORT 混合加速（推荐）：0-WCM 手机架构，开启 FORT 预编译缓存加速与硬件视频解码直通。\n无加速模式（纯解释对比）：关闭 FORT 加速，第三方原生库以纯解释方式运行，用于对照加速前后差异。\n原生直通（WCM 对比测试，仅本机测试包可见）：1.0× 原生直通执行全部第三方库，用于排查 Vulkan/兼容性对照。\n坚盾纯签名：仅允许已签名系统库，刻意拒绝第三方未签名 .so（坚盾守护模式）。修改后需重启设备生效。',
+            'FORT Hybrid Acceleration (Recommended): 0-WCM phone architecture with FORT AOT cache and hardware video decode.\nNo-Accel (Interpreter): disables FORT acceleration and runs third-party native libs in pure interpreter mode.\nNative Direct (WCM Test, local test build only): 1.0x native direct execution for Vulkan/compatibility A/B testing.\nShield Signed-Only: allows only signed system libs and denies unsigned third-party .so. Restart device to apply.',
             this.appLang
           ))
             .fontSize(FontSize.MICRO)
@@ -1788,23 +1834,29 @@ export struct DeviceSettingsSheet {
         .width('100%')
 
         Text(
-          this.draftRunMode === 'multiwindow'
+          !supportsFreeformAppWindow(this.hostCap)
             ? tr(
-                '当前设备已绑定为「融合模式」，启动后后台静默运行并自动切到应用列表，点击应用即开独立窗口。如需更换绑定设备，请停止后在「应用设置」中调整。',
-                'This device is bound to Fusion Mode: it boots silently in the background and opens Android apps in standalone windows. Stop it first to reassign in App Settings.',
+                '手机模式当前固定使用「传统模拟器（独立窗口）」运行完整安卓桌面，自由窗口与融合多窗模式将在后续版本开放。',
+                'Phone Mode currently runs in Traditional Emulator (Standalone Window) mode only. Freeform and Fusion windows will open in a future release.',
                 this.appLang
               )
-            : tr(
-                '当前设备以「传统模式」运行完整安卓桌面。如需将本设备切换为「融合模式」（全局限 1 台），请前往「应用设置」指定。',
-                'This device runs a full Android desktop in Classic Mode. To assign Fusion Mode (max 1 device), go to App Settings.',
-                this.appLang
-              )
+            : (this.draftRunMode === 'multiwindow'
+              ? tr(
+                  '当前设备已绑定为「应用融合（自由窗口）」，启动后后台静默运行并自动切到应用列表，点击应用即开独立窗口。如需更换绑定设备，请停止后在「应用设置」中调整。',
+                  'This device is bound to App Fusion (Freeform): it boots silently in the background and opens Android apps in standalone windows. Stop it first to reassign in App Settings.',
+                  this.appLang
+                )
+              : tr(
+                  '当前设备以「传统模拟器（独立窗口）」运行完整安卓桌面。如需将本设备切换为「应用融合（自由窗口）」（全局限 1 台），请前往「应用设置」指定。',
+                  'This device runs a full Android desktop in Classic Emulator mode. To assign App Fusion mode (max 1 device), go to App Settings.',
+                  this.appLang
+                ))
         )
           .fontSize(FontSize.MICRO)
           .fontColor($r('sys.color.font_tertiary'))
           .lineHeight(17)
 
-        if (this.draftRunMode !== 'multiwindow') {
+        if (this.draftRunMode !== 'multiwindow' && supportsMultiOpenWall(this.hostCap)) {
           Divider().color($r('sys.color.comp_divider')).opacity(0.35)
 
           Column({ space: Spacing.XS }) {
@@ -2964,12 +3016,14 @@ export struct DeviceSettingsSheet {
             (this.draftGpuMode === 'vulkan' ? tr('（硬件加速）', ' (Hardware)', this.appLang) : ''),
           compact: this.isCompact()
         })
-        Divider().color($r('sys.color.comp_divider')).opacity(0.3)
-        SettingsDiagRow({
-          label: tr('32 位加速', '32-bit Engine', this.appLang),
-          textVal: this.formatTranslatorBadge(),
-          compact: this.isCompact()
-        })
+        if (!isPhoneStandaloneOnlyMode(this.hostCap)) {
+          Divider().color($r('sys.color.comp_divider')).opacity(0.3)
+          SettingsDiagRow({
+            label: tr('32 位加速', '32-bit Engine', this.appLang),
+            textVal: this.formatTranslatorBadge(),
+            compact: this.isCompact()
+          })
+        }
         Divider().color($r('sys.color.comp_divider')).opacity(0.3)
         SettingsDiagRow({
           label: tr('执行引擎', 'Execution Engine', this.appLang),

@@ -143,6 +143,7 @@ export default class EntryAbility extends UIAbility {
       return;
     }
     if (stopInstStr.length > 0 && autoStr.length === 0) {
+      native.daemonStopAsync(stopInstStr).catch(() => {});
       native.sendInstanceCtrlAsync(this.context.tempDir, stopInstStr, 'STOP', 15000).catch(() => {});
       return;
     }
@@ -195,13 +196,20 @@ export default class EntryAbility extends UIAbility {
         syscallStr === 'hybrid' || syscallStr === 'inline') {
       AppStorage.setOrCreate<string>('requestedSyscallMode', syscallStr);
     }
-    if (execModeStr === 'native' || execModeStr === 'hybrid_jit' || execModeStr === 'hybrid' ||
+    if (execModeStr === 'native' || execModeStr === 'native_wcm' || execModeStr === 'wcm' ||
+        execModeStr === 'hybrid_jit' || execModeStr === 'hybrid' ||
+        execModeStr === 'no_accel' || execModeStr === 'noaccel' || execModeStr === 'interpreter' ||
         execModeStr === 'auto' || execModeStr === 'tier1_native' ||
         execModeStr === 'tier1s_signed_hsp' ||
         execModeStr === 'tier2_wasm_jit' || execModeStr === 'tier2_wasm_nocache' ||
         execModeStr === 'tier3_zero_jit') {
-      const normExec: string = (execModeStr === 'hybrid_jit' || execModeStr === 'hybrid' ||
-        execModeStr === 'tier2_wasm_jit' || execModeStr === 'tier2_wasm_nocache') ? 'hybrid_jit' : 'native';
+      const normExec: string = (execModeStr === 'native_wcm' || execModeStr === 'wcm')
+        ? 'native_wcm'
+        : ((execModeStr === 'no_accel' || execModeStr === 'noaccel' ||
+            execModeStr === 'interpreter' || execModeStr === 'tier3_zero_jit')
+          ? 'no_accel'
+          : ((execModeStr === 'hybrid_jit' || execModeStr === 'hybrid' ||
+              execModeStr === 'tier2_wasm_jit' || execModeStr === 'tier2_wasm_nocache') ? 'hybrid_jit' : 'native'));
       AppStorage.setOrCreate<string>('requestedExecutionMode', normExec);
       native.setExecutionMode(normExec);
     }

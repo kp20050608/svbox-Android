@@ -8,6 +8,7 @@
 #include "shared_app_pool.h"
 #include "userspace_exec.h"
 #include "ohos_bridge/audio_bridge.h"
+#include "ohos_bridge/avcodec_bridge.h"
 #include "ohos_bridge/gpu_bridge.h"
 #include "ohos_bridge/input_bridge.h"
 #include "ohos_bridge/sched_qos.h"
@@ -2469,6 +2470,17 @@ std::vector<std::string> AndroidRuntime::BaseSvboxArgs(bool includeStorageSubmou
             args.push_back("4");
             args.push_back("--hybrid-arena-min-uid");
             args.push_back("10000");
+        } else if (activeHybridInterpreterOnly_.load() && FileExists(bridgePath)) {
+            // Built-in No-Acceleration mode: run unsigned third-party .so via in-process interpreter only
+            // (no FORT Wasm JIT server / no --hybrid-rpc-sock) for direct before/after JIT comparison.
+            args.push_back("--ro-exec-policy");
+            args.push_back("hybrid");
+            args.push_back("--hybrid-bridge");
+            args.push_back(bridgePath);
+            args.push_back("--hybrid-arena-gb");
+            args.push_back("4");
+            args.push_back("--hybrid-arena-min-uid");
+            args.push_back("10000");
         } else {
             args.push_back("--ro-exec-policy");
             args.push_back("strict");
@@ -3128,6 +3140,7 @@ int32_t AndroidRuntime::ReapOrphans(const std::string& sandboxFilesDir) {
             "svbox-audio-service",
             "svbox-cameraserver",
             "svbox-sensors-service",
+            "svbox-codec2-service",
             "/bin/svbox",
             "qemu-arm",
             "app_process64",
@@ -3479,6 +3492,9 @@ std::string AndroidRuntime::Start(const std::string& sandboxTempDir,
     }
     if (swcodecThread_.joinable()) {
         swcodecThread_.join();
+    }
+    if (hwcodecThread_.joinable()) {
+        hwcodecThread_.join();
     }
     if (lmkdThread_.joinable()) {
         lmkdThread_.join();
@@ -4960,6 +4976,52 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
         memProps += "dalvik.vm.usejit=false\n";
         memProps += "dalvik.vm.usejitprofiles=true\n";
         memProps += "dalvik.vm.appimageformat=lz4\n";
+
+        // Self-heal any previously generated unsigned `dex2oat -m speed` .odex (> 1 MiB) on real apps:
+        // unsigned app .odex triggers millions of libart.so/boot.oat -> .odex SIGSEGV traps (ANR / white-screen).
+        // Removing oversized .odex + .art restores 100% native signed libart.so mterp immediately on boot.
+        auto purgeSpeedOdexInAppDir = [&](const std::string& pkgDir, const std::string& dirName) {
+            if (dirName.rfind("org.svbox.bench", 0) == 0) return;
+            std::string oatDir = pkgDir + "/oat/arm64";
+            DIR* od = opendir(oatDir.c_str());
+            if (!od) return;
+            bool purgedAny = false;
+            while (struct dirent* de = readdir(od)) {
+                std::string fn = de->d_name;
+                if (fn.size() <= 5 || fn.compare(fn.size() - 5, 5, ".odex") != 0) continue;
+                std::string full = oatDir + "/" + fn;
+                struct stat st{};
+                if (stat(full.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size > (1024 * 1024)) {
+                    (void)unlink(full.c_str());
+                    std::string art = oatDir + "/" + fn.substr(0, fn.size() - 5) + ".art";
+                    (void)unlink(art.c_str());
+                    purgedAny = true;
+                    OH_LOG_WARN(LOG_APP, "Self-healed unsigned speed odex (%{public}lld KiB): %{public}s",
+                                static_cast<long long>(st.st_size / 1024), full.c_str());
+                }
+            }
+            closedir(od);
+            (void)purgedAny;
+        };
+        std::string appRoot = dataBase_ + "/data/app";
+        if (DIR* d1 = opendir(appRoot.c_str())) {
+            while (struct dirent* e1 = readdir(d1)) {
+                if (e1->d_name[0] == '.') continue;
+                std::string p1 = appRoot + "/" + e1->d_name;
+                if (std::strncmp(e1->d_name, "~~", 2) == 0) {
+                    if (DIR* d2 = opendir(p1.c_str())) {
+                        while (struct dirent* e2 = readdir(d2)) {
+                            if (e2->d_name[0] == '.') continue;
+                            purgeSpeedOdexInAppDir(p1 + "/" + e2->d_name, e2->d_name);
+                        }
+                        closedir(d2);
+                    }
+                } else {
+                    purgeSpeedOdexInAppDir(p1, e1->d_name);
+                }
+            }
+            closedir(d1);
+        }
     } else {
         // Native WCM mode: enable ART JIT + JIT profiles and speed AOT on install
         // so freshly installed APKs immediately reach 100% native ARM64 speed without
@@ -5112,8 +5174,12 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
             hybridRpcSockPath_.clear();
         }
         activeHybridJit_.store(false);
+        activeHybridInterpreterOnly_.store(false);
         hybridJitServer_.Stop();
-        if (useSignedHsp && tierInfo.hybridJitActive) {
+        if (useSignedHsp && tierInfo.hybridInterpreterOnly) {
+            activeHybridInterpreterOnly_.store(true);
+            OH_LOG_WARN(LOG_APP, "Hybrid No-Accel mode active: in-process interpreter only (FORT JIT disabled)");
+        } else if (useSignedHsp && tierInfo.hybridJitActive) {
             MkdirP(runBase_ + "/ipc");
             MkdirP(dataBase_ + "/cache/hybrid_wcache");
             MkdirP(dataBase_ + "/cache/aot_decrypted_snapshots");
@@ -5125,6 +5191,14 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
             hcfg.wasmCacheDir = dataBase_ + "/cache/hybrid_wcache";
             hcfg.aotSnapshotDir = dataBase_ + "/cache/aot_decrypted_snapshots";
             hcfg.androidDataDir = dataBase_ + "/data";
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (gmsMode_ == "microg" && !microgLayerDir_.empty()) {
+                    hcfg.gmsLayerDir = microgLayerDir_;
+                } else if (enableGms_.load() && gmsMode_ != "microg" && !gmsLayerDir_.empty()) {
+                    hcfg.gmsLayerDir = gmsLayerDir_;
+                }
+            }
             hcfg.signedManifestPath = signedManifestSrc_;
             hcfg.execDenyLogPath = denyPath;
             hcfg.inProcess = false;
@@ -5139,10 +5213,16 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
                     OH_LOG_WARN(LOG_APP, "Hybrid JIT FORT active (l2b=%{public}d, sock=%{public}s, detail=%{public}s)",
                                 hs.l2bReady ? 1 : 0, hcfg.sockPath.c_str(), hs.detail.c_str());
                 } else {
-                    OH_LOG_WARN(LOG_APP, "Hybrid JIT FORT probe negative -> locking strict native (%{public}s)",
+                    OH_LOG_WARN(LOG_APP, "Hybrid JIT FORT probe negative -> falling back to in-process hybrid interpreter (%{public}s)",
                                 hs.detail.c_str());
                     hybridJitServer_.Stop();
+                    if (FileExists("/data/storage/el1/bundle/libs/arm64/libsvbox_hybrid_bridge.so")) {
+                        activeHybridInterpreterOnly_.store(true);
+                    }
                 }
+            } else if (FileExists("/data/storage/el1/bundle/libs/arm64/libsvbox_hybrid_bridge.so")) {
+                OH_LOG_WARN(LOG_APP, "Hybrid JIT server failed to start -> falling back to in-process hybrid interpreter");
+                activeHybridInterpreterOnly_.store(true);
             }
         }
     }
@@ -5165,6 +5245,14 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
                 : line.substr(tab + 1, tab2 - (tab + 1));
             std::string sliceSuffix = (tab2 == std::string::npos) ? std::string() : line.substr(tab2);
             std::string hostSo = signedHspLibsDir_ + "/" + soName;
+            // Allow entry-HAP pre-signed overrides for updated vendor GPU/HAL libs
+            if (guestPath == "/vendor/lib64/hw/gralloc.ranchu.so") {
+                const std::string ov = "/data/storage/el1/bundle/libs/arm64/libsvbox_gralloc_ranchu.so";
+                if (FileExists(ov)) hostSo = ov;
+            } else if (guestPath == "/vendor/lib64/lib_renderControl_enc.so") {
+                const std::string ov = "/data/storage/el1/bundle/libs/arm64/libsvbox_renderControl_enc.so";
+                if (FileExists(ov)) hostSo = ov;
+            }
             if (FileExists(hostSo)) {
                 mapOut += guestPath;
                 mapOut.push_back('\t');
@@ -5191,6 +5279,13 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
         if (FileExists(benchHostSo)) {
             mapOut += "/data/local/tmp/svbox_bench_guest\t";
             mapOut += benchHostSo;
+            mapOut.push_back('\n');
+            ++mappedCount;
+        }
+        const std::string codec2HostSo = "/data/storage/el1/bundle/libs/arm64/libsvbox_codec2_service.so";
+        if (FileExists(codec2HostSo)) {
+            mapOut += "/vendor/bin/hw/svbox-codec2-service\t";
+            mapOut += codec2HostSo;
             mapOut.push_back('\n');
             ++mappedCount;
         }
@@ -5543,6 +5638,76 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
                       "</manifest>\n");
             chmod(xml.c_str(), 0644);
         }
+        // Keep overlayfs copies of entry-HAP GPU overrides in sync with ro_file_map
+        {
+            const std::string grOv = "/data/storage/el1/bundle/libs/arm64/libsvbox_gralloc_ranchu.so";
+            if (FileExists(grOv)) {
+                MkdirP(injectLayer_ + "/vendor/lib64/hw");
+                const std::string dst = injectLayer_ + "/vendor/lib64/hw/gralloc.ranchu.so";
+                if (CopyRegularFile(grOv, dst)) chmod(dst.c_str(), 0644);
+            }
+            const std::string rcOv = "/data/storage/el1/bundle/libs/arm64/libsvbox_renderControl_enc.so";
+            if (FileExists(rcOv)) {
+                MkdirP(injectLayer_ + "/vendor/lib64");
+                const std::string dst = injectLayer_ + "/vendor/lib64/lib_renderControl_enc.so";
+                if (CopyRegularFile(rcOv, dst)) chmod(dst.c_str(), 0644);
+            }
+        }
+        // Android 14 Hardware Codec2 HAL -> HarmonyOS AVCodec Kit (OH_VideoDecoder)
+        {
+            const std::string codec2HostSo = "/data/storage/el1/bundle/libs/arm64/libsvbox_codec2_service.so";
+            if (FileExists(codec2HostSo)) {
+                MkdirP(injectLayer_ + "/vendor/bin/hw");
+                const std::string dst = injectLayer_ + "/vendor/bin/hw/svbox-codec2-service";
+                if (CopyRegularFile(codec2HostSo, dst)) {
+                    chmod(dst.c_str(), 0755);
+                }
+                MkdirP(injectLayer_ + "/vendor/etc/vintf/manifest");
+                const std::string vintfXml = injectLayer_ + "/vendor/etc/vintf/manifest/svbox-codec2.xml";
+                WriteFile(vintfXml,
+                          "<manifest version=\"1.0\" type=\"device\">\n"
+                          "    <hal format=\"hidl\">\n"
+                          "        <name>android.hardware.media.c2</name>\n"
+                          "        <transport>hwbinder</transport>\n"
+                          "        <fqname>@1.2::IComponentStore/default</fqname>\n"
+                          "    </hal>\n"
+                          "</manifest>\n");
+                chmod(vintfXml.c_str(), 0644);
+                const std::string codecsXml = injectLayer_ + "/vendor/etc/media_codecs.xml";
+                WriteFile(codecsXml,
+                          "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+                          "<MediaCodecs>\n"
+                          "    <Settings>\n"
+                          "        <Setting name=\"max-video-encoder-input-buffers\" value=\"11\" />\n"
+                          "    </Settings>\n"
+                          "    <Decoders>\n"
+                          "        <MediaCodec name=\"c2.svbox.avc.decoder\" type=\"video/avc\" rank=\"1\">\n"
+                          "            <Alias name=\"OMX.hisi.video.decoder.avc\" />\n"
+                          "            <Limit name=\"size\" min=\"16x16\" max=\"4096x2304\" />\n"
+                          "            <Limit name=\"alignment\" value=\"2x2\" />\n"
+                          "            <Limit name=\"block-size\" value=\"16x16\" />\n"
+                          "            <Limit name=\"block-count\" range=\"1-36864\" />\n"
+                          "            <Limit name=\"blocks-per-second\" range=\"1-2211840\" />\n"
+                          "            <Limit name=\"bitrate\" range=\"1-120000000\" />\n"
+                          "            <Limit name=\"concurrent-instances\" max=\"16\" />\n"
+                          "            <Feature name=\"adaptive-playback\" />\n"
+                          "        </MediaCodec>\n"
+                          "        <MediaCodec name=\"c2.svbox.hevc.decoder\" type=\"video/hevc\" rank=\"1\">\n"
+                          "            <Alias name=\"OMX.hisi.video.decoder.hevc\" />\n"
+                          "            <Limit name=\"size\" min=\"16x16\" max=\"4096x2304\" />\n"
+                          "            <Limit name=\"alignment\" value=\"2x2\" />\n"
+                          "            <Limit name=\"block-size\" value=\"8x8\" />\n"
+                          "            <Limit name=\"block-count\" range=\"1-147456\" />\n"
+                          "            <Limit name=\"blocks-per-second\" range=\"1-8847360\" />\n"
+                          "            <Limit name=\"bitrate\" range=\"1-120000000\" />\n"
+                          "            <Limit name=\"concurrent-instances\" max=\"16\" />\n"
+                          "            <Feature name=\"adaptive-playback\" />\n"
+                          "        </MediaCodec>\n"
+                          "    </Decoders>\n"
+                          "</MediaCodecs>\n");
+                chmod(codecsXml.c_str(), 0644);
+            }
+        }
         int gpuCopied = 0;
         if (useGfx) {
             if (gpuGuestDir_.empty()) {
@@ -5639,6 +5804,7 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
     if (enableAudio_.load()) {
         AudioBridge::Instance().Start(ipcDir + "/audio.sock");
     }
+    ohos_bridge::AvcodecBridge::Instance().Start(ipcDir + "/avcodec.sock", ipcDir + "/avcodec_status.json");
     UsbBridge::Instance().Start(sockDir + "/usb_001_002.sock", sockDir + "/ttyusb0.sock");
     if (useGfx) {
         HwcRenderer::Instance().ClearWindow();
@@ -5669,6 +5835,12 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
     WaitForFile(sockDir + "/input_gamepad.sock", 500);
     WaitForFile(sockDir + "/usb_001_002.sock", 500);
     WaitForFile(sockDir + "/ttyusb0.sock", 500);
+    {
+        char vaDiag[960] = {};
+        FormatSvboxVaMapsDiag(vaDiag, sizeof(vaDiag));
+        OH_LOG_WARN(LOG_APP, "Pre-spawn VA diag (pid=%{public}d): %{public}s",
+                    static_cast<int>(getpid()), vaDiag);
+    }
 
     // 3. Start servicemanager & hwservicemanager
     auto runSvbox = [&](const std::string& tag,
@@ -6042,6 +6214,45 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
                 }
             });
         }
+        // Android 14 Hardware Codec2 HAL (android.hardware.media.c2@1.2::IComponentStore/default -> HarmonyOS AVCodec VPU).
+        if (FileExists(injectLayer_ + "/vendor/bin/hw/svbox-codec2-service")) {
+            const std::string c2LdPath =
+                "LD_LIBRARY_PATH=/system/lib64:/vendor/lib64:/apex/com.android.media.swcodec/lib64";
+            pid_t hwPid = runSvbox("svbox_codec2", { "-e", c2LdPath, "vendor/bin/hw/svbox-codec2-service" });
+            SleepCancelableMs(15);
+            if (hwcodecThread_.joinable()) {
+                hwcodecThread_.join();
+            }
+            hwcodecThread_ = std::thread([this, hwPid, logDir, c2LdPath]() {
+                pid_t curPid = hwPid;
+                int respawns = 0;
+                while (running_.load() && curPid > 0) {
+                    if (!SleepCancelableMs(300)) break;
+                    if (!running_.load()) break;
+                    int st = 0;
+                    pid_t r = waitpid(curPid, &st, WNOHANG);
+                    if (r == curPid || (r < 0 && errno == ECHILD)) {
+                        if (!running_.load()) break;
+                        if (respawns >= 10) {
+                            OH_LOG_WARN(LOG_APP, "svbox-codec2-service exited too many times (%d); stopping supervisor", respawns);
+                            break;
+                        }
+                        ++respawns;
+                        OH_LOG_WARN(LOG_APP, "svbox-codec2-service (pid=%{public}d, status=0x%{public}x) exited; respawning (#%{public}d)",
+                                    static_cast<int>(curPid), st, respawns);
+                        if (!SleepCancelableMs(500)) break;
+                        if (!running_.load()) break;
+                        std::vector<std::string> argv = BaseSvboxArgs();
+                        argv.push_back("-e");
+                        argv.push_back(c2LdPath);
+                        argv.push_back("--");
+                        argv.push_back("vendor/bin/hw/svbox-codec2-service");
+                        curPid = Spawn(argv, true, logDir + "/svbox_codec2.log");
+                        if (curPid <= 0) break;
+                    }
+                }
+            });
+        }
         // Android 14 software Codec2 HAL (android.hardware.media.c2@1.0::IComponentStore/software).
         // Prevents StorageManagerService's MediaCodecList init from deadlocking its Handler thread
         // before H_BOOT_COMPLETED / H_COMPLETE_UNLOCK_USER / emulated;0 auto-mount.
@@ -6067,7 +6278,7 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
                             break;
                         }
                         ++respawns;
-                        OH_LOG_WARN(LOG_APP, "mediaswcodec (pid=%d, status=0x%x) exited; respawning (#%d)",
+                        OH_LOG_WARN(LOG_APP, "mediaswcodec (pid=%{public}d, status=0x%{public}x) exited; respawning (#%{public}d)",
                                     static_cast<int>(curPid), st, respawns);
                         if (!SleepCancelableMs(500)) break;
                         if (!running_.load()) break;
@@ -6313,7 +6524,17 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
                             return false;
                         }
                     }
-                    SetStatus("Zygote64 启动异常退出，请点击重启设备");
+                    int exitCode = WIFEXITED(zst) ? WEXITSTATUS(zst) : -1;
+                    bool isUexecTrampExit = hits.empty() &&
+                        (exitCode == 123 || exitCode == 124 || exitCode == 125 || exitCode == 126 ||
+                         (exitCode >= 159 && exitCode <= 250));
+                    if (isUexecTrampExit) {
+                        char tagBuf[64];
+                        snprintf(tagBuf, sizeof(tagBuf), "ERR_UEXEC_RESPAWN:0x%x", zst);
+                        SetStatus(tagBuf);
+                    } else {
+                        SetStatus("Zygote64 启动异常退出，请点击重启设备");
+                    }
                     return true;
                 }
                 return false;
@@ -6511,6 +6732,7 @@ std::string AndroidRuntime::Stop() {
     // Immediately stop host DisplayVk posting (lock-free) before guest teardown.
     GfxstreamBridge::Instance().SetVisible(false);
     activeHybridJit_.store(false);
+    activeHybridInterpreterOnly_.store(false);
     hybridJitServer_.Stop();
     FlushGuestStateBeforeStop();
     running_.store(false);
@@ -6616,6 +6838,7 @@ std::string AndroidRuntime::Stop() {
     HwcRenderer::Instance().Stop();
     InputBridge::Instance().Stop();
     AudioBridge::Instance().Stop();
+    ohos_bridge::AvcodecBridge::Instance().Stop();
     UsbBridge::Instance().Stop();
     if (dnsListenFd_ >= 0) {
         shutdown(dnsListenFd_, SHUT_RDWR);
@@ -6629,6 +6852,9 @@ std::string AndroidRuntime::Stop() {
     }
     if (swcodecThread_.joinable()) {
         swcodecThread_.join();
+    }
+    if (hwcodecThread_.joinable()) {
+        hwcodecThread_.join();
     }
     // Reap any straggler spawned by bootThread_/swcodecThread_ right as Stop() raced with startup.
     killAndReapPids();

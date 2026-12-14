@@ -31,6 +31,64 @@ export interface MemoryBudgetCheckResult {
 }
 
 let cachedFoldable: boolean | undefined = undefined;
+let cachedPhoneTargetBuild: boolean | undefined = undefined;
+let cachedWcmAvailable: boolean | undefined = undefined;
+
+/**
+ * Returns true when the current build has WCM (ALLOW_WRITABLE_CODE_MEMORY) active
+ * (e.g. PC 2in1 edition or local phoneLocal --with-wcm A/B test build).
+ * Always false on commercial 0-WCM Phone builds.
+ */
+export function isWcmNativeTestAvailable(cap?: HostCapabilityInfo | null): boolean {
+  if (cap && cap.wcmAvailable !== undefined) {
+    cachedWcmAvailable = cap.wcmAvailable === true;
+    AppStorage.setOrCreate<boolean>('wcmAvailable', cachedWcmAvailable);
+  }
+  if (cachedWcmAvailable !== undefined) {
+    return cachedWcmAvailable;
+  }
+  const stored: boolean | undefined = AppStorage.get<boolean>('wcmAvailable');
+  return stored === true;
+}
+
+/**
+ * Returns true when running in Phone Mode:
+ * - Built as the Phone target (`cap.phoneTargetBuild === true`, including phoneLocal test builds), OR
+ * - Running on a HarmonyOS phone or foldable form factor.
+ * Phone Mode is currently restricted to Traditional Emulator Standalone Window mode
+ * (Freeform / Fusion app windows will open in a future release).
+ */
+export function isPhoneStandaloneOnlyMode(cap?: HostCapabilityInfo | null): boolean {
+  if (cap && cap.phoneTargetBuild !== undefined) {
+    cachedPhoneTargetBuild = cap.phoneTargetBuild === true;
+    AppStorage.setOrCreate<boolean>('phoneTargetBuild', cachedPhoneTargetBuild);
+  }
+  if (cachedPhoneTargetBuild === true) {
+    return true;
+  }
+  const stored: boolean | undefined = AppStorage.get<boolean>('phoneTargetBuild');
+  if (stored === true) {
+    return true;
+  }
+  const form: DeviceFormFactor = getDeviceFormFactor();
+  return form === 'phone' || form === 'foldable';
+}
+
+/**
+ * Whether Fusion / Freeform standalone app windows (`AppWindowAbility`) are enabled.
+ * Enabled on PC & Tablet desktop builds; deferred to a future release in Phone Mode.
+ */
+export function supportsFreeformAppWindow(cap?: HostCapabilityInfo | null): boolean {
+  return !isPhoneStandaloneOnlyMode(cap);
+}
+
+/**
+ * Whether the embedded Multi-Open Wall host is available.
+ * Disabled in Phone Mode so devices always open in Traditional Emulator Standalone Window.
+ */
+export function supportsMultiOpenWall(cap?: HostCapabilityInfo | null): boolean {
+  return supportsConcurrentRunning() && !isPhoneStandaloneOnlyMode(cap);
+}
 
 function detectIsFoldable(): boolean {
   if (cachedFoldable !== undefined) {
@@ -196,7 +254,16 @@ export function getDeviceFormLabel(lang?: string): string {
 
 export function getHostCapability(filesDir: string): HostCapabilityInfo {
   try {
-    return native.getHostCapability(filesDir);
+    const cap: HostCapabilityInfo = native.getHostCapability(filesDir);
+    if (cap && cap.phoneTargetBuild !== undefined) {
+      cachedPhoneTargetBuild = cap.phoneTargetBuild === true;
+      AppStorage.setOrCreate<boolean>('phoneTargetBuild', cachedPhoneTargetBuild);
+    }
+    if (cap && cap.wcmAvailable !== undefined) {
+      cachedWcmAvailable = cap.wcmAvailable === true;
+      AppStorage.setOrCreate<boolean>('wcmAvailable', cachedWcmAvailable);
+    }
+    return cap;
   } catch (_e) {
     return {
       totalCores: 8,
@@ -222,14 +289,17 @@ export function formatPerfTierLabel(_tier: string, lang?: string): string {
 
 export function formatExecutionTierBadge(cap: HostCapabilityInfo | null | undefined, lang?: string): string {
   const tier: string = cap?.executionTier ?? '';
+  if (tier === 'no_accel') {
+    return tr('无加速（纯解释）', 'No-Accel', lang);
+  }
   if (tier === 'hybrid_jit') {
-    return tr('混合 JIT · FORT', 'Hybrid JIT · FORT', lang);
+    return tr('FORT 混合加速', 'FORT Hybrid', lang);
   }
   if (tier === 'tier1s_signed_hsp') {
-    return tr('原生运行 · 无 JIT', 'Native · Zero-JIT', lang);
+    return tr('原生安全运行', 'Native Safe Mode', lang);
   }
   if (tier === 'tier1_native') {
-    return tr('原生运行 · 1.0×', 'Native · 1.0x', lang);
+    return tr('原生直通', 'Native Direct', lang);
   }
   return '';
 }

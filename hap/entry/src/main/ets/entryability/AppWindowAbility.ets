@@ -4,7 +4,8 @@ import { KeyboardAvoidMode, window } from '@kit.ArkUI';
 import native from 'libentry.so';
 import { AndroidAppItem, AppWindowPref, appWindowPrefs, loadCachedAppList } from '../common/AppWindowPrefs';
 import { daemonClient } from '../common/DaemonClient';
-import { getDeviceFormFactor, isPcDevice } from '../common/DeviceProfile';
+import { getDeviceFormFactor, getHostCapability, isPcDevice, isPhoneStandaloneOnlyMode } from '../common/DeviceProfile';
+import { getAppBundleName } from '../common/UserDirHelper';
 import { hostImeManager } from '../common/HostImeController';
 import { registerActiveBridgeContext } from '../common/ShareAndSafBridge';
 import { initAppLang } from '../common/I18n';
@@ -128,6 +129,30 @@ export default class AppWindowAbility extends UIAbility {
     hilog.info(0x0000, TAG, 'AppWindowAbility onCreate');
     this.syncLangFromDisk();
     this.parseWant(want, false);
+    const cap = getHostCapability(this.context.filesDir);
+    if (isPhoneStandaloneOnlyMode(cap)) {
+      hilog.info(0x0000, TAG, 'Phone Mode restricts freeform AppWindowAbility -> redirecting to EmulatorWindowAbility');
+      const inst: DeviceInstance | undefined = instanceManager.getById(this.context.filesDir, this.instanceId);
+      const emuWant: Want = {
+        bundleName: getAppBundleName(),
+        abilityName: 'EmulatorWindowAbility',
+        parameters: {
+          'instanceId': this.instanceId,
+          'instanceName': inst ? inst.name : 'Android 14',
+          'resolutionKey': inst ? inst.resolutionKey : '720x1280',
+        },
+      };
+      this.context.startAbility(emuWant).catch(() => {});
+      if (this.androidPkg.length > 0 && daemonClient.isRunning(this.instanceId)) {
+        const compArg: string = String(want.parameters?.['androidComp'] ?? '').trim();
+        const cmd: string = compArg.length > 0
+          ? `LAUNCH_APP 0 ${this.androidPkg} ${compArg}`
+          : `LAUNCH_APP 0 ${this.androidPkg}`;
+        native.daemonWmRpcAsync(this.instanceId, cmd).catch(() => {});
+      }
+      this.context.terminateSelf().catch(() => {});
+      return;
+    }
   }
 
   onNewWant(want: Want, _launchParam: AbilityConstant.LaunchParam): void {

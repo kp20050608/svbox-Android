@@ -61,9 +61,9 @@ struct SbBlock {
 
 // Static freestanding pools (allocated lazily via anonymous RW mmap — zero BSS bloat!
 // Demand-paged by kernel so only actually compiled blocks/ops consume physical RAM.)
-constexpr uint32_t kMaxBlocks  = 4194304u;  // 4M blocks (handles 150MB+ games without saturation)
-constexpr uint32_t kMaxOps     = 33554432u; // 32M ops (demand-paged)
-constexpr uint32_t kPcMapBits  = 21u;       // 2M-slot direct-mapped cross-page/BL/RET table
+constexpr uint32_t kMaxBlocks  = 16777216u; // 16M blocks (handles 256MB+ mega-games without saturation)
+constexpr uint32_t kMaxOps     = 67108864u; // 64M ops (2 GiB virtual, demand-paged)
+constexpr uint32_t kPcMapBits  = 22u;       // 4M-slot direct-mapped cross-page/BL/RET table
 constexpr uint32_t kPcMapSize  = 1u << kPcMapBits;
 constexpr uint32_t kPcMapMask  = kPcMapSize - 1u;
 
@@ -81,6 +81,8 @@ struct alignas(64) ThreadSbStats {
 static SbBlock*      g_blocks      = nullptr;
 static SbOp*         g_ops         = nullptr;
 static PcMapEntry*   g_pc_map      = nullptr;
+static uint32_t      g_max_blocks  = 0u;
+static uint32_t      g_max_ops     = 0u;
 static uint32_t      g_block_count = 0u;
 static uint32_t      g_op_count    = 0u;
 static SbLock        g_mt_lock{};
@@ -94,18 +96,32 @@ static bool ensurePoolsAllocatedLocked() {
     if (g_blocks && g_ops && g_pc_map) return true;
     if (!g_host.raw_syscall) return false;
     if (!g_blocks) {
-        long p = g_host.raw_syscall(__NR_mmap, 0,
-            static_cast<long>(static_cast<size_t>(kMaxBlocks) * sizeof(SbBlock)),
-            3 /* RW */, 0x22 /* PRIVATE|ANON */, -1, 0);
-        if (static_cast<unsigned long>(p) >= static_cast<unsigned long>(-4095L)) return false;
-        g_blocks = reinterpret_cast<SbBlock*>(p);
+        static constexpr uint32_t kTryBlocks[] = { kMaxBlocks, 8388608u, 4194304u };
+        for (uint32_t cap : kTryBlocks) {
+            long p = g_host.raw_syscall(__NR_mmap, 0,
+                static_cast<long>(static_cast<size_t>(cap) * sizeof(SbBlock)),
+                3 /* RW */, 0x22 /* PRIVATE|ANON */, -1, 0);
+            if (static_cast<unsigned long>(p) < static_cast<unsigned long>(-4095L)) {
+                g_blocks = reinterpret_cast<SbBlock*>(p);
+                g_max_blocks = cap;
+                break;
+            }
+        }
+        if (!g_blocks) return false;
     }
     if (!g_ops) {
-        long p = g_host.raw_syscall(__NR_mmap, 0,
-            static_cast<long>(static_cast<size_t>(kMaxOps) * sizeof(SbOp)),
-            3 /* RW */, 0x22 /* PRIVATE|ANON */, -1, 0);
-        if (static_cast<unsigned long>(p) >= static_cast<unsigned long>(-4095L)) return false;
-        g_ops = reinterpret_cast<SbOp*>(p);
+        static constexpr uint32_t kTryOps[] = { kMaxOps, 33554432u, 16777216u };
+        for (uint32_t cap : kTryOps) {
+            long p = g_host.raw_syscall(__NR_mmap, 0,
+                static_cast<long>(static_cast<size_t>(cap) * sizeof(SbOp)),
+                3 /* RW */, 0x22 /* PRIVATE|ANON */, -1, 0);
+            if (static_cast<unsigned long>(p) < static_cast<unsigned long>(-4095L)) {
+                g_ops = reinterpret_cast<SbOp*>(p);
+                g_max_ops = cap;
+                break;
+            }
+        }
+        if (!g_ops) return false;
     }
     if (!g_pc_map) {
         long p = g_host.raw_syscall(__NR_mmap, 0,
@@ -127,7 +143,7 @@ static inline const SbOp* tryChainGlobal(uint64_t tgtPc, SbRunState* st) {
     const PcMapEntry& e = g_pc_map[pcMapHash(tgtPc)];
     if (__atomic_load_n(&e.pc, __ATOMIC_ACQUIRE) != tgtPc) return nullptr;
     uint32_t bid = __atomic_load_n(&e.bid, __ATOMIC_RELAXED);
-    if (__builtin_expect(bid >= kMaxBlocks || !g_blocks[bid].valid || g_blocks[bid].startPc != tgtPc, 0)) {
+    if (__builtin_expect(bid >= g_max_blocks || !g_blocks[bid].valid || g_blocks[bid].startPc != tgtPc, 0)) {
         return nullptr;
     }
     st->chainLeft--;
@@ -281,10 +297,21 @@ static uint64_t decodeFpImm8(uint32_t imm8, bool isDouble) {
 // Block Terminators & Direct [[clang::musttail]] Block Chaining
 // ============================================================================
 
+static inline void cacheDirectChain(const SbOp* op, const SbOp* tgt) {
+    __atomic_store_n(&const_cast<SbOp*>(op)->chainTgt, tgt, __ATOMIC_RELEASE);
+}
+
 static int h_exit(uint64_t* reg, uint8_t* vregs, const SbOp* op,
                   uint64_t nzcv, SbRunState* st) {
     st->insnsExec += op->aux16;
+    if (const SbOp* cached = __atomic_load_n(&op->chainTgt, __ATOMIC_ACQUIRE);
+        cached != nullptr && st->chainLeft > 0u && (st->hasL2b & 1u) == 0u) {
+        st->chainLeft--;
+        st->pageBase = op->imm64 & ~4095ULL;
+        [[clang::musttail]] return cached->fn(reg, vregs, cached, nzcv, st);
+    }
     if (const SbOp* tgt = tryChainGlobal(op->imm64, st)) {
+        cacheDirectChain(op, tgt);
         [[clang::musttail]] return tgt->fn(reg, vregs, tgt, nzcv, st);
     }
     st->nzcv = nzcv;
@@ -295,12 +322,14 @@ static int h_exit(uint64_t* reg, uint8_t* vregs, const SbOp* op,
 static int h_chain_b(uint64_t* reg, uint8_t* vregs, const SbOp* op,
                      uint64_t nzcv, SbRunState* st) {
     st->insnsExec += op->aux16;
-    if (op->chainTgt != nullptr && st->chainLeft > 0u) {
+    if (const SbOp* cached = __atomic_load_n(&op->chainTgt, __ATOMIC_ACQUIRE);
+        cached != nullptr && st->chainLeft > 0u) {
         st->chainLeft--;
-        const SbOp* tgt = op->chainTgt;
-        [[clang::musttail]] return tgt->fn(reg, vregs, tgt, nzcv, st);
+        st->pageBase = op->imm64 & ~4095ULL;
+        [[clang::musttail]] return cached->fn(reg, vregs, cached, nzcv, st);
     }
     if (const SbOp* tgt = tryChainGlobal(op->imm64, st)) {
+        cacheDirectChain(op, tgt);
         [[clang::musttail]] return tgt->fn(reg, vregs, tgt, nzcv, st);
     }
     st->nzcv = nzcv;
@@ -393,23 +422,108 @@ static int h_chain_bl(uint64_t* reg, uint8_t* vregs, const SbOp* op,
     st->insnsExec += op->aux16;
     uint64_t retOff = (static_cast<uint64_t>(op->aux) << 8) | static_cast<uint64_t>(op->aux2);
     reg[30] = st->pageBase + retOff;
-    if ((st->hasL2b & 2u) != 0u && ((op->imm64 ^ st->pageBase) >= 4096ULL)) {
-        // Mounted FORT Wasm AOT library: let svbox_hr_asm_retarget promote cross-page compute kernels
-        // into V8 Wasm AOT while keeping intra-page small helper BLs 100% chained!
-        st->nzcv = nzcv;
-        st->exitPc = op->imm64;
-        return SVBOX_SB_EXEC_RETARGET;
-    }
-    if (op->chainTgt != nullptr && st->chainLeft > 0u && (st->hasL2b & 1u) == 0u) {
+    // Fast path: already-verified non-AOT (or intra-page) cached musttail chain!
+    if (const SbOp* cached = __atomic_load_n(&op->chainTgt, __ATOMIC_ACQUIRE);
+        cached != nullptr && st->chainLeft > 0u && (st->hasL2b & 1u) == 0u) {
         st->chainLeft--;
-        const SbOp* tgt = op->chainTgt;
-        [[clang::musttail]] return tgt->fn(reg, vregs, tgt, nzcv, st);
+        st->pageBase = op->imm64 & ~4095ULL;
+        [[clang::musttail]] return cached->fn(reg, vregs, cached, nzcv, st);
+    }
+    bool allowCache = true;
+    if ((st->hasL2b & 2u) != 0u && ((op->imm64 ^ st->pageBase) >= 4096ULL) &&
+        __atomic_load_n(&op->ra, __ATOMIC_RELAXED) == 0u) {
+        int kst = (g_host.is_live_aot_kernel != nullptr) ? g_host.is_live_aot_kernel(op->imm64) : 1;
+        if (kst == 1) {
+            // Live FORT AOT compute kernel -> exit to svbox_hr_asm_retarget for V8 Wasm dispatch
+            st->nzcv = nzcv;
+            st->exitPc = op->imm64;
+            return SVBOX_SB_EXEC_RETARGET;
+        }
+        if (kst == 0) {
+            // Permanently non-kernel or demoted -> cache direct MT-SB chain forever!
+            __atomic_store_n(&const_cast<SbOp*>(op)->ra, static_cast<uint8_t>(1u), __ATOMIC_RELAXED);
+        } else {
+            // Cold chunk backoff: chain in MT-SB this call, don't permanently cache yet
+            allowCache = false;
+        }
     }
     if (const SbOp* tgt = tryChainGlobal(op->imm64, st)) {
+        if (allowCache && (st->hasL2b & 1u) == 0u) {
+            cacheDirectChain(op, tgt);
+        }
         [[clang::musttail]] return tgt->fn(reg, vregs, tgt, nzcv, st);
     }
     st->nzcv = nzcv;
     st->exitPc = op->imm64;
+    return SVBOX_SB_EXEC_BRANCH_PC;
+}
+
+// Wave 5: Indirect virtual call (BLR Xn) with lock-free write-once 1-slot monomorphic IC + global chain!
+static int h_chain_blr(uint64_t* reg, uint8_t* vregs, const SbOp* op,
+                       uint64_t nzcv, SbRunState* st) {
+    st->insnsExec += op->aux16;
+    uint64_t retOff = (static_cast<uint64_t>(op->aux) << 8) | static_cast<uint64_t>(op->aux2);
+    uint64_t tgtPc = reg[op->rn];
+    reg[30] = st->pageBase + retOff;
+    if (__builtin_expect(tgtPc != st->stopSentinel && st->chainLeft > 0u && (st->hasL2b & 1u) == 0u, 1)) {
+        // Fast path: 1-slot monomorphic IC (zero g_pc_map hash lookup!)
+        const SbOp* icTgt = __atomic_load_n(&op->chainTgt, __ATOMIC_ACQUIRE);
+        if (icTgt != nullptr && __atomic_load_n(&op->imm64, __ATOMIC_RELAXED) == tgtPc) {
+            st->chainLeft--;
+            st->pageBase = tgtPc & ~4095ULL;
+            [[clang::musttail]] return icTgt->fn(reg, vregs, icTgt, nzcv, st);
+        }
+        bool allowIc = true;
+        if ((st->hasL2b & 2u) != 0u && g_host.is_live_aot_kernel != nullptr) {
+            int kst = g_host.is_live_aot_kernel(tgtPc);
+            if (kst == 1) {
+                st->nzcv = nzcv;
+                st->exitPc = tgtPc;
+                return SVBOX_SB_EXEC_RETARGET;
+            }
+            if (kst == 2) allowIc = false;
+        }
+        if (const SbOp* tgt = tryChainGlobal(tgtPc, st)) {
+            if (allowIc && icTgt == nullptr) {
+                uint64_t expected = 0ULL;
+                if (__atomic_compare_exchange_n(&const_cast<SbOp*>(op)->imm64, &expected, tgtPc,
+                                                false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+                    cacheDirectChain(op, tgt);
+                }
+            }
+            [[clang::musttail]] return tgt->fn(reg, vregs, tgt, nzcv, st);
+        }
+    }
+    st->nzcv = nzcv;
+    st->exitPc = tgtPc;
+    return SVBOX_SB_EXEC_BRANCH_PC;
+}
+
+// Wave 5: Indirect jump (BR Xn — switch jump tables & tail calls) with 1-slot IC + global chain!
+static int h_chain_br(uint64_t* reg, uint8_t* vregs, const SbOp* op,
+                      uint64_t nzcv, SbRunState* st) {
+    st->insnsExec += op->aux16;
+    uint64_t tgtPc = reg[op->rn];
+    if (__builtin_expect(tgtPc != st->stopSentinel && st->chainLeft > 0u && (st->hasL2b & 1u) == 0u, 1)) {
+        const SbOp* icTgt = __atomic_load_n(&op->chainTgt, __ATOMIC_ACQUIRE);
+        if (icTgt != nullptr && __atomic_load_n(&op->imm64, __ATOMIC_RELAXED) == tgtPc) {
+            st->chainLeft--;
+            st->pageBase = tgtPc & ~4095ULL;
+            [[clang::musttail]] return icTgt->fn(reg, vregs, icTgt, nzcv, st);
+        }
+        if (const SbOp* tgt = tryChainGlobal(tgtPc, st)) {
+            if (icTgt == nullptr) {
+                uint64_t expected = 0ULL;
+                if (__atomic_compare_exchange_n(&const_cast<SbOp*>(op)->imm64, &expected, tgtPc,
+                                                false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+                    cacheDirectChain(op, tgt);
+                }
+            }
+            [[clang::musttail]] return tgt->fn(reg, vregs, tgt, nzcv, st);
+        }
+    }
+    st->nzcv = nzcv;
+    st->exitPc = tgtPc;
     return SVBOX_SB_EXEC_BRANCH_PC;
 }
 
@@ -430,12 +544,14 @@ static int h_bcond(uint64_t* reg, uint8_t* vregs, const SbOp* op,
     st->insnsExec += op->aux16;
     bool taken = sb_eval_cond(op->ra, nzcv);
     if (taken) {
-        if (op->chainTgt != nullptr && st->chainLeft > 0u) {
+        if (const SbOp* cached = __atomic_load_n(&op->chainTgt, __ATOMIC_ACQUIRE);
+            cached != nullptr && st->chainLeft > 0u) {
             st->chainLeft--;
-            const SbOp* tgt = op->chainTgt;
-            [[clang::musttail]] return tgt->fn(reg, vregs, tgt, nzcv, st);
+            st->pageBase = op->imm64 & ~4095ULL;
+            [[clang::musttail]] return cached->fn(reg, vregs, cached, nzcv, st);
         }
         if (const SbOp* tgt = tryChainGlobal(op->imm64, st)) {
+            cacheDirectChain(op, tgt);
             [[clang::musttail]] return tgt->fn(reg, vregs, tgt, nzcv, st);
         }
         st->nzcv = nzcv;
@@ -453,12 +569,14 @@ static int h_cbz(uint64_t* reg, uint8_t* vregs, const SbOp* op,
     uint64_t v = Is64 ? reg[op->rd] : static_cast<uint32_t>(reg[op->rd]);
     bool taken = NonZero ? (v != 0ULL) : (v == 0ULL);
     if (taken) {
-        if (op->chainTgt != nullptr && st->chainLeft > 0u) {
+        if (const SbOp* cached = __atomic_load_n(&op->chainTgt, __ATOMIC_ACQUIRE);
+            cached != nullptr && st->chainLeft > 0u) {
             st->chainLeft--;
-            const SbOp* tgt = op->chainTgt;
-            [[clang::musttail]] return tgt->fn(reg, vregs, tgt, nzcv, st);
+            st->pageBase = op->imm64 & ~4095ULL;
+            [[clang::musttail]] return cached->fn(reg, vregs, cached, nzcv, st);
         }
         if (const SbOp* tgt = tryChainGlobal(op->imm64, st)) {
+            cacheDirectChain(op, tgt);
             [[clang::musttail]] return tgt->fn(reg, vregs, tgt, nzcv, st);
         }
         st->nzcv = nzcv;
@@ -475,12 +593,14 @@ static int h_tbz(uint64_t* reg, uint8_t* vregs, const SbOp* op,
     uint64_t bit = (reg[op->rd] >> op->aux2) & 1ULL;
     bool taken = NonZero ? (bit != 0ULL) : (bit == 0ULL);
     if (taken) {
-        if (op->chainTgt != nullptr && st->chainLeft > 0u) {
+        if (const SbOp* cached = __atomic_load_n(&op->chainTgt, __ATOMIC_ACQUIRE);
+            cached != nullptr && st->chainLeft > 0u) {
             st->chainLeft--;
-            const SbOp* tgt = op->chainTgt;
-            [[clang::musttail]] return tgt->fn(reg, vregs, tgt, nzcv, st);
+            st->pageBase = op->imm64 & ~4095ULL;
+            [[clang::musttail]] return cached->fn(reg, vregs, cached, nzcv, st);
         }
         if (const SbOp* tgt = tryChainGlobal(op->imm64, st)) {
+            cacheDirectChain(op, tgt);
             [[clang::musttail]] return tgt->fn(reg, vregs, tgt, nzcv, st);
         }
         st->nzcv = nzcv;
@@ -1146,6 +1266,34 @@ static int h_vdup_mov(uint64_t* reg, uint8_t* vregs, const SbOp* op, uint64_t nz
     SB_NEXT(nzcv);
 }
 
+// NEON CNT (.8B/.16B), UADDLV (.8B/.16B), ADDV (.8B/.16B/.4H/.8H/.4S)
+// Accelerates __builtin_popcountll (CNT.8B + UADDLV.8B = 120M hits on Petit Planet!) & horizontal vector sums.
+template <uint8_t Mode>
+static int h_vcnt_addv(uint64_t* reg, uint8_t* vregs, const SbOp* op, uint64_t nzcv, SbRunState* st) {
+    const uint8_t* src = vregs + static_cast<size_t>(op->rn) * 16u;
+    if constexpr (Mode == 0) { // CNT Vd.8B, Vn.8B (0x0E205800)
+        uint8x8_t r = vcnt_u8(vld1_u8(src));
+        storeD64(vregs, op->rd, vget_lane_u64(vreinterpret_u64_u8(r), 0));
+    } else if constexpr (Mode == 1) { // CNT Vd.16B, Vn.16B (0x4E205800)
+        vst1q_u8(vregs + static_cast<size_t>(op->rd) * 16u, vcntq_u8(vld1q_u8(src)));
+    } else if constexpr (Mode == 2) { // UADDLV Hd, Vn.8B (0x2E303800)
+        storeD64(vregs, op->rd, static_cast<uint64_t>(vaddlv_u8(vld1_u8(src))));
+    } else if constexpr (Mode == 3) { // UADDLV Hd, Vn.16B (0x6E303800)
+        storeD64(vregs, op->rd, static_cast<uint64_t>(vaddlvq_u8(vld1q_u8(src))));
+    } else if constexpr (Mode == 4) { // ADDV Bd, Vn.8B (0x0E31B800)
+        storeD64(vregs, op->rd, static_cast<uint64_t>(vaddv_u8(vld1_u8(src))));
+    } else if constexpr (Mode == 5) { // ADDV Bd, Vn.16B (0x4E31B800)
+        storeD64(vregs, op->rd, static_cast<uint64_t>(vaddvq_u8(vld1q_u8(src))));
+    } else if constexpr (Mode == 6) { // ADDV Hd, Vn.4H (0x0E71B800)
+        storeD64(vregs, op->rd, static_cast<uint64_t>(vaddv_u16(vld1_u16(reinterpret_cast<const uint16_t*>(src)))));
+    } else if constexpr (Mode == 7) { // ADDV Hd, Vn.8H (0x4E71B800)
+        storeD64(vregs, op->rd, static_cast<uint64_t>(vaddvq_u16(vld1q_u16(reinterpret_cast<const uint16_t*>(src)))));
+    } else { // Mode == 8: ADDV Sd, Vn.4S (0x4EB1B800)
+        storeD64(vregs, op->rd, static_cast<uint64_t>(vaddvq_u32(vld1q_u32(reinterpret_cast<const uint32_t*>(src)))));
+    }
+    SB_NEXT(nzcv);
+}
+
 // NEON Shift Immediate: SHL (Op=0), USHR (Op=1), SSHR (Op=2) — Hearthstone 5.2M-hit #1 IR_FALLBACK!
 template <uint8_t Op, uint8_t ElemSz, bool IsQ>
 // ElemSz: 0=8b, 1=16b, 2=32b, 3=64b
@@ -1629,6 +1777,223 @@ static int h_vint_8b(uint64_t* reg, uint8_t* vregs, const SbOp* op, uint64_t nzc
     SB_NEXT(nzcv);
 }
 
+// Wave 5 Unity Top-6 NEON Accelerators (eliminates ~65.8M PROF_FB single-step fallbacks!):
+// 1. FMUL / FMLA / FMLS by element (.2s, .4s, .2d) — Unity #1 PROF_FB (0x0f809063)
+template <uint8_t Mode> // 0..2=FMUL(.2s/.4s/.2d), 3..5=FMLA(.2s/.4s/.2d), 6..8=FMLS(.2s/.4s/.2d)
+static int h_vfp_elem(uint64_t* reg, uint8_t* vregs, const SbOp* op, uint64_t nzcv, SbRunState* st) {
+    constexpr bool isD = (Mode == 2u || Mode == 5u || Mode == 8u);
+    constexpr uint32_t lanes = isD ? 2u : ((Mode == 1u || Mode == 4u || Mode == 7u) ? 4u : 2u);
+    constexpr uint8_t opKind = Mode / 3u; // 0=FMUL, 1=FMLA, 2=FMLS
+    uint8_t* dstP = vregs + static_cast<size_t>(op->rd) * 16u;
+    const uint8_t* rnP = vregs + static_cast<size_t>(op->rn) * 16u;
+    const uint8_t* rmP = vregs + static_cast<size_t>(op->rm) * 16u;
+    if constexpr (!isD) {
+        float src[4], acc[4], out[4]{};
+        sb_memcpy(src, rnP, lanes * 4u);
+        if constexpr (opKind != 0u) sb_memcpy(acc, dstP, lanes * 4u);
+        float elem = 0.0f;
+        sb_memcpy(&elem, rmP + static_cast<size_t>(op->ra & 3u) * 4u, 4u);
+        for (uint32_t i = 0; i < lanes; ++i) {
+            float r;
+            if constexpr (opKind == 0u)      __asm__("fmul %s0, %s1, %s2" : "=w"(r) : "w"(src[i]), "w"(elem));
+            else if constexpr (opKind == 1u) __asm__("fmadd %s0, %s1, %s2, %s3" : "=w"(r) : "w"(src[i]), "w"(elem), "w"(acc[i]));
+            else                             __asm__("fmsub %s0, %s1, %s2, %s3" : "=w"(r) : "w"(src[i]), "w"(elem), "w"(acc[i]));
+            out[i] = r;
+        }
+        sb_memcpy(dstP, out, 16u);
+    } else {
+        double src[2], acc[2], out[2]{};
+        sb_memcpy(src, rnP, 16u);
+        if constexpr (opKind != 0u) sb_memcpy(acc, dstP, 16u);
+        double elem = 0.0;
+        sb_memcpy(&elem, rmP + static_cast<size_t>(op->ra & 1u) * 8u, 8u);
+        for (uint32_t i = 0; i < 2u; ++i) {
+            double r;
+            if constexpr (opKind == 0u)      __asm__("fmul %d0, %d1, %d2" : "=w"(r) : "w"(src[i]), "w"(elem));
+            else if constexpr (opKind == 1u) __asm__("fmadd %d0, %d1, %d2, %d3" : "=w"(r) : "w"(src[i]), "w"(elem), "w"(acc[i]));
+            else                             __asm__("fmsub %d0, %d1, %d2, %d3" : "=w"(r) : "w"(src[i]), "w"(elem), "w"(acc[i]));
+            out[i] = r;
+        }
+        sb_memcpy(dstP, out, 16u);
+    }
+    SB_NEXT(nzcv);
+}
+
+// 2. Vector Register Shift: SSHL / USHL (.8b/.16b/.4h/.8h/.2s/.4s/.2d) — Unity #2 PROF_FB (0x6ea14401)
+template <uint8_t ElemSz, bool IsU, bool IsQ>
+static int h_vshl_reg(uint64_t* reg, uint8_t* vregs, const SbOp* op, uint64_t nzcv, SbRunState* st) {
+    constexpr uint32_t totalB = IsQ ? 16u : 8u;
+    uint8_t a[16], b[16], d[16]{};
+    sb_memcpy(a, vregs + static_cast<size_t>(op->rn) * 16u, totalB);
+    sb_memcpy(b, vregs + static_cast<size_t>(op->rm) * 16u, totalB);
+    auto runLane = [](auto val, int8_t sh) {
+        using T = decltype(val);
+        constexpr int kBits = static_cast<int>(sizeof(T) * 8u);
+        if (sh >= 0) {
+            return (sh >= kBits) ? static_cast<T>(0) : static_cast<T>(static_cast<uint64_t>(val) << sh);
+        }
+        int rsh = -static_cast<int>(sh);
+        if constexpr (IsU) {
+            return (rsh >= kBits) ? static_cast<T>(0) : static_cast<T>(val >> rsh);
+        } else {
+            return (rsh >= kBits) ? static_cast<T>(val < 0 ? -1 : 0) : static_cast<T>(val >> rsh);
+        }
+    };
+    if constexpr (ElemSz == 0u) {
+        for (uint32_t i = 0; i < totalB; ++i) {
+            if constexpr (IsU) d[i] = runLane(a[i], static_cast<int8_t>(b[i]));
+            else d[i] = static_cast<uint8_t>(runLane(static_cast<int8_t>(a[i]), static_cast<int8_t>(b[i])));
+        }
+    } else if constexpr (ElemSz == 1u) {
+        for (uint32_t i = 0; i < totalB / 2u; ++i) {
+            uint16_t va = 0, vb = 0;
+            sb_memcpy(&va, a + i * 2u, 2u); sb_memcpy(&vb, b + i * 2u, 2u);
+            uint16_t vr = IsU ? runLane(va, static_cast<int8_t>(vb & 0xFFu))
+                              : static_cast<uint16_t>(runLane(static_cast<int16_t>(va), static_cast<int8_t>(vb & 0xFFu)));
+            sb_memcpy(d + i * 2u, &vr, 2u);
+        }
+    } else if constexpr (ElemSz == 2u) {
+        for (uint32_t i = 0; i < totalB / 4u; ++i) {
+            uint32_t va = 0, vb = 0;
+            sb_memcpy(&va, a + i * 4u, 4u); sb_memcpy(&vb, b + i * 4u, 4u);
+            uint32_t vr = IsU ? runLane(va, static_cast<int8_t>(vb & 0xFFu))
+                              : static_cast<uint32_t>(runLane(static_cast<int32_t>(va), static_cast<int8_t>(vb & 0xFFu)));
+            sb_memcpy(d + i * 4u, &vr, 4u);
+        }
+    } else {
+        for (uint32_t i = 0; i < 2u; ++i) {
+            uint64_t va = 0, vb = 0;
+            sb_memcpy(&va, a + i * 8u, 8u); sb_memcpy(&vb, b + i * 8u, 8u);
+            uint64_t vr = IsU ? runLane(va, static_cast<int8_t>(vb & 0xFFu))
+                              : static_cast<uint64_t>(runLane(static_cast<int64_t>(va), static_cast<int8_t>(vb & 0xFFu)));
+            sb_memcpy(d + i * 8u, &vr, 8u);
+        }
+    }
+    sb_memcpy(vregs + static_cast<size_t>(op->rd) * 16u, d, 16u);
+    SB_NEXT(nzcv);
+}
+
+// 3. Scalar DUP / MOV Vd, Vn.<B/H/S/D>[idx] — Unity #3 PROF_FB (0x5e0c0401)
+template <uint8_t ElemSz>
+static int h_vdup_scalar(uint64_t* reg, uint8_t* vregs, const SbOp* op, uint64_t nzcv, SbRunState* st) {
+    constexpr size_t kW = 1u << ElemSz;
+    uint8_t tmp[16]{};
+    sb_memcpy(tmp, vregs + static_cast<size_t>(op->rn) * 16u + static_cast<size_t>(op->ra) * kW, kW);
+    sb_memcpy(vregs + static_cast<size_t>(op->rd) * 16u, tmp, 16u);
+    SB_NEXT(nzcv);
+}
+
+// 4. Vector Permute: UZP1/TRN1/ZIP1/UZP2/TRN2/ZIP2 — Unity #4 PROF_FB (0x0e023a15)
+template <uint8_t Op, uint8_t ElemSz, bool IsQ> // Op: 0=UZP1,1=TRN1,2=ZIP1,3=UZP2,4=TRN2,5=ZIP2
+static int h_vperm(uint64_t* reg, uint8_t* vregs, const SbOp* op, uint64_t nzcv, SbRunState* st) {
+    constexpr uint32_t W = 1u << ElemSz;
+    constexpr uint32_t totalB = IsQ ? 16u : 8u;
+    constexpr uint32_t N = totalB / W;
+    constexpr uint32_t half = N / 2u;
+    uint8_t a[16], b[16], d[16]{};
+    sb_memcpy(a, vregs + static_cast<size_t>(op->rn) * 16u, totalB);
+    sb_memcpy(b, vregs + static_cast<size_t>(op->rm) * 16u, totalB);
+    for (uint32_t k = 0; k < half; ++k) {
+        if constexpr (Op == 0u) { // UZP1
+            sb_memcpy(d + k * W, a + (2u * k) * W, W);
+            sb_memcpy(d + (half + k) * W, b + (2u * k) * W, W);
+        } else if constexpr (Op == 1u) { // TRN1
+            sb_memcpy(d + (2u * k) * W, a + (2u * k) * W, W);
+            sb_memcpy(d + (2u * k + 1u) * W, b + (2u * k) * W, W);
+        } else if constexpr (Op == 2u) { // ZIP1
+            sb_memcpy(d + (2u * k) * W, a + k * W, W);
+            sb_memcpy(d + (2u * k + 1u) * W, b + k * W, W);
+        } else if constexpr (Op == 3u) { // UZP2
+            sb_memcpy(d + k * W, a + (2u * k + 1u) * W, W);
+            sb_memcpy(d + (half + k) * W, b + (2u * k + 1u) * W, W);
+        } else if constexpr (Op == 4u) { // TRN2
+            sb_memcpy(d + (2u * k) * W, a + (2u * k + 1u) * W, W);
+            sb_memcpy(d + (2u * k + 1u) * W, b + (2u * k + 1u) * W, W);
+        } else { // ZIP2
+            sb_memcpy(d + (2u * k) * W, a + (half + k) * W, W);
+            sb_memcpy(d + (2u * k + 1u) * W, b + (half + k) * W, W);
+        }
+    }
+    sb_memcpy(vregs + static_cast<size_t>(op->rd) * 16u, d, 16u);
+    SB_NEXT(nzcv);
+}
+
+// 5. Vector ABS / NEG (.8b/.16b/.4h/.8h/.2s/.4s/.2d) — Unity #5 PROF_FB (0x6ea0b821)
+template <bool IsNeg, uint8_t ElemSz, bool IsQ>
+static int h_vneg_abs(uint64_t* reg, uint8_t* vregs, const SbOp* op, uint64_t nzcv, SbRunState* st) {
+    constexpr uint32_t totalB = IsQ ? 16u : 8u;
+    uint8_t a[16], d[16]{};
+    sb_memcpy(a, vregs + static_cast<size_t>(op->rn) * 16u, totalB);
+    if constexpr (ElemSz == 0u) {
+        for (uint32_t i = 0; i < totalB; ++i) {
+            int8_t s = static_cast<int8_t>(a[i]);
+            uint8_t u = a[i];
+            d[i] = IsNeg ? static_cast<uint8_t>(0u - u) : (s < 0 ? static_cast<uint8_t>(0u - u) : u);
+        }
+    } else if constexpr (ElemSz == 1u) {
+        for (uint32_t i = 0; i < totalB / 2u; ++i) {
+            uint16_t u = 0; sb_memcpy(&u, a + i * 2u, 2u);
+            int16_t s = static_cast<int16_t>(u);
+            uint16_t r = IsNeg ? static_cast<uint16_t>(0u - u) : (s < 0 ? static_cast<uint16_t>(0u - u) : u);
+            sb_memcpy(d + i * 2u, &r, 2u);
+        }
+    } else if constexpr (ElemSz == 2u) {
+        for (uint32_t i = 0; i < totalB / 4u; ++i) {
+            uint32_t u = 0; sb_memcpy(&u, a + i * 4u, 4u);
+            int32_t s = static_cast<int32_t>(u);
+            uint32_t r = IsNeg ? (0u - u) : (s < 0 ? (0u - u) : u);
+            sb_memcpy(d + i * 4u, &r, 4u);
+        }
+    } else {
+        for (uint32_t i = 0; i < 2u; ++i) {
+            uint64_t u = 0; sb_memcpy(&u, a + i * 8u, 8u);
+            int64_t s = static_cast<int64_t>(u);
+            uint64_t r = IsNeg ? (0ULL - u) : (s < 0 ? (0ULL - u) : u);
+            sb_memcpy(d + i * 8u, &r, 8u);
+        }
+    }
+    sb_memcpy(vregs + static_cast<size_t>(op->rd) * 16u, d, 16u);
+    SB_NEXT(nzcv);
+}
+
+static SbHandler pickVshlRegFn(uint8_t elemSz, bool isU, bool isQ) {
+    if (elemSz == 0u) return isU ? (isQ ? h_vshl_reg<0,true,true>  : h_vshl_reg<0,true,false>)
+                                 : (isQ ? h_vshl_reg<0,false,true> : h_vshl_reg<0,false,false>);
+    if (elemSz == 1u) return isU ? (isQ ? h_vshl_reg<1,true,true>  : h_vshl_reg<1,true,false>)
+                                 : (isQ ? h_vshl_reg<1,false,true> : h_vshl_reg<1,false,false>);
+    if (elemSz == 2u) return isU ? (isQ ? h_vshl_reg<2,true,true>  : h_vshl_reg<2,true,false>)
+                                 : (isQ ? h_vshl_reg<2,false,true> : h_vshl_reg<2,false,false>);
+    if (elemSz == 3u && isQ) return isU ? h_vshl_reg<3,true,true> : h_vshl_reg<3,false,true>;
+    return nullptr;
+}
+
+static SbHandler pickVpermFn(uint8_t opk, uint8_t elemSz, bool isQ) {
+#define CASE_PERM(O) \
+    case O: \
+        if (elemSz == 0u) return isQ ? h_vperm<O,0,true> : h_vperm<O,0,false>; \
+        if (elemSz == 1u) return isQ ? h_vperm<O,1,true> : h_vperm<O,1,false>; \
+        if (elemSz == 2u) return isQ ? h_vperm<O,2,true> : h_vperm<O,2,false>; \
+        if (elemSz == 3u && isQ) return h_vperm<O,3,true>; \
+        return nullptr
+    switch (opk) {
+        CASE_PERM(0); CASE_PERM(1); CASE_PERM(2);
+        CASE_PERM(3); CASE_PERM(4); CASE_PERM(5);
+        default: return nullptr;
+    }
+#undef CASE_PERM
+}
+
+static SbHandler pickVnegAbsFn(bool isNeg, uint8_t elemSz, bool isQ) {
+    if (elemSz == 0u) return isNeg ? (isQ ? h_vneg_abs<true,0,true>  : h_vneg_abs<true,0,false>)
+                                   : (isQ ? h_vneg_abs<false,0,true> : h_vneg_abs<false,0,false>);
+    if (elemSz == 1u) return isNeg ? (isQ ? h_vneg_abs<true,1,true>  : h_vneg_abs<true,1,false>)
+                                   : (isQ ? h_vneg_abs<false,1,true> : h_vneg_abs<false,1,false>);
+    if (elemSz == 2u) return isNeg ? (isQ ? h_vneg_abs<true,2,true>  : h_vneg_abs<true,2,false>)
+                                   : (isQ ? h_vneg_abs<false,2,true> : h_vneg_abs<false,2,false>);
+    if (elemSz == 3u && isQ) return isNeg ? h_vneg_abs<true,3,true> : h_vneg_abs<false,3,true>;
+    return nullptr;
+}
+
 static SbHandler pickLseFn(uint8_t sz, uint8_t opk) {
 #define CASE_LSE(S) \
     case S: return (opk==0)?h_lse_atomic<S,0>:(opk==1)?h_lse_atomic<S,1> \
@@ -2075,6 +2440,21 @@ static DecodeResult decodeRawToSbOp(uint32_t w, uint64_t pc, uint16_t idxInPage,
     if ((w & 0xFFFFFC1Fu) == 0xD65F0000u) { // RET [Xn] (direct return chaining!)
         out.fn = h_chain_ret;
         out.rn = regRead((w >> 5) & 31u, false);
+        return kDecBranchTerm;
+    }
+    if ((w & 0xFFFFFC1Fu) == 0xD63F0000u) { // BLR Xn (virtual call with 1-slot IC + chaining!)
+        uint32_t retOff = (static_cast<uint32_t>(idxInPage) + 1u) << 2;
+        out.fn = h_chain_blr;
+        out.rn = regRead((w >> 5) & 31u, false);
+        out.aux = static_cast<uint8_t>(retOff >> 8);
+        out.aux2 = static_cast<uint8_t>(retOff & 0xFFu);
+        out.imm64 = 0ULL;
+        return kDecBranchTerm;
+    }
+    if ((w & 0xFFFFFC1Fu) == 0xD61F0000u) { // BR Xn (switch jump tables & tail calls with IC!)
+        out.fn = h_chain_br;
+        out.rn = regRead((w >> 5) & 31u, false);
+        out.imm64 = 0ULL;
         return kDecBranchTerm;
     }
     if ((w & 0xFF000010u) == 0x54000000u) { // B.cond
@@ -2707,6 +3087,140 @@ static DecodeResult decodeRawToSbOp(uint32_t w, uint64_t pc, uint16_t idxInPage,
         return kDecNormal;
     }
 
+    // NEON CNT (.8B/.16B), UADDLV (.8B/.16B), and ADDV (.8B/.16B/.4H/.8H/.4S)
+    {
+        uint32_t m = w & 0xFFFFFC00u;
+        if (m == 0x0E205800u || m == 0x4E205800u ||
+            m == 0x2E303800u || m == 0x6E303800u ||
+            m == 0x0E31B800u || m == 0x4E31B800u ||
+            m == 0x0E71B800u || m == 0x4E71B800u ||
+            m == 0x4EB1B800u) {
+            isFpOrRareOut = true;
+            out.rd = static_cast<uint8_t>(w & 31u);
+            out.rn = static_cast<uint8_t>((w >> 5) & 31u);
+            if      (m == 0x0E205800u) out.fn = h_vcnt_addv<0>;
+            else if (m == 0x4E205800u) out.fn = h_vcnt_addv<1>;
+            else if (m == 0x2E303800u) out.fn = h_vcnt_addv<2>;
+            else if (m == 0x6E303800u) out.fn = h_vcnt_addv<3>;
+            else if (m == 0x0E31B800u) out.fn = h_vcnt_addv<4>;
+            else if (m == 0x4E31B800u) out.fn = h_vcnt_addv<5>;
+            else if (m == 0x0E71B800u) out.fn = h_vcnt_addv<6>;
+            else if (m == 0x4E71B800u) out.fn = h_vcnt_addv<7>;
+            else                       out.fn = h_vcnt_addv<8>;
+            return kDecNormal;
+        }
+    }
+
+    // Wave 5 Unity Top-6 NEON Decoders:
+    // 1. FMUL / FMLA / FMLS by element (.2s, .4s, .2d)
+    if ((w & 0xBF800400u) == 0x0F800000u) {
+        uint32_t opc = (w >> 12) & 0xFu;
+        if (opc == 1u || opc == 5u || opc == 9u) {
+            bool isQ = ((w >> 30) & 1u) != 0;
+            bool isD = ((w >> 22) & 1u) != 0;
+            uint32_t L = (w >> 21) & 1u;
+            uint32_t H = (w >> 11) & 1u;
+            if (!isD || (isQ && L == 0u)) {
+                isFpOrRareOut = true;
+                out.rd = static_cast<uint8_t>(w & 31u);
+                out.rn = static_cast<uint8_t>((w >> 5) & 31u);
+                out.rm = static_cast<uint8_t>((w >> 16) & 31u);
+                out.ra = isD ? static_cast<uint8_t>(H) : static_cast<uint8_t>((H << 1) | L);
+                uint8_t kind = (opc == 9u) ? 0u : ((opc == 1u) ? 3u : 6u);
+                uint8_t sub = isD ? 2u : (isQ ? 1u : 0u);
+                uint8_t m = kind + sub;
+                static constexpr SbHandler kTbl[9] = {
+                    h_vfp_elem<0>, h_vfp_elem<1>, h_vfp_elem<2>,
+                    h_vfp_elem<3>, h_vfp_elem<4>, h_vfp_elem<5>,
+                    h_vfp_elem<6>, h_vfp_elem<7>, h_vfp_elem<8>
+                };
+                out.fn = kTbl[m];
+                return kDecNormal;
+            }
+        }
+    }
+    // 2. Vector Register Shift: SSHL (U=0) / USHL (U=1)
+    if ((w & 0x9F20FC00u) == 0x0E204400u) {
+        bool isQ = ((w >> 30) & 1u) != 0;
+        bool isU = ((w >> 29) & 1u) != 0;
+        uint8_t elemSz = static_cast<uint8_t>((w >> 22) & 3u);
+        SbHandler fn = pickVshlRegFn(elemSz, isU, isQ);
+        if (fn) {
+            isFpOrRareOut = true;
+            out.rd = static_cast<uint8_t>(w & 31u);
+            out.rn = static_cast<uint8_t>((w >> 5) & 31u);
+            out.rm = static_cast<uint8_t>((w >> 16) & 31u);
+            out.fn = fn;
+            return kDecNormal;
+        }
+    }
+    // 3. Scalar DUP / MOV Vd, Vn.<B/H/S/D>[idx]
+    if ((w & 0xFFE0FC00u) == 0x5E000400u) {
+        uint32_t imm5 = (w >> 16) & 0x1Fu;
+        if (imm5 != 0u) {
+            uint8_t elemSz = (imm5 & 1u) ? 0u : ((imm5 & 2u) ? 1u : ((imm5 & 4u) ? 2u : ((imm5 & 8u) ? 3u : 4u)));
+            if (elemSz <= 3u) {
+                isFpOrRareOut = true;
+                out.rd = static_cast<uint8_t>(w & 31u);
+                out.rn = static_cast<uint8_t>((w >> 5) & 31u);
+                out.ra = static_cast<uint8_t>(imm5 >> (elemSz + 1u));
+                out.fn = (elemSz == 0u) ? h_vdup_scalar<0> : (elemSz == 1u) ? h_vdup_scalar<1>
+                       : (elemSz == 2u) ? h_vdup_scalar<2> : h_vdup_scalar<3>;
+                return kDecNormal;
+            }
+        }
+    }
+    // 4. Vector Permute: UZP1(1)/TRN1(2)/ZIP1(3)/UZP2(5)/TRN2(6)/ZIP2(7)
+    if ((w & 0xBF208C00u) == 0x0E000800u) {
+        uint32_t opc = (w >> 12) & 7u;
+        if (opc == 1u || opc == 2u || opc == 3u || opc == 5u || opc == 6u || opc == 7u) {
+            bool isQ = ((w >> 30) & 1u) != 0;
+            uint8_t elemSz = static_cast<uint8_t>((w >> 22) & 3u);
+            uint8_t opk = (opc <= 3u) ? static_cast<uint8_t>(opc - 1u) : static_cast<uint8_t>(opc - 2u);
+            SbHandler fn = pickVpermFn(opk, elemSz, isQ);
+            if (fn) {
+                isFpOrRareOut = true;
+                out.rd = static_cast<uint8_t>(w & 31u);
+                out.rn = static_cast<uint8_t>((w >> 5) & 31u);
+                out.rm = static_cast<uint8_t>((w >> 16) & 31u);
+                out.fn = fn;
+                return kDecNormal;
+            }
+        }
+    }
+    // 5. Vector ABS (U=0) / NEG (U=1)
+    if ((w & 0x9F3FFC00u) == 0x0E20B800u) {
+        bool isQ = ((w >> 30) & 1u) != 0;
+        bool isNeg = ((w >> 29) & 1u) != 0;
+        uint8_t elemSz = static_cast<uint8_t>((w >> 22) & 3u);
+        SbHandler fn = pickVnegAbsFn(isNeg, elemSz, isQ);
+        if (fn) {
+            isFpOrRareOut = true;
+            out.rd = static_cast<uint8_t>(w & 31u);
+            out.rn = static_cast<uint8_t>((w >> 5) & 31u);
+            out.fn = fn;
+            return kDecNormal;
+        }
+    }
+    // 6. Vector FMOV immediate (.2s / .4s / .2d)
+    if ((w & 0xBFF8FC00u) == 0x0F00F400u) { // FMOV.2S / FMOV.4S Vd, #imm8
+        isFpOrRareOut = true;
+        bool isQ = ((w >> 30) & 1u) != 0;
+        uint32_t imm8 = (((w >> 16) & 7u) << 5) | ((w >> 5) & 0x1Fu);
+        out.rd = static_cast<uint8_t>(w & 31u);
+        out.imm64 = decodeFpImm8(imm8, false);
+        out.fn = isQ ? h_vdup_mov<11> : h_vdup_mov<12>;
+        return kDecNormal;
+    }
+    if ((w & 0xFFF8FC00u) == 0x6F00F400u) { // FMOV.2D Vd, #imm8
+        isFpOrRareOut = true;
+        uint32_t imm8 = (((w >> 16) & 7u) << 5) | ((w >> 5) & 0x1Fu);
+        out.rd = static_cast<uint8_t>(w & 31u);
+        out.imm64 = decodeFpImm8(imm8, true);
+        out.fn = h_vdup_mov<7>;
+        return kDecNormal;
+    }
+
     return decodeCodecCryptoNeon(w, idxInPage, out, isFpOrRareOut);
 }
 
@@ -2949,6 +3463,7 @@ void musttailOptimizePage(SvboxSbIrInsn* insns, uint32_t count,
                 SbHandler termFn = tmpOps[runOps - 1u].fn;
                 tmpOps[runOps - 1u].aux16 = static_cast<uint16_t>(runInsns);
                 if (termFn != h_chain_b && termFn != h_chain_bl && termFn != h_chain_ret &&
+                    termFn != h_chain_blr && termFn != h_chain_br &&
                     termFn != h_plt_fast_bl && termFn != h_plt_arena_malloc && termFn != h_plt_arena_free) {
                     SbOp& ft = tmpOps[runOps++];
                     sb_memset(&ft, 0, sizeof(ft));
@@ -2967,8 +3482,8 @@ void musttailOptimizePage(SvboxSbIrInsn* insns, uint32_t count,
             sb_lock(&g_mt_lock);
             uint32_t bid = ~0u;
             if (ensurePoolsAllocatedLocked() &&
-                g_block_count < kMaxBlocks &&
-                g_op_count + runOps <= kMaxOps) {
+                g_block_count < g_max_blocks &&
+                g_op_count + runOps <= g_max_ops) {
                 bid = g_block_count++;
                 uint32_t opOff = g_op_count;
                 g_op_count += runOps;
@@ -3065,13 +3580,32 @@ void musttailOptimizePage(SvboxSbIrInsn* insns, uint32_t count,
 void musttailInvalidateRange(uint64_t lo, uint64_t hi) {
     sb_lock(&g_mt_lock);
     if (g_blocks) {
+        bool anyInvalidated = false;
         for (uint32_t i = 0; i < g_block_count; ++i) {
             if (g_blocks[i].valid && g_blocks[i].startPc < hi && g_blocks[i].endPc > lo) {
                 g_blocks[i].valid = 0u;
+                anyInvalidated = true;
                 if (g_pc_map) {
                     PcMapEntry& pe = g_pc_map[pcMapHash(g_blocks[i].startPc)];
                     if (pe.pc == g_blocks[i].startPc) {
                         __atomic_store_n(&pe.pc, 0ULL, __ATOMIC_RELEASE);
+                    }
+                }
+            }
+        }
+        // Clear any cross-page lazily cached chainTgt pointers so dlclose/munmap never leaves dangling links
+        if (anyInvalidated && g_ops) {
+            for (uint32_t i = 0; i < g_block_count; ++i) {
+                if (!g_blocks[i].valid || g_blocks[i].opCount == 0u) continue;
+                uint32_t base = g_blocks[i].opOff;
+                uint32_t cnt = g_blocks[i].opCount;
+                for (uint32_t j = (cnt >= 2u ? cnt - 2u : 0u); j < cnt; ++j) {
+                    SbOp& o = g_ops[base + j];
+                    if (o.chainTgt != nullptr) {
+                        __atomic_store_n(&o.chainTgt, static_cast<const SbOp*>(nullptr), __ATOMIC_RELEASE);
+                        if (o.fn == h_chain_blr || o.fn == h_chain_br) {
+                            __atomic_store_n(&o.imm64, 0ULL, __ATOMIC_RELEASE);
+                        }
                     }
                 }
             }
@@ -3094,10 +3628,11 @@ int musttailExecBlock(SvboxSbExecCtx* ctx, uint32_t blockId) {
     if (__builtin_expect(!g_blocks || !g_ops || blockId >= g_block_count || !g_blocks[blockId].valid, 0)) {
         return SVBOX_SB_EXEC_FALLBACK;
     }
+    const uint64_t origPc = ctx->curPc;
     const SbOp* startOp = g_ops + g_blocks[blockId].opOff;
     SbRunState st;
     st.nzcv = ctx->nzcv;
-    st.exitPc = ctx->curPc;
+    st.exitPc = origPc;
     st.pageBase = g_blocks[blockId].pageBase;
     st.chainLeft = g_tuning.max_chain_blocks;
     st.insnsExec = 0u;
@@ -3119,6 +3654,12 @@ int musttailExecBlock(SvboxSbExecCtx* ctx, uint32_t blockId) {
     uint32_t slot = static_cast<uint32_t>((tp >> 4) ^ (tp >> 10)) & 63u;
     g_tls_stats[slot].hits += 1ULL;
     g_tls_stats[slot].insns += static_cast<uint64_t>(st.insnsExec);
+    // CRITICAL: If SB_MEM_GUARD (e.g. NULL deref or low VA) exited back to the exact entry PC
+    // with 0 executed instructions, fall back to single-step so the real guest fault / handler runs
+    // instead of re-entering this MT-SB block in an infinite loop!
+    if (__builtin_expect(rc == SVBOX_SB_EXEC_BRANCH_PC && st.exitPc == origPc && st.insnsExec == 0u, 0)) {
+        return SVBOX_SB_EXEC_FALLBACK;
+    }
     return rc;
 }
 

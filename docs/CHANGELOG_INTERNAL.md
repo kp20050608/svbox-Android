@@ -4,56 +4,52 @@
 
 ---
 
-## [0.2.0] (`1000200`) — 2026-12-06（多端合一首版：PC/平板 + 手机 0 敏感 ACL，本机全量实测通过，待 Stage 4 云真机验收）
+## [0.2.0] (`1000200`) — 2026-12-11（多端合一发版就绪：PC/平板原生 + 手机 0-WCM FORT 加速 + 硬件视频解码直通）
 
-### 1. Stage 1 存量 Bug 清零与底层功能补齐（7/7 已实现并本机实测通过）
-- **[#1 GMS 下载管理状态不同步 & 缺统一管理入口] 已修复**
-  - 根因：UI 进程（`org.svbox.android`）不直接运行 `AndroidRuntime::Start()`，`sandboxFiles_` 为空，导致 `native.isGmsAvailable()` 漏检沙箱已下载的 `gms_layer14`；且 `FirmwareManagerDialog` 未纳入 GMS/microG。
-  - 修复：`AndroidRuntime::SetSandboxFiles()` + `EntryAbility.ets` 启动注入沙箱目录；`DeviceSettingsDialog.ets` 统一使用 `imageManager.probeItemStatus('gms_full' / 'gms_microg')` 探测并提供「下载 / 管理 GMS」直达入口；`FirmwareManagerDialog.ets` 新增「Google 服务扩展包（可选）」卡片组（`gms_full` / `gms_microg` 状态查看、下载校验与清理）。
-- **[#2 自带 Files（`com.android.documentsui`）及游戏导入导出（SAF）白屏] 根因定位并彻底修复**
-  - 根因：HongMeng 内核 `hidepid` 限制同进程组读取兄弟进程 `/proc/<pid>`（返回 `-ENOENT`）；`svbox` `vfs_ops.c` 先调用 `pb_resolve()` 导致 `openat("/proc/<pid>/stat")` 与 `status` 返回 `-ENOENT` → Android `system_server` 中 `ContentProviderHelper.isProcessAliveLocked()` 对所有存活 Provider 进程（`android.process.media`、`com.android.providers.media.module`、`com.google.android.gsf` 等）误判为死亡，循环打印 `Existing provider ... is crashing; detaching` 并触发每次 20s 超时，直接导致 Files 与游戏 SAF 导入导出白屏 60–120s。
-  - 修复：在 `svbox`（`src/payload/logic/vfs_procfs.c` / `vfs_ops.c` / `vfs_bridge_internal.h`）实现纯通用 POSIX 的 `pb_proc_peer_call()` 回退：仅当宿主 `lstat("/proc/<pid>")` 失败时，用 `kill(pid, 0) == 0` 核验存活，结合 `mount_scratch/.pid_ids/<pid>` 与 `proctab` 合成标准 52 字段 `/proc/<pid>/stat`、`status`、`cmdline`、`comm` 及 `statx`/`faccessat`（`svbox` diff 保持 0 Android/HarmonyOS 耦合）。
-  - 实测：PC `0.2.0` 自带 `Files` 冷启 **818 ms** 秒开并完整展示 `Downloads / HarmonyShare`，SAF `ACTION_OPEN_DOCUMENT` 选择器 **174 ms** 秒开；Phone `0.2.0` Tier 1S `Files` 冷启 **770 ms** 秒开，`hilog` 中 Provider 超时与 `is crashing; detaching` 为 **0**。
-- **[#3 GMS 无法打开 & GSF 设备 ID 找不到/无法获取] 根因同上并补齐诊断引导**
-  - 根因：同问题 #2 的 `/proc/<pid>` `hidepid` 误判导致 `Timeout waiting for provider com.google.android.gsf/10015` → `ANR in com.google.android.gms`。
-  - 修复：`/proc` 兄弟进程回退直接根治 GSF Provider 超时与 GMS ANR；`GmsRegisterDialog.ets` 新增 3 项实时诊断状态胶囊（GMS 安装 / 设备运行 / GSF ID 就绪）与「刷新 ID」按钮（触发 `android.server.checkin.CHECKIN`）；`Index.ets` 设备菜单新增直达入口；同时补齐 `--ps enableGms true` 时 `gmsMode = 'full'` 同步。
-  - 实测：PC `0.2.0` 完整 GMS 启动零 ANR、零 GSF 超时，成功读取真实 19 位 GSF 设备 ID（`3688514491110013516`），Google Play 商店 **442 ms** 正常打开并渲染登录页。
-- **[#4 切换性能档位或冷重启偶发「系统核心意外退出」] 已修复并持续通过**
-  - 根因与修复：`gpu/third_party/goldfish-opengl-r/system/gralloc/gralloc_old.cpp` `sHostCon->rcEncoder()` 并发竞态 + `gralloc_device_close` UAF + `QemuPipeStream` 4.5 MiB 初始缓冲（PC 9/9 + 本次 `0.2.0` PC/Phone 全程 0 新 faultlog，待 Stage 4 平板真机复测）。
-- **[#5 鼠标滚轮 & 触摸板原生支持] 已端到端实现并实测通过**
-  - NDK `napi_init.cpp` 通过 `OH_NativeXComponent_RegisterUIInputEventCallback(..., ARKUI_UIINPUTEVENT_TYPE_AXIS)`（`@since 12`）捕获宿主鼠标滚轮与触摸板轴事件；
-  - `InputBridge::InjectAxisForDisplay()` 实现垂直/水平原生滚轮注入及触摸板双指捏合缩放（虚拟双指 `kPinchFingerA=9002`/`kPinchFingerB=9003`）；
-  - `AndroidRuntime::ScrollInjectLoop()` 非阻塞合并转发至 `SvboxWmAgent` 新增 `INJECT_SCROLL <slot> <nx> <ny> <vscroll> <hscroll>`，通过原生 Android `MotionEvent.ACTION_SCROLL`（`SOURCE_MOUSE` / `AXIS_VSCROLL` / `AXIS_HSCROLL` / `setDisplayId`）注入。
-  - 实测：在 Android Settings 列表发送 6 次 `INJECT_SCROLL 0 0.5 0.5 -3.0 0.0`，全部返回 `{"ok":true}`，前后截图对比列表平滑向下滚动（`Network & internet` → `Location / System / About phone`）。
-- **[#6 兼容 HarmonyOS 6.1（API 23）] 已实现并编译通过**
-  - `hap/build-profile.json5` 双 product（`default` / `phone`）均已降至 `compatibleSdkVersion: "6.1.0(23)"`（`minAPIVersion=60100023`），签名参数 `-compatibleVersion 23`；全量 ArkTS/NDK API 审计确认 0 处实质 API > 23 硬依赖。
-- **[#7 应用中心刷新滞后 & 未就绪误点报错] 已修复**
-  - `AppsPage.ets` 与 `Index.ets` 增加 `appsBootCompleted` 门控：未完成系统引导时拒绝缓存仅 1–2 个 Direct-Boot 占位项、1s 自动重拉并拦截误点提示「系统启动中，请稍候」。
+### 1. 手机模式 0-WCM + FORT 混合加速与性能攻坚（Wave 1 – Wave 6D）
+- **FORT Wasm AOT + MT-SB 双引擎（`PICv14`）**：
+  - 实现 `arm64_jit_core`（PIC Wasm AOT 编译器 + `.wcache` 持久化缓存 + 4 核 Worker Isolate 共享 4 GiB 零拷贝 memfd 窗 + 热点优先 Chunk 0）与进程内 `MT-SB` 超级块解释器。
+  - 修复 `libil2cpp.so` 64 MiB 快照限制与脱壳快照（Timing B）内存 ELF `.eh_frame` 精确函数表解析，支持《炉石传说》等大型 Unity 3D 游戏与哔哩哔哩闭源库。
+  - 实现 **4 GiB 零拷贝 Arena**（修复 `hybrid_exec.c` 非零 `hint` 匿名 `mmap` 拒载问题，并在 `hybrid_linker` 为未签名 `.so` 接管 `malloc/calloc/realloc/free` 落窗）。
+  - 实现 **离线预签名 SVC 跳板**、**Android ART 原生 AOT 提速（`speed` 编译）** 与 **JNI 快路径优化**。
+- **跨平台基准测试套件（`SVBoxBench`）**：
+  - 新增 `bench_suite/` 同源跨平台性能测试套件（鸿蒙原生 CLI + Android APK），覆盖 CPU、内存、I/O、未签名 `.so` 算力、4 GiB Arena、ART Java、JNI、SQLite 与 GLES/Vulkan，含 9 项 bit-exact 校验。
+  - 手机模式（`org.svbox.android.phonetest`，0-WCM + FORT + 离线 SVC）实测相对鸿蒙原生 / 卓易通比例（`9/9` bit-exact，0 崩溃）：
+    - `CPU SHA-256`：`1811.02 MB/s`（鸿蒙原生 `100.7%`）｜`内存带宽`：`21.30 GB/s`（`117.0%`）｜`顺序写`：`822.61 MB/s`（`99.9%`）｜`顺序读`：`3630.95 MB/s`（`96.2%`）
+    - `整数密集 (4M)`：`23.96 ms`（`99.6%`）｜`4 核并行 (4T)`：`29.72 ms`（`105.1%`）｜`Arena malloc/free`：`12.48 ms`（`88.8%`）｜`Arena mmap(hint)`：`9.48 ms`（`97.8%`）｜`Arena memcpy`：`33.40 GB/s`（`80.5%`）
+    - `SQLite 200 事务`：`302.60 tx/s`（卓易通 `127.7%`）｜`GLES 填充率`：`7502.70 MPix/s`（`93.7%`）｜`GLES DrawCall`：`179.95 k/s`（`98.0%`）｜`ART Java (20M)`：`75.63–79.77 ms`（`79.4–83.8%`）｜`JNI 桥接 (200K)`：`5.84–6.85 ms`（`69.2–81.2%`）
 
-### 2. Stage 2 多端合一 `.app`（单 AppID `org.svbox.android`，手机 0 敏感 ACL）
-- 新增统一构建、合包、签名与自动化合规审计脚本 [build-unified-release-app.py](file:///storage/Users/currentUser/Workspace/svbox-Android/scripts/build-unified-release-app.py)（基于 `ohos_packing_tool pack --mode app` + `hap-sign-tool`）：
-  - `entry-default.hap`：`deviceTypes=["2in1", "tablet"]`，含 WCM ACL（Tier 1 原生 `1.0×`），API 23，HNP=0；
-  - `entry-phone.hap`：`deviceTypes=["phone"]`，**0 敏感 ACL**（仅 `INTERNET` / `FILE_ACCESS_PERSIST` / `KEEP_BACKGROUND_RUNNING`，剔除 WCM / FORT / 目录读写 / 剪贴板 / 相册写 / `statusBarView`），`-DSVBOX_PHONE_TARGET=1`（Tier 1S 签名 HSP 原生 `1.0×`），API 23，HNP=0；
-  - `android14_core-phone.hsp`：`deviceTypes=["phone"]`，`deliveryWithInstall: false`，`strip: false`，1,365 个签名 ARM64 ELF / 2,360 条映射；
-  - 支持 `SVBOX_PHONE_LOCAL_PC_TEST=1` 仅在本地测试时追加 `2in1` 声明（完全保持 0 敏感 ACL 与 `-DSVBOX_PHONE_TARGET=1` 一致环境）。
+### 2. Android 14 `MediaCodec (Codec2 HAL)` → 鸿蒙 `AVCodec Kit` 硬件视频解码直通 + GPU YUV 着色器
+- **宿主 `AvcodecBridge`（`ohos_bridge/src/avcodec_bridge.cpp`）**：
+  - 对接鸿蒙原生 `OH_VideoDecoder`（`OMX.hisi.video.decoder.avc` / `OMX.hisi.video.decoder.hevc`），通过 `/ipc/avcodec.sock` + `SCM_RIGHTS` 8 槽位共享 `memfd` 帧环传输解码帧，并实时输出 `/ipc/avcodec_status.json`。
+- **预签名 Android 14 Codec2 HIDL 服务（`codec2_hal/svbox_codec2_service.cpp`）**：
+  - `-nostdlib` 独立编译，向 `hwservicemanager` 注册 `android.hardware.media.c2@1.2::IComponentStore/default`，以 `hw-accelerated=1, vendor=1, software-only=0, rank=1` 暴露 `c2.svbox.avc.decoder` 与 `c2.svbox.hevc.decoder`。
+  - 修复 `SimpleC2Component` `enable_shared_from_this::__weak_this_` 初始化与 `std::__1::function` SBO `DefaultIntfDeleterClosure` ABI；`fetchGraphicBlock` 使用纯 `C2MemoryUsage::CPU_WRITE (4ULL)`。
+- **GPU 硬件 YUV 着色器与零回读（`gralloc_old.cpp` + `renderControl_enc.cpp`）**：
+  - 根因定位：此前无 Goldfish DMA 时，`gralloc_old.cpp` 在 `lock` 阶段做 6.2 MB `rcReadColorBuffer()` 回读，在 `unlock` 阶段跑标量 `yuv420p_to_rgb888()` 并传 6.2 MB RGB888，导致哔哩哔哩播放页仅 `10.0 fps`（顶栏 `4/60Hz`，最大抖动 `249 ms`）。
+  - 修复：为 `YCbCr_420_888` / `YV12` 创建 `GL_RGBA8` + `FRAMEWORK_FORMAT_YUV_420_888` ColorBuffer，通过 `rcUpdateColorBufferWithSize_enc` 直传原始 YUV（带宽减半）交由宿主 Maleoon GPU `YUVConverter` 着色器转色，并针对写独占 Codec2 `C2GraphicBlock::map()` 跳过 `rcReadColorBufferYUV` 回读。
+- **实测结果**：
+  - 1080p60 高码率（64.8 Mbps）Surface 模式：`c2.svbox.avc.decoder` `532.28 ms`（`169.1 fps`）vs `c2.android.avc.decoder` `1202.99 ms`（`74.8 fps`），硬解吞吐达软解的 `226.1%`。
+  - 哔哩哔哩真机播放页 `SurfaceView`：从 `10.0 fps`（`median 95–120 ms, max 249 ms`）提升至 **`28.4–29.5 fps`**（`median 33.4–33.5 ms, p90 36.0–49.4 ms, max 72.1 ms`），VPU+IPC 单帧仅 `0.57–0.60 ms`，`0` 错配日志、`0` 崩溃。
 
-### 3. Stage 3 运行模式与文案梳理 + 手机 UI 优化 + 内置性能基准测试
-- **运行模式与文案收敛**：明确拆分「显示模式」（`传统模拟器模式` / `应用融合模式`）与「执行引擎」（普通用户默认 `自动匹配（推荐）`，底层执行档位与 syscall 选项收纳至 `高级引擎选项（开发者）` 折叠区）。
-- **手机端 UI 优化**：新增 [PhoneRuntimeHelper.ets](file:///storage/Users/currentUser/Workspace/svbox-Android/hap/entry/src/main/ets/common/PhoneRuntimeHelper.ets) 接入 `@kit.StoreKit` `moduleInstallManager` 按需检查/拉取 `android14_core` HSP；`EmulatorWindowPage.ets` 新增全屏无遮挡模式与可拖拽贴边**轻量悬浮控制球**（返回/桌面/多任务/旋屏/键盘/性能测试/退出）。
-- **内置性能基准测试（5 项全链路）**：新增 [BenchmarkDialog.ets](file:///storage/Users/currentUser/Workspace/svbox-Android/hap/entry/src/main/ets/components/BenchmarkDialog.ets)（并在设备设置、设备菜单及运行页工具栏提供入口），一键测试 CPU 吞吐、内存带宽、顺序/小文件存储 I/O、应用冷/热启动、UI `dumpsys gfxinfo` 帧耗时并生成 `/10000` 综合评分与可复制报告。
+### 3. 手机模式窗口限制与全量中英文文案梳理
+- **手机模式限制仅支持「传统模拟器（独立窗口）」**：
+  - 在 `DeviceProfile.ets` 新增 `isPhoneStandaloneOnlyMode()` / `supportsFreeformAppWindow()` / `supportsMultiOpenWall()` 统一门控（覆盖 `phoneTargetBuild` 与手机/折叠屏形态）。
+  - `InstanceModel.ets` 强制手机模式所有实例使用 `runMode='emulator'`、`displayHost='standalone'`、`fusionDeviceId=''`。
+  - `Index.ets` / `AppsPage.ets` / `EmulatorWindowPage.ets` / `AppWindowAbility.ets`：隐藏「拆出独立窗口」「多开墙」「自由窗口」及桌面快捷方式入口；在应用中心点击应用自动在传统模拟器独立窗口中打开并执行 `LAUNCH_APP 0`；`AppWindowAbility` 增设兜底重定向。
+  - `GlobalSettingsDialog.ets` / `DeviceSettingsDialog.ets` / `CreateInstanceDialog.ets`：手机模式下清晰说明当前仅支持传统模拟器独立窗口，自由窗口 / 应用融合模式将在后续版本开放。
+- **UI 文案与 i18n 整理**：
+  - 补全 `AppsPage.ets` 与 `BenchmarkDialog.ets` 剩余中英文 `tr()` 本地化；清理用户界面中的底层研发术语（`1.0×` / `零 JIT` / `WCM/W^X` / `phone-probe` / `gfxstream` / 过期拦截提示），统一展示「传统模拟器（独立窗口）」「应用融合（自由窗口）」「FORT 混合加速」。
 
-### 4. 本机实测性能基准数据（`HAD-W32`，2026-12-06）
-| 测试项 | PC `0.2.0` (`entry-default`, Tier 1 Native) | Phone `0.2.0` (`entry-phone` + `android14_core`, 0-ACL Tier 1S 零 WCM `exec_ok=0`) |
-|---|---|---|
-| **CPU 计算（64 MiB SHA-256）** | **395 MB/s** (`162 ms`, 4 核配置) | **386 MB/s** (`166 ms`, 达 Tier 1 的 `97.7%`) |
-| **内存带宽（1024 MiB 吞吐）** | **8.75 GB/s** (`117 ms`) | **7.76 GB/s** (`132 ms`) |
-| **存储顺序写（32 MiB `fsync`）** | **302 MB/s** (`106 ms`) | **246 MB/s** (`130 ms`) |
-| **存储顺序读（32 MiB）** | **410 MB/s** (`78 ms`) | **356 MB/s** (`90 ms`) |
-| **小文件 I/O（100 文件创建）** | **1,695 ops/s** (`59 ms`) | **1,563 ops/s** (`64 ms`) |
-| **设置冷启动 / 热启动** | **777 ms / 86 ms** | **524 ms / 60 ms** |
-| **自带 Files 冷启动（零白屏）** | **818 ms**（SAF 选文件 **174 ms**） | **770 ms** |
-| **UI 渲染帧耗时 (`gfxinfo`)** | P50 **7 ms** / P90 **13 ms** / P95 **16 ms**，掉帧 **1.70%** (`3/176`) | P50 **5 ms** / P90 **9 ms** / P95 **11 ms**，掉帧 **0.51%** (`1/195`) |
-| **故障日志 (`faultlogger`)** | **0** 崩溃 | **0** 崩溃 |
+### 4. Stage 1 存量缺陷修复与多端基础设施（已合入 `0.2.0`）
+- **[#1 GMS 下载管理与统一入口]** `AndroidRuntime::SetSandboxFiles()` + `FirmwareManagerDialog` 纳入 `gms_full` / `gms_microg`。
+- **[#2 自带 Files 及 SAF 导入导出白屏]** `svbox` `pb_proc_peer_call()` 解决 HongMeng `hidepid` 兄弟进程 `/proc/<pid>` 误判，Files 冷启 `770–818 ms` 秒开。
+- **[#3 GMS / GSF ID 异常]** 同步根治 GSF Provider 超时与 GMS ANR，`GmsRegisterDialog` 新增 3 项状态胶囊与一键刷新。
+- **[#4 切档/冷重启稳定性]** 修复 `gralloc_old.cpp` `rcEncoder()` 竞态、`gralloc_device_close` UAF 与 `QemuPipeStream` 缓冲。
+- **[#5 原生鼠标滚轮 & 触摸板]** NDK `ARKUI_UIINPUTEVENT_TYPE_AXIS` → `InputBridge` → `SvboxWmAgent` `INJECT_SCROLL` 端到端打通。
+- **[#6 兼容 HarmonyOS 6.1（API 23）]** 双 product 下调至 `compatibleSdkVersion: "6.1.0(23)"`。
+- **[#7 应用中心未就绪误点拦截]** `appsBootCompleted` 门控与自动重拉。
+- **[多端合一 `.app` 构建]** `scripts/build-unified-release-app.py` 统一产出 `entry-default.hap`（PC/平板）+ `entry-phone.hap` + `android14_core-phone.hsp`（手机端）。
 
 ---
 

@@ -77,6 +77,9 @@ export function localizeRuntimeStatus(
   const raw: string = (rawStatus ?? '').trim();
   const low: string = raw.toLowerCase();
 
+  if (raw.includes('正在自动恢复系统核心') || low.includes('err_uexec_respawn')) {
+    return tr('正在自动恢复系统核心...', 'Recovering Android core...', lang);
+  }
   if (low.includes('zygote') && (raw.includes('异常') || low.includes('exit') || low.includes('died') || low.includes('crash'))) {
     return tr('系统核心意外退出，请重启设备', 'Android core exited unexpectedly, please restart', lang);
   }

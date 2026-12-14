@@ -244,6 +244,7 @@ private:
     std::thread bootThread_;
     std::thread artdThread_;
     std::thread swcodecThread_;
+    std::thread hwcodecThread_;
     std::thread lmkdThread_;
     std::thread logdwThread_;
     std::thread dnsThread_;
@@ -280,6 +281,7 @@ private:
     std::string execDenyLogPath_;
     std::string hybridRpcSockPath_;
     std::atomic<bool> activeHybridJit_{false};
+    std::atomic<bool> activeHybridInterpreterOnly_{false};
     svbox_hybrid::HybridJitServer hybridJitServer_;
     std::string qemuArmPath_;
     std::string arm32BinfmtFlags_ = "H0";

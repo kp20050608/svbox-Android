@@ -93,6 +93,7 @@ struct WasmBuf {
     void loadMem1I32(uint32_t off)  { u8(0x28); u8(0x42); u8(0x01); u32(off); }
     void storeMem1I32(uint32_t off) { u8(0x36); u8(0x42); u8(0x01); u32(off); }
     void loadMem1F32(uint32_t off)  { u8(0x2A); u8(0x42); u8(0x01); u32(off); }
+    void loadMem1F64(uint32_t off)  { u8(0x2B); u8(0x43); u8(0x01); u32(off); }
     void loadMem1V128(uint32_t off) { u8(0xFD); u32(0x00); u8(0x44); u8(0x01); u32(off); }
     void storeMem1V128(uint32_t off){ u8(0xFD); u32(0x0B); u8(0x44); u8(0x01); u32(off); }
 
@@ -106,6 +107,8 @@ struct WasmBuf {
     void storeMem0V128Off(uint32_t o){ u8(0xFD); u32(0x0B); u8(0x00); u32(o); }
     void loadMem0F32Off(uint32_t o)  { u8(0x2A); u8(0x00); u32(o); }
     void storeMem0F32Off(uint32_t o) { u8(0x38); u8(0x00); u32(o); }
+    void loadMem0F64Off(uint32_t o)  { u8(0x2B); u8(0x00); u32(o); }
+    void storeMem0F64Off(uint32_t o) { u8(0x39); u8(0x00); u32(o); }
 
     // SIMD128 prefix helper
     void simd(uint32_t op) { u8(0xFD); u32(op); }
@@ -138,7 +141,8 @@ constexpr uint32_t kTypeResolveLocal  = 2; // (i32) -> i32
 constexpr uint32_t kTypeSlowLoad      = 3; // (i64, i32, i32) -> i64
 constexpr uint32_t kTypeSlowStore     = 4; // (i64, i64, i32) -> i32
 constexpr uint32_t kTypeDispatchCross = 5; // (i64) -> i32
-constexpr uint32_t kTypeFastLeaf      = 6; // (i64, i64, i64, i64) -> i64 (zero-mem1 fast leaf ABI)
+constexpr uint32_t kTypeFastLeaf       = 6; // (i64, i64, i64, i64) -> i64 (zero-mem1 fast leaf ABI)
+constexpr uint32_t kTypeFastLeafSwitch = 7; // (i64, i64, i64, i64, i32) -> i64 (Wave 6a direct-call switch)
 
 struct ChunkLayout {
     uint32_t fnSlowLoad = ~0u;
@@ -154,36 +158,25 @@ struct ChunkLayout {
     uint32_t fnStrlen = 0;
     uint32_t fnStrcmp = 0;
     uint32_t fnExportDispatch = 0;
+    uint32_t fnSlowIndirect = 0;     // out-of-line slow BLR fallback (keeps hot BLR loops tiny!)
+    uint32_t fnFastLeafSwitch = ~0u; // optional direct-call switch when 1 <= numFastLeafs <= 24
     uint32_t fnUserBase = 0; // first compiled ARM64 function index
 
-    // Wave 4: Fast-Leaf register-ABI table 1 + static mem2 direct-mapped hash table
+    // Wave 4/6: Fast-Leaf register-ABI table 1 + static mem2 direct-mapped hash table
     uint32_t numFastLeafs = 0;        // table indices [0 .. numFastLeafs-1]
     uint32_t fastLeafReadArgMask = 0; // subset of 0x0F (x0..x3) read by fast-leafs
     uint32_t fastLeafClobberMask = 0; // union of (writeGpr & ~1u) across fast-leafs
     bool     hasMem2Hash = false;
+    uint8_t  mem2HashMode = 0;        // 0 = mul-hash, 1 = direct (rel32 & byteMask), 2 = ((rel32<<1) & byteMask)
     uint32_t mem2HashShiftBits = 0;   // M = 1 << mem2HashShiftBits (128..2048)
     uint32_t mem2HashMult = 0;
+    uint32_t mem2HashByteMask = 0;    // (M - 1) << 3 for mode 1/2 (zero-multiply 1-insn hash!)
 };
 
 // =============================================================================
 // Dense per-function register promotion layout (Opt 1)
 // =============================================================================
 struct FuncRegLayout {
-    // Fixed scratch locals (always allocated):
-    //   0: bbIdx  (i32)
-    //   1: nzcv   (i32)
-    //   2: tmpI32 (i32)
-    //   3: tmpA   (i64)
-    //   4: tmpB   (i64)
-    //   5: tmpR   (i64)
-    //   6: exclAddr (i64)
-    //   7: exclVal  (i64)
-    //   8: tmpF32 (f32)
-    //   9: tmpF64 (f64)
-    //  10: tmpV   (v128)
-    //  11..: dense used GPR locals (i64)
-    //  ..  : dense used SP local (i64, if usesSp)
-    //  ..  : dense used VEC locals (v128)
     static constexpr uint32_t kLocBbIdx     = 0;
     static constexpr uint32_t kLocNzcv      = 1;
     static constexpr uint32_t kLocTmpI32    = 2;
@@ -194,16 +187,18 @@ struct FuncRegLayout {
     static constexpr uint32_t kLocSpan1     = 7;
     static constexpr uint32_t kLocSpan2     = 8;
     static constexpr uint32_t kLocSpan3     = 9;
-    static constexpr uint32_t kLocA         = 10;
-    static constexpr uint32_t kLocB         = 11;
-    static constexpr uint32_t kLocR         = 12;
-    static constexpr uint32_t kLocExclAddr  = 13;
-    static constexpr uint32_t kLocExclVal   = 14;
-    static constexpr uint32_t kLocSoBase    = 15; // register-pinned g_so_base (i64)
-    static constexpr uint32_t kLocTmpF32    = 16;
-    static constexpr uint32_t kLocTmpF64    = 17;
-    static constexpr uint32_t kLocTmpV      = 18;
-    static constexpr uint32_t kFixedLocals  = 19;
+    static constexpr uint32_t kLocBailPc    = 10; // shared cold bailout relOff (i32)
+    static constexpr uint32_t kLocA         = 11;
+    static constexpr uint32_t kLocB         = 12;
+    static constexpr uint32_t kLocR         = 13;
+    static constexpr uint32_t kLocExclAddr  = 14;
+    static constexpr uint32_t kLocExclVal   = 15;
+    static constexpr uint32_t kLocSoBase    = 16; // register-pinned g_so_base (i64)
+    static constexpr uint32_t kLocArenaBase = 17; // register-pinned (u64)g_arena_hi32 << 32 (i64)
+    static constexpr uint32_t kLocTmpF32    = 18;
+    static constexpr uint32_t kLocTmpF64    = 19;
+    static constexpr uint32_t kLocTmpV      = 20;
+    static constexpr uint32_t kFixedLocals  = 21;
 
     uint32_t readGprMask = 0;
     uint32_t writeGprMask = 0;
@@ -213,6 +208,8 @@ struct FuncRegLayout {
     uint32_t usedVecMask = 0;
     uint32_t nonScalarF32VecMask = 0;
     uint32_t scalarF32VecMask = 0;
+    uint32_t nonScalarF64VecMask = 0;
+    uint32_t scalarF64VecMask = 0;
     uint32_t calleeSaveDMask = 0;
     bool usesSp = false;
     bool writesSp = false;
@@ -224,16 +221,21 @@ struct FuncRegLayout {
     uint32_t vecLocal[32]{};
     uint32_t numDynI64 = 0;
     uint32_t numDynF32 = 0;
+    uint32_t numDynF64 = 0;
     uint32_t numDynV128 = 0;
 
     bool isScalarF32(uint32_t v) const {
         return v < 32u && ((scalarF32VecMask & (1u << v)) != 0u);
+    }
+    bool isScalarF64(uint32_t v) const {
+        return v < 32u && ((scalarF64VecMask & (1u << v)) != 0u);
     }
 
     void finalize() {
         usedGprMask = readGprMask | writeGprMask;
         usedVecMask = readVecMask | writeVecMask;
         scalarF32VecMask = usedVecMask & ~nonScalarF32VecMask;
+        scalarF64VecMask = (usedVecMask & ~scalarF32VecMask) & ~nonScalarF64VecMask;
         uint32_t nextIdx = kFixedLocals;
         numDynI64 = 0;
         for (uint32_t r = 0; r < 31; ++r) {
@@ -260,9 +262,16 @@ struct FuncRegLayout {
                 vecLocal[v] = ~0u;
             }
         }
+        numDynF64 = 0;
+        for (uint32_t v = 0; v < 32; ++v) {
+            if (scalarF64VecMask & (1u << v)) {
+                vecLocal[v] = nextIdx++;
+                numDynF64++;
+            }
+        }
         numDynV128 = 0;
         for (uint32_t v = 0; v < 32; ++v) {
-            if ((usedVecMask & ~scalarF32VecMask) & (1u << v)) {
+            if ((usedVecMask & ~(scalarF32VecMask | scalarF64VecMask)) & (1u << v)) {
                 vecLocal[v] = nextIdx++;
                 numDynV128++;
             }
@@ -270,15 +279,17 @@ struct FuncRegLayout {
     }
 
     void emitLocalDecls(WasmBuf& fn) const {
-        uint32_t groups = 5 + (numDynI64 > 0 ? 1 : 0) + (numDynF32 > 0 ? 1 : 0) + (numDynV128 > 0 ? 1 : 0);
+        uint32_t groups = 5 + (numDynI64 > 0 ? 1 : 0) + (numDynF32 > 0 ? 1 : 0) +
+                          (numDynF64 > 0 ? 1 : 0) + (numDynV128 > 0 ? 1 : 0);
         fn.u32(groups);
-        fn.u32(10); fn.u8(0x7F);                 // 0..9: bbIdx, nzcv, tmpI32, budget, arenaHi, fusedCond, span0..3
-        fn.u32(6); fn.u8(0x7E);                  // 10..15: tmpA, tmpB, tmpR, exclAddr, exclVal, soBase
-        fn.u32(1); fn.u8(0x7D);                  // 16: f32
-        fn.u32(1); fn.u8(0x7C);                  // 17: f64
-        fn.u32(1); fn.u8(0x7B);                  // 18: v128
+        fn.u32(11); fn.u8(0x7F);                 // 0..10: bbIdx, nzcv, tmpI32, budget, arenaHi, fusedCond, span0..3, bailPc
+        fn.u32(7); fn.u8(0x7E);                  // 11..17: tmpA, tmpB, tmpR, exclAddr, exclVal, soBase, arenaBase
+        fn.u32(1); fn.u8(0x7D);                  // 18: f32
+        fn.u32(1); fn.u8(0x7C);                  // 19: f64
+        fn.u32(1); fn.u8(0x7B);                  // 20: v128
         if (numDynI64 > 0)  { fn.u32(numDynI64);  fn.u8(0x7E); }
         if (numDynF32 > 0)  { fn.u32(numDynF32);  fn.u8(0x7D); }
+        if (numDynF64 > 0)  { fn.u32(numDynF64);  fn.u8(0x7C); }
         if (numDynV128 > 0) { fn.u32(numDynV128); fn.u8(0x7B); }
     }
 };
@@ -335,6 +346,8 @@ void emitLoadUsedRegs(WasmBuf& c, const WasmAotCompileOptions& opts, const FuncR
             c.i32Const(0);
             if (rl.isScalarF32(v)) {
                 c.loadMem1F32(opts.regVOff + v * 16u);
+            } else if (rl.isScalarF64(v)) {
+                c.loadMem1F64(opts.regVOff + v * 16u);
             } else {
                 c.loadMem1V128(opts.regVOff + v * 16u);
             }
@@ -375,6 +388,15 @@ void emitFlushRegs(WasmBuf& c, const WasmAotCompileOptions& opts, const FuncRegL
                     c.simdLane(0x20, 0); // f32x4.replace_lane 0 (zero-extends upper 96 bits per ARM64)
                     c.storeMem1V128(opts.regVOff + v * 16u);
                 }
+            } else if (rl.isScalarF64(v)) {
+                // Only flush written scalar D regs (preserves upper 64 bits for read-only D regs!)
+                if (rl.writeVecMask & (1u << v)) {
+                    c.i32Const(0);
+                    c.v128ConstZero();
+                    c.localGet(rl.vecLocal[v]);
+                    c.simdLane(0x22, 0); // f64x2.replace_lane 0 (zero-extends upper 64 bits per ARM64)
+                    c.storeMem1V128(opts.regVOff + v * 16u);
+                }
             } else {
                 c.i32Const(0);
                 c.localGet(rl.vecLocal[v]);
@@ -400,6 +422,18 @@ void emitBailoutReturn(WasmBuf& c, const WasmAotCompileOptions& opts, const Func
     c.storeMem1I64(opts.regPcOff);
     c.i32Const(static_cast<int32_t>(status));
     c.u8(0x0F); // return
+}
+
+// Wave 6a: Tiny 7-byte branch to function-level shared cold bailout block $bail (eliminates 90%+ flush bloat!)
+inline void emitFastBail(WasmBuf& c, const WasmAotCompileOptions& opts, const FuncRegLayout& rl,
+                         uint32_t exitRelOff, uint32_t bailDepth) {
+    if (bailDepth != ~0u) {
+        c.i32Const(static_cast<int32_t>(exitRelOff));
+        c.localSet(FuncRegLayout::kLocBailPc);
+        c.u8(0x0C); c.u32(bailDepth); // br $bail
+    } else {
+        emitBailoutReturn(c, opts, rl, exitRelOff, opts.statusPaused);
+    }
 }
 
 void emitSetLogicFlags(WasmBuf& c, bool is64, uint32_t locR) {
@@ -526,48 +560,47 @@ void emitExtendVal(WasmBuf& c, uint8_t extType, uint8_t shiftAmt) {
 }
 
 // =============================================================================
-// Opt 4: 4 GiB Aligned Zero-Subtraction Fast/Slow Memory Template
-// Fast path: ((addr >> 32) == $g_arena_hi32) && (lo32 >= guardMin) -> direct mem0
+// Opt 4: 4 GiB Aligned Zero-Subtraction Fast/Slow Memory Template (Wave 6a 1-Compare!)
+// Fast path: ((addr - $locArenaBase - guardMin) <_u (4GiB - guardMin)) -> direct mem0
 // Slow path: env.slow_load / env.slow_store (NEVER blacklists the function!)
 // =============================================================================
 void emitFastAddrCheck(WasmBuf& c, uint32_t locAddr, uint32_t guardMin) {
-    // Pure register-pinned 4 GiB check: (addr >> 32) == $locArenaHi [&& lo32 >= guardMin]
-    c.localGet(locAddr);
-    c.i64Const(32);
-    c.u8(0x88); // i64.shr_u
-    c.u8(0xA7); // i32.wrap_i64
-    c.localGet(FuncRegLayout::kLocArenaHi);
-    c.u8(0x46); // i32.eq
-    if (guardMin != 0) {
+    if (guardMin == 0u) {
+        // 3-insn zero-constant check: ((addr ^ kLocArenaBase) >> 32) == 0 -> eor + tst + b.ne!
         c.localGet(locAddr);
-        c.u8(0xA7); // i32.wrap_i64
-        c.localTee(FuncRegLayout::kLocTmpI32);
-        c.i32Const(static_cast<int32_t>(guardMin));
-        c.u8(0x4F); // i32.ge_u
-        c.u8(0x71); // i32.and
+        c.localGet(FuncRegLayout::kLocArenaBase);
+        c.u8(0x85); // i64.xor
+        c.i64Const(32);
+        c.u8(0x88); // i64.shr_u
+        c.u8(0x50); // i64.eqz
+        return;
     }
+    c.localGet(locAddr);
+    c.u8(0xA7); // i32.wrap_i64 (zero-cost W alias, required by callers reading kLocTmpI32)
+    c.localSet(FuncRegLayout::kLocTmpI32);
+    c.localGet(locAddr);
+    c.localGet(FuncRegLayout::kLocArenaBase);
+    c.u8(0x7D); // i64.sub
+    c.i64Const(static_cast<int64_t>(guardMin));
+    c.u8(0x7D); // i64.sub
+    c.i64Const(static_cast<int64_t>(0x100000000ULL - static_cast<uint64_t>(guardMin)));
+    c.u8(0x54); // i64.lt_u (proves high32 == arenaHi && lo32 >= guardMin in 1 compare!)
 }
 
-// Single-check for pair access [addr .. addr + 2*memSize): guarantees lo32 + 2*memSize does not wrap 4 GiB
+// Single-compare check for pair access [addr .. addr + pairBytes): proves arenaHi + guardMin + no 4GiB wrap!
 void emitFastPairAddrCheck(WasmBuf& c, uint32_t locAddr, uint32_t guardMin, uint32_t pairBytes) {
     c.localGet(locAddr);
-    c.i64Const(32);
-    c.u8(0x88); // i64.shr_u
     c.u8(0xA7); // i32.wrap_i64
-    c.localGet(FuncRegLayout::kLocArenaHi);
-    c.u8(0x46); // i32.eq
+    c.localSet(FuncRegLayout::kLocTmpI32);
     c.localGet(locAddr);
-    c.u8(0xA7); // i32.wrap_i64
-    c.localTee(FuncRegLayout::kLocTmpI32);
-    if (guardMin != 0) {
-        c.i32Const(static_cast<int32_t>(guardMin));
-        c.u8(0x4F); // i32.ge_u
-        c.u8(0x71); // i32.and
-        c.localGet(FuncRegLayout::kLocTmpI32);
+    c.localGet(FuncRegLayout::kLocArenaBase);
+    c.u8(0x7D); // i64.sub
+    if (guardMin != 0u) {
+        c.i64Const(static_cast<int64_t>(guardMin));
+        c.u8(0x7D); // i64.sub
     }
-    c.i32Const(static_cast<int32_t>(0xFFFFFFFFu - pairBytes));
-    c.u8(0x4D); // i32.le_u
-    c.u8(0x71); // i32.and
+    c.i64Const(static_cast<int64_t>(0x100000000ULL - static_cast<uint64_t>(guardMin) - static_cast<uint64_t>(pairBytes)));
+    c.u8(0x54); // i64.lt_u (1 single compare replaces 3 compares + 2 ands!)
 }
 
 void emitMemLoad64Op(WasmBuf& c, uint8_t memSize, bool isSigned, uint32_t off) {
@@ -586,7 +619,10 @@ void emitMemStore64Op(WasmBuf& c, uint8_t memSize, uint32_t off) {
 
 // Fast direct f32 load from address in kLocB -> leaves f32 on stack
 void emitMemLoadF32(WasmBuf& c, const WasmAotCompileOptions& opts, const FuncRegLayout& rl,
-                    const ChunkLayout& layout, uint32_t insRelOff, bool allowSlowCall = true) {
+                    const ChunkLayout& layout, uint32_t insRelOff, bool allowSlowCall = true,
+                    uint32_t bailDepth = ~0u) {
+    const uint32_t b1 = (bailDepth != ~0u) ? (bailDepth + 1u) : ~0u;
+    const uint32_t b2 = (bailDepth != ~0u) ? (bailDepth + 2u) : ~0u;
     emitFastAddrCheck(c, FuncRegLayout::kLocB, 0u);
     c.u8(0x04); c.u8(0x7D); // if (result f32)
     c.localGet(FuncRegLayout::kLocB);
@@ -599,16 +635,14 @@ void emitMemLoadF32(WasmBuf& c, const WasmAotCompileOptions& opts, const FuncReg
         c.call(layout.fnSlowLoad);
         c.u8(0xA7); c.u8(0xBE); // i32.wrap_i64 -> f32.reinterpret_i32
         if (opts.pauseFlagOff != 0) {
-            c.localSet(FuncRegLayout::kLocTmpF32);
             c.i32Const(0); c.loadMem1I32(opts.pauseFlagOff);
             c.u8(0x04); c.u8(0x40);
-            emitBailoutReturn(c, opts, rl, insRelOff, opts.statusPaused);
+            emitFastBail(c, opts, rl, insRelOff, b2);
             c.u8(0x0B);
-            c.localGet(FuncRegLayout::kLocTmpF32);
         }
     } else {
-        emitBailoutReturn(c, opts, rl, insRelOff, opts.statusPaused);
-        c.f32Const(0.0f);
+        emitFastBail(c, opts, rl, insRelOff, b1);
+        if (b1 == ~0u) c.f32Const(0.0f);
     }
     c.u8(0x0B);
 }
@@ -616,7 +650,9 @@ void emitMemLoadF32(WasmBuf& c, const WasmAotCompileOptions& opts, const FuncReg
 // Fast direct f32 store from f32 local locF32 to address in kLocB
 void emitMemStoreF32(WasmBuf& c, const WasmAotCompileOptions& opts, const FuncRegLayout& rl,
                      const ChunkLayout& layout, uint32_t insRelOff, uint32_t locF32,
-                     bool allowSlowCall = true) {
+                     bool allowSlowCall = true, uint32_t bailDepth = ~0u) {
+    const uint32_t b1 = (bailDepth != ~0u) ? (bailDepth + 1u) : ~0u;
+    const uint32_t b2 = (bailDepth != ~0u) ? (bailDepth + 2u) : ~0u;
     emitFastAddrCheck(c, FuncRegLayout::kLocB, 0x400000u);
     c.u8(0x04); c.u8(0x40);
     c.localGet(FuncRegLayout::kLocTmpI32);
@@ -629,10 +665,66 @@ void emitMemStoreF32(WasmBuf& c, const WasmAotCompileOptions& opts, const FuncRe
         c.i32Const(4);
         c.call(layout.fnSlowStore);
         c.u8(0x04); c.u8(0x40);
-        emitBailoutReturn(c, opts, rl, insRelOff, opts.statusPaused);
+        emitFastBail(c, opts, rl, insRelOff, b2);
         c.u8(0x0B);
     } else {
-        emitBailoutReturn(c, opts, rl, insRelOff, opts.statusPaused);
+        emitFastBail(c, opts, rl, insRelOff, b1);
+    }
+    c.u8(0x0B);
+}
+
+// Fast direct f64 load from address in kLocB -> leaves f64 on stack
+void emitMemLoadF64(WasmBuf& c, const WasmAotCompileOptions& opts, const FuncRegLayout& rl,
+                    const ChunkLayout& layout, uint32_t insRelOff, bool allowSlowCall = true,
+                    uint32_t bailDepth = ~0u) {
+    const uint32_t b1 = (bailDepth != ~0u) ? (bailDepth + 1u) : ~0u;
+    const uint32_t b2 = (bailDepth != ~0u) ? (bailDepth + 2u) : ~0u;
+    emitFastAddrCheck(c, FuncRegLayout::kLocB, 0u);
+    c.u8(0x04); c.u8(0x7C); // if (result f64)
+    c.localGet(FuncRegLayout::kLocB);
+    c.u8(0xA7);
+    c.loadMem0F64Off(0);
+    c.u8(0x05);
+    if (opts.useSlowMemImports && allowSlowCall) {
+        c.localGet(FuncRegLayout::kLocB);
+        c.i32Const(8); c.i32Const(0);
+        c.call(layout.fnSlowLoad);
+        c.u8(0xBF); // f64.reinterpret_i64
+        if (opts.pauseFlagOff != 0) {
+            c.i32Const(0); c.loadMem1I32(opts.pauseFlagOff);
+            c.u8(0x04); c.u8(0x40);
+            emitFastBail(c, opts, rl, insRelOff, b2);
+            c.u8(0x0B);
+        }
+    } else {
+        emitFastBail(c, opts, rl, insRelOff, b1);
+        if (b1 == ~0u) c.f64Const(0.0);
+    }
+    c.u8(0x0B);
+}
+
+// Fast direct f64 store from f64 local locF64 to address in kLocB
+void emitMemStoreF64(WasmBuf& c, const WasmAotCompileOptions& opts, const FuncRegLayout& rl,
+                     const ChunkLayout& layout, uint32_t insRelOff, uint32_t locF64,
+                     bool allowSlowCall = true, uint32_t bailDepth = ~0u) {
+    const uint32_t b1 = (bailDepth != ~0u) ? (bailDepth + 1u) : ~0u;
+    const uint32_t b2 = (bailDepth != ~0u) ? (bailDepth + 2u) : ~0u;
+    emitFastAddrCheck(c, FuncRegLayout::kLocB, 0x400000u);
+    c.u8(0x04); c.u8(0x40);
+    c.localGet(FuncRegLayout::kLocTmpI32);
+    c.localGet(locF64);
+    c.storeMem0F64Off(0);
+    c.u8(0x05);
+    if (opts.useSlowMemImports && allowSlowCall) {
+        c.localGet(FuncRegLayout::kLocB);
+        c.localGet(locF64); c.u8(0xBD); // i64.reinterpret_f64
+        c.i32Const(8);
+        c.call(layout.fnSlowStore);
+        c.u8(0x04); c.u8(0x40);
+        emitFastBail(c, opts, rl, insRelOff, b2);
+        c.u8(0x0B);
+    } else {
+        emitFastBail(c, opts, rl, insRelOff, b1);
     }
     c.u8(0x0B);
 }
@@ -640,7 +732,9 @@ void emitMemStoreF32(WasmBuf& c, const WasmAotCompileOptions& opts, const FuncRe
 // Address in kLocB -> leaves loaded i64 on stack (zero-subtraction, 1-compare fast path!)
 void emitMemLoad64(WasmBuf& c, const WasmAotCompileOptions& opts, const FuncRegLayout& rl,
                    const ChunkLayout& layout, uint32_t insRelOff, uint8_t memSize, bool isSigned,
-                   bool allowSlowCall = true) {
+                   bool allowSlowCall = true, uint32_t bailDepth = ~0u) {
+    const uint32_t b1 = (bailDepth != ~0u) ? (bailDepth + 1u) : ~0u;
+    const uint32_t b2 = (bailDepth != ~0u) ? (bailDepth + 2u) : ~0u;
     emitFastAddrCheck(c, FuncRegLayout::kLocB, 0u);
     c.u8(0x04); c.u8(0x7E); // if (result i64)
     c.localGet(FuncRegLayout::kLocB);
@@ -659,12 +753,12 @@ void emitMemLoad64(WasmBuf& c, const WasmAotCompileOptions& opts, const FuncRegL
             c.i32Const(0);
             c.loadMem1I32(opts.pauseFlagOff);
             c.u8(0x04); c.u8(0x40);
-            emitBailoutReturn(c, opts, rl, insRelOff, opts.statusPaused);
+            emitFastBail(c, opts, rl, insRelOff, b2);
             c.u8(0x0B);
         }
     } else {
-        emitBailoutReturn(c, opts, rl, insRelOff, opts.statusPaused);
-        c.i64Const(0);
+        emitFastBail(c, opts, rl, insRelOff, b1);
+        if (b1 == ~0u) c.i64Const(0);
     }
     c.u8(0x0B);
 }
@@ -672,7 +766,9 @@ void emitMemLoad64(WasmBuf& c, const WasmAotCompileOptions& opts, const FuncRegL
 // Address in kLocB, value in locVal -> stores memSize bytes
 void emitMemStore64(WasmBuf& c, const WasmAotCompileOptions& opts, const FuncRegLayout& rl,
                     const ChunkLayout& layout, uint32_t insRelOff, uint8_t memSize, uint32_t locVal,
-                    bool allowSlowCall = true) {
+                    bool allowSlowCall = true, uint32_t bailDepth = ~0u) {
+    const uint32_t b1 = (bailDepth != ~0u) ? (bailDepth + 1u) : ~0u;
+    const uint32_t b2 = (bailDepth != ~0u) ? (bailDepth + 2u) : ~0u;
     emitFastAddrCheck(c, FuncRegLayout::kLocB, 0x400000u); // protect 4 MiB control+guard
     c.u8(0x04); c.u8(0x40); // if
     c.localGet(FuncRegLayout::kLocTmpI32);
@@ -688,10 +784,10 @@ void emitMemStore64(WasmBuf& c, const WasmAotCompileOptions& opts, const FuncReg
         c.i32Const(memSize);
         c.call(layout.fnSlowStore);
         c.u8(0x04); c.u8(0x40);
-        emitBailoutReturn(c, opts, rl, insRelOff, opts.statusPaused);
+        emitFastBail(c, opts, rl, insRelOff, b2);
         c.u8(0x0B);
     } else {
-        emitBailoutReturn(c, opts, rl, insRelOff, opts.statusPaused);
+        emitFastBail(c, opts, rl, insRelOff, b1);
     }
     c.u8(0x0B);
 }
@@ -699,16 +795,18 @@ void emitMemStore64(WasmBuf& c, const WasmAotCompileOptions& opts, const FuncReg
 // Load 1/2/4/8/16 bytes from address in kLocB into v128 (upper bytes zero-extended, per ARM64 LDR B/H/S/D/Q)
 void emitMemLoadVec(WasmBuf& c, const WasmAotCompileOptions& opts, const FuncRegLayout& rl,
                     const ChunkLayout& layout, uint32_t insRelOff, uint8_t memSize,
-                    bool allowSlowCall = true) {
+                    bool allowSlowCall = true, uint32_t bailDepth = ~0u) {
     if (memSize < 16) {
         // Load into i64 (zero-extended) then place in lane 0 of zeroed v128
-        emitMemLoad64(c, opts, rl, layout, insRelOff, memSize, false, allowSlowCall);
+        emitMemLoad64(c, opts, rl, layout, insRelOff, memSize, false, allowSlowCall, bailDepth);
         c.localSet(FuncRegLayout::kLocR);
         c.v128ConstZero();
         c.localGet(FuncRegLayout::kLocR);
         c.simdLane(0x1E, 0); // i64x2.replace_lane 0
         return;
     }
+    const uint32_t b1 = (bailDepth != ~0u) ? (bailDepth + 1u) : ~0u;
+    const uint32_t b2 = (bailDepth != ~0u) ? (bailDepth + 2u) : ~0u;
     // 16-byte Q load: fast path uses hardware v128.load on mem0!
     emitFastAddrCheck(c, FuncRegLayout::kLocB, 0x240000u);
     c.u8(0x04); c.u8(0x7B); // if (result v128)
@@ -725,12 +823,12 @@ void emitMemLoadVec(WasmBuf& c, const WasmAotCompileOptions& opts, const FuncReg
         if (opts.pauseFlagOff != 0) {
             c.i32Const(0); c.loadMem1I32(opts.pauseFlagOff);
             c.u8(0x04); c.u8(0x40);
-            emitBailoutReturn(c, opts, rl, insRelOff, opts.statusPaused);
+            emitFastBail(c, opts, rl, insRelOff, b2);
             c.u8(0x0B);
         }
     } else {
-        emitBailoutReturn(c, opts, rl, insRelOff, opts.statusPaused);
-        c.v128ConstZero();
+        emitFastBail(c, opts, rl, insRelOff, b1);
+        if (b1 == ~0u) c.v128ConstZero();
     }
     c.u8(0x0B);
 }
@@ -738,14 +836,16 @@ void emitMemLoadVec(WasmBuf& c, const WasmAotCompileOptions& opts, const FuncReg
 // Store 1/2/4/8/16 bytes from v128 local locV to address in kLocB
 void emitMemStoreVec(WasmBuf& c, const WasmAotCompileOptions& opts, const FuncRegLayout& rl,
                      const ChunkLayout& layout, uint32_t insRelOff, uint8_t memSize, uint32_t locV,
-                     bool allowSlowCall = true) {
+                     bool allowSlowCall = true, uint32_t bailDepth = ~0u) {
     if (memSize < 16) {
         c.localGet(locV);
         c.simdLane(0x1D, 0); // i64x2.extract_lane 0
         c.localSet(FuncRegLayout::kLocR);
-        emitMemStore64(c, opts, rl, layout, insRelOff, memSize, FuncRegLayout::kLocR, allowSlowCall);
+        emitMemStore64(c, opts, rl, layout, insRelOff, memSize, FuncRegLayout::kLocR, allowSlowCall, bailDepth);
         return;
     }
+    const uint32_t b1 = (bailDepth != ~0u) ? (bailDepth + 1u) : ~0u;
+    const uint32_t b2 = (bailDepth != ~0u) ? (bailDepth + 2u) : ~0u;
     emitFastAddrCheck(c, FuncRegLayout::kLocB, 0x400000u);
     c.u8(0x04); c.u8(0x40);
     c.localGet(FuncRegLayout::kLocTmpI32);
@@ -757,72 +857,72 @@ void emitMemStoreVec(WasmBuf& c, const WasmAotCompileOptions& opts, const FuncRe
         c.localGet(locV); c.simdLane(0x1D, 0);
         c.i32Const(8); c.call(layout.fnSlowStore);
         c.u8(0x04); c.u8(0x40);
-        emitBailoutReturn(c, opts, rl, insRelOff, opts.statusPaused);
+        emitFastBail(c, opts, rl, insRelOff, b2);
         c.u8(0x0B);
         c.localGet(FuncRegLayout::kLocB); c.i64Const(8); c.u8(0x7C);
         c.localGet(locV); c.simdLane(0x1D, 1);
         c.i32Const(8); c.call(layout.fnSlowStore);
         c.u8(0x04); c.u8(0x40);
-        emitBailoutReturn(c, opts, rl, insRelOff, opts.statusPaused);
+        emitFastBail(c, opts, rl, insRelOff, b2);
         c.u8(0x0B);
     } else {
-        emitBailoutReturn(c, opts, rl, insRelOff, opts.statusPaused);
+        emitFastBail(c, opts, rl, insRelOff, b1);
     }
     c.u8(0x0B);
 }
 
-// Coalesced base-register span guard: proves [rn + minOff .. rn + maxEnd) lies strictly inside
-// the 4 GiB Arena (no 32-bit wraparound, >= guardMin if store/Q-load) with ZERO slow_load calls!
-// Single-shift formula: (lo64 >> 32) == arenaHi && ((u32)lo64 - guardMin) <=_u (0xFFFFFFFF - span - guardMin).
-// Also caches lo32 into spanLocal (kLocSpan0..3) when non-zero so subsequent unchecked accesses emit
-// a single `local.get $spanLocal` with constant positive Wasm memarg.offset (zero wrap/add)!
+// Coalesced base-register span guard (Wave 6a: 1-compare 64-bit unsigned range check + 7-byte $bail!):
+// Proves [rn + minOff .. rn + maxEnd) lies strictly inside the 4 GiB Arena (>= guardMin, no wrap)
+// via: (lo64 - kLocArenaBase - guardMin) <_u (0x100000000ULL - guardMin - spanBytes).
 template <typename OnColdBailFn>
 void emitCoalescedSpanGuard(WasmBuf& c, const WasmAotCompileOptions& opts, const FuncRegLayout& rl,
                             uint32_t insRelOff, uint8_t rn, int64_t minOff, int64_t maxEnd,
-                            uint32_t guardMin, uint32_t spanLocal, OnColdBailFn&& onColdBail) {
+                            uint32_t guardMin, uint32_t spanLocal, uint32_t bailDepth,
+                            OnColdBailFn&& onColdBail) {
     // kLocA = rn + minOff
     emitGetX(c, rl, rn, false);
     if (minOff != 0) { c.i64Const(minOff); c.u8(0x7C); }
-    c.localTee(FuncRegLayout::kLocA);
-    c.i64Const(32); c.u8(0x88); c.u8(0xA7);
-    c.localGet(FuncRegLayout::kLocArenaHi);
-    c.u8(0x46); // (lo64 >> 32) == arenaHi
-
     const uint64_t spanBytes = (maxEnd > minOff) ? static_cast<uint64_t>(maxEnd - minOff) : 1ULL;
-    const uint32_t loLoc = (spanLocal != 0u) ? spanLocal : FuncRegLayout::kLocTmpI32;
-    c.localGet(FuncRegLayout::kLocA);
-    c.u8(0xA7); // lo32 = i32.wrap_i64(lo64)
-    c.localTee(loLoc);
+    const uint32_t b1 = (bailDepth != ~0u) ? (bailDepth + 1u) : ~0u;
     if (spanBytes <= 0x10000000ULL && (static_cast<uint64_t>(guardMin) + spanBytes) < 0xFFFFFFFFULL) {
-        if (guardMin != 0u) {
-            c.i32Const(static_cast<int32_t>(guardMin));
-            c.u8(0x6B); // i32.sub -> wraps below guardMin to >= 0xFFC00000
+        if (spanLocal != 0u) {
+            c.localTee(FuncRegLayout::kLocA);
+            c.u8(0xA7); // zero-cost W alias -> cache lo32 in spanLocal
+            c.localSet(spanLocal);
+            c.localGet(FuncRegLayout::kLocA);
         }
-        uint32_t maxDelta = 0xFFFFFFFFu - static_cast<uint32_t>(spanBytes) - guardMin;
-        c.i32Const(static_cast<int32_t>(maxDelta));
-        c.u8(0x4D); // i32.le_u -> proves lo32 >= guardMin && lo32 + spanBytes <= 0xFFFFFFFF
-        c.u8(0x71); // &&
+        c.localGet(FuncRegLayout::kLocArenaBase);
+        c.u8(0x7D); // i64.sub
+        if (guardMin != 0u) {
+            c.i64Const(static_cast<int64_t>(guardMin));
+            c.u8(0x7D); // i64.sub
+        }
+        c.i64Const(static_cast<int64_t>(0x100000000ULL - static_cast<uint64_t>(guardMin) - spanBytes));
+        c.u8(0x5A); // i64.ge_u -> failed check! (1 single compare!)
     } else {
-        // Fallback for huge spans (>256 MiB)
-        if (guardMin != 0u) {
-            c.i32Const(static_cast<int32_t>(guardMin));
-            c.u8(0x4F); // lo32 >=_u guardMin
-            c.u8(0x71);
-        } else {
-            c.u8(0x1A); // drop lo32
+        // Rare fallback for huge spans (>256 MiB)
+        c.localTee(FuncRegLayout::kLocA);
+        if (spanLocal != 0u) {
+            c.u8(0xA7); c.localSet(spanLocal);
+            c.localGet(FuncRegLayout::kLocA);
         }
+        c.localGet(FuncRegLayout::kLocArenaBase);
+        c.u8(0x7D);
+        if (guardMin != 0u) { c.i64Const(static_cast<int64_t>(guardMin)); c.u8(0x7D); }
+        c.i64Const(static_cast<int64_t>(0x100000000ULL - static_cast<uint64_t>(guardMin)));
+        c.u8(0x5A); // lo failed
         emitGetX(c, rl, rn, false);
         int64_t hiOff = maxEnd - 1;
         if (hiOff != 0) { c.i64Const(hiOff); c.u8(0x7C); }
-        c.i64Const(32); c.u8(0x88); c.u8(0xA7);
-        c.localGet(FuncRegLayout::kLocArenaHi);
-        c.u8(0x46); // (hi >> 32) == arenaHi
-        c.u8(0x71); // &&
+        c.localGet(FuncRegLayout::kLocArenaBase);
+        c.u8(0x7D);
+        c.i64Const(static_cast<int64_t>(0x100000000ULL));
+        c.u8(0x5A); // hi failed
+        c.u8(0x72); // i32.or
     }
-    c.u8(0x45); // i32.eqz -> failed check!
     c.u8(0x04); c.u8(0x40);
     onColdBail();
-    emitBailoutReturn(c, opts, rl, insRelOff, opts.statusPaused);
+    emitFastBail(c, opts, rl, insRelOff, b1);
     c.u8(0x0B);
 }
 
@@ -837,6 +937,7 @@ struct FpSimdRegInfo {
     uint32_t readVec = 0;
     uint32_t writeVec = 0;
     uint32_t nonScalarF32Vec = 0; // regs touched as non-S (D, Q, integer/vector SIMD)
+    uint32_t nonScalarF64Vec = 0; // regs touched as non-D (S, Q, integer/vector SIMD)
     bool readsNzcv = false;
     bool writesNzcv = false;
     bool usesSp = false;
@@ -862,7 +963,14 @@ bool tryEmitFpSimd(uint32_t raw, bool dryRun, FpSimdRegInfo& info,
             c->simdLane(0x1F, 0); // f32x4.extract_lane 0
         }
     };
-    auto getD = [&](uint8_t r) { c->localGet(rl->vecLocal[r]); c->simdLane(0x21, 0); }; // f64x2.extract_lane 0
+    auto getD = [&](uint8_t r) {
+        if (rl->isScalarF64(r)) {
+            c->localGet(rl->vecLocal[r]);
+        } else {
+            c->localGet(rl->vecLocal[r]);
+            c->simdLane(0x21, 0); // f64x2.extract_lane 0
+        }
+    };
     auto setSFromTop = [&](uint8_t r) {
         if (rl->isScalarF32(r)) {
             c->localSet(rl->vecLocal[r]);
@@ -875,11 +983,15 @@ bool tryEmitFpSimd(uint32_t raw, bool dryRun, FpSimdRegInfo& info,
         }
     };
     auto setDFromTop = [&](uint8_t r) {
-        c->localSet(FuncRegLayout::kLocTmpF64);
-        c->v128ConstZero();
-        c->localGet(FuncRegLayout::kLocTmpF64);
-        c->simdLane(0x22, 0); // f64x2.replace_lane 0
-        c->localSet(rl->vecLocal[r]);
+        if (rl->isScalarF64(r)) {
+            c->localSet(rl->vecLocal[r]);
+        } else {
+            c->localSet(FuncRegLayout::kLocTmpF64);
+            c->v128ConstZero();
+            c->localGet(FuncRegLayout::kLocTmpF64);
+            c->simdLane(0x22, 0); // f64x2.replace_lane 0
+            c->localSet(rl->vecLocal[r]);
+        }
     };
 
     // 1. Scalar FP Data-Processing (2-source): FADD/FSUB/FMUL/FDIV/FMAX/FMIN/FMAXNM/FMINNM
@@ -893,6 +1005,7 @@ bool tryEmitFpSimd(uint32_t raw, bool dryRun, FpSimdRegInfo& info,
             info.readVec = (1u << rn) | (1u << rm);
             info.writeVec = (1u << rd);
             if (isD) info.nonScalarF32Vec = info.readVec | info.writeVec;
+            else     info.nonScalarF64Vec = info.readVec | info.writeVec;
             if (dryRun) return true;
             if (isD) { getD(rn); getD(rm); } else { getS(rn); getS(rm); }
             switch (opcode) {
@@ -920,6 +1033,7 @@ bool tryEmitFpSimd(uint32_t raw, bool dryRun, FpSimdRegInfo& info,
             info.readVec = (1u << rn) | (1u << rm) | (1u << ra);
             info.writeVec = (1u << rd);
             if (isD) info.nonScalarF32Vec = info.readVec | info.writeVec;
+            else     info.nonScalarF64Vec = info.readVec | info.writeVec;
             if (dryRun) return true;
             // FMADD: ra + rn*rm; FMSUB: ra - rn*rm; FNMADD: -ra - rn*rm; FNMSUB: -ra + rn*rm
             if (isD) {
@@ -948,9 +1062,10 @@ bool tryEmitFpSimd(uint32_t raw, bool dryRun, FpSimdRegInfo& info,
             info.supported = true;
             info.readVec = (1u << rn);
             info.writeVec = (1u << rd);
-            if (opc == 4u && isD) info.nonScalarF32Vec = (1u << rn);
-            else if (opc == 5u && !isD) info.nonScalarF32Vec = (1u << rd);
-            else if (isD) info.nonScalarF32Vec = info.readVec | info.writeVec;
+            if (opc == 4u && isD)       { info.nonScalarF32Vec = (1u << rn); info.nonScalarF64Vec = (1u << rd); }
+            else if (opc == 5u && !isD) { info.nonScalarF32Vec = (1u << rd); info.nonScalarF64Vec = (1u << rn); }
+            else if (isD)               { info.nonScalarF32Vec = info.readVec | info.writeVec; }
+            else                        { info.nonScalarF64Vec = info.readVec | info.writeVec; }
             if (dryRun) return true;
             if (opc == 4u && isD) { // FCVT Sd, Dn
                 getD(rn); c->u8(0xB6); setSFromTop(rd); return true;
@@ -987,6 +1102,7 @@ bool tryEmitFpSimd(uint32_t raw, bool dryRun, FpSimdRegInfo& info,
             info.supported = true;
             info.writeVec = (1u << rd);
             if (ftype == 1u) info.nonScalarF32Vec = info.writeVec;
+            else             info.nonScalarF64Vec = info.writeVec;
             if (dryRun) return true;
             if (ftype == 0u) {
                 uint32_t exp8 = ((expB ^ 1u) << 7) | (expB ? 0x7Cu : 0x00u) | expRest;
@@ -1014,6 +1130,7 @@ bool tryEmitFpSimd(uint32_t raw, bool dryRun, FpSimdRegInfo& info,
             info.supported = true;
             info.readVec = (1u << rn) | (withZero ? 0u : (1u << rm));
             if (isD) info.nonScalarF32Vec = info.readVec;
+            else     info.nonScalarF64Vec = info.readVec;
             info.writesNzcv = true;
             if (dryRun) return true;
             if (!needFlags) return true;
@@ -1063,6 +1180,7 @@ bool tryEmitFpSimd(uint32_t raw, bool dryRun, FpSimdRegInfo& info,
             info.readVec = (1u << rn) | (1u << rm);
             info.writeVec = (1u << rd);
             if (isD) info.nonScalarF32Vec = info.readVec | info.writeVec;
+            else     info.nonScalarF64Vec = info.readVec | info.writeVec;
             info.readsNzcv = true;
             if (dryRun) return true;
             if (isD) { getD(rn); getD(rm); emitCondCheck(*c, cond); c->u8(0x1B); setDFromTop(rd); }
@@ -1086,6 +1204,7 @@ bool tryEmitFpSimd(uint32_t raw, bool dryRun, FpSimdRegInfo& info,
                 if (rn < 31) info.readGpr = (1u << rn);
                 info.writeVec = (1u << rd);
                 if (isD) info.nonScalarF32Vec = info.writeVec;
+                else     info.nonScalarF64Vec = info.writeVec;
                 if (dryRun) return true;
                 emitGetX(*c, *rl, rn, false);
                 if (!sf) {
@@ -1104,6 +1223,7 @@ bool tryEmitFpSimd(uint32_t raw, bool dryRun, FpSimdRegInfo& info,
                 info.supported = true;
                 info.readVec = (1u << rn);
                 if (isD) info.nonScalarF32Vec = info.readVec;
+                else     info.nonScalarF64Vec = info.readVec;
                 if (rd < 31) info.writeGpr = (1u << rd);
                 if (dryRun) return true;
                 if (isD) getD(rn); else getS(rn);
@@ -1124,6 +1244,7 @@ bool tryEmitFpSimd(uint32_t raw, bool dryRun, FpSimdRegInfo& info,
                 info.supported = true;
                 info.readVec = (1u << rn);
                 if (isD) info.nonScalarF32Vec = info.readVec;
+                else     info.nonScalarF64Vec = info.readVec;
                 if (rd < 31) info.writeGpr = (1u << rd);
                 if (dryRun) return true;
                 if (isD) { getD(rn); c->u8(0xBD); }
@@ -1137,6 +1258,7 @@ bool tryEmitFpSimd(uint32_t raw, bool dryRun, FpSimdRegInfo& info,
                 if (rn < 31) info.readGpr = (1u << rn);
                 info.writeVec = (1u << rd);
                 if (isD) info.nonScalarF32Vec = info.writeVec;
+                else     info.nonScalarF64Vec = info.writeVec;
                 if (dryRun) return true;
                 emitGetX(*c, *rl, rn, false);
                 if (isD) { c->u8(0xBF); setDFromTop(rd); }
@@ -1146,9 +1268,53 @@ bool tryEmitFpSimd(uint32_t raw, bool dryRun, FpSimdRegInfo& info,
         }
     }
 
+    // 7b. Advanced SIMD Scalar Two-Register Miscellaneous:
+    //     SCVTF/UCVTF Sd, Sn / Dd, Dn (0 1 U 11110 0 sz 10000 11101 10 Rn Rd)
+    //     FCVTZS/FCVTZU Sd, Sn / Dd, Dn (0 1 U 11110 1 sz 10000 11011 10 Rn Rd)
+    if ((raw & 0xDFBFFC00u) == 0x5E21D800u || (raw & 0xDFBFFC00u) == 0x5EA1B800u) {
+        const bool isFcvt = ((raw & 0x00800000u) != 0u);
+        const bool isUnsigned = (bits32(raw, 29, 29) != 0u);
+        const bool isD = (bits32(raw, 22, 22) != 0u);
+        info.supported = true;
+        info.readVec = (1u << rn);
+        info.writeVec = (1u << rd);
+        if (isD) info.nonScalarF32Vec = info.readVec | info.writeVec;
+        else     info.nonScalarF64Vec = info.readVec | info.writeVec;
+        if (dryRun) return true;
+        if (!isFcvt) {
+            // SCVTF / UCVTF: integer bits in low lane of Vn -> float in low lane of Vd
+            if (isD) {
+                getD(rn);
+                c->u8(0xBD); // i64.reinterpret_f64
+                c->u8(isUnsigned ? 0xBA : 0xB9); // f64.convert_i64_u / _s
+                setDFromTop(rd);
+            } else {
+                getS(rn);
+                c->u8(0xBC); // i32.reinterpret_f32
+                c->u8(isUnsigned ? 0xB3 : 0xB2); // f32.convert_i32_u / _s
+                setSFromTop(rd);
+            }
+        } else {
+            // FCVTZS / FCVTZU: float in low lane of Vn -> saturating int bits in low lane of Vd
+            if (isD) {
+                getD(rn);
+                c->u8(0xFC); c->u32(isUnsigned ? 0x07 : 0x06); // i64.trunc_sat_f64_u / _s
+                c->u8(0xBF); // f64.reinterpret_i64
+                setDFromTop(rd);
+            } else {
+                getS(rn);
+                c->u8(0xFC); c->u32(isUnsigned ? 0x01 : 0x00); // i32.trunc_sat_f32_u / _s
+                c->u8(0xBE); // f32.reinterpret_i32
+                setSFromTop(rd);
+            }
+        }
+        return true;
+    }
+
     // All vector/SIMD instructions below operate on full v128 locals
     auto markAllVecNonScalar = [&]() {
         info.nonScalarF32Vec = info.readVec | info.writeVec;
+        info.nonScalarF64Vec = info.readVec | info.writeVec;
     };
 
     // 8. Advanced SIMD 128-bit (Q=1) Three-Same Vector Ops (1:1 Wasm SIMD128!)
@@ -1484,6 +1650,9 @@ bool tryEmitFpSimd(uint32_t raw, bool dryRun, FpSimdRegInfo& info,
             if (dryRun) return true;
             if (isZeroD && rl->isScalarF32(rd)) {
                 c->f32Const(0.0f);
+                c->localSet(rl->vecLocal[rd]);
+            } else if (isZeroD && rl->isScalarF64(rd)) {
+                c->f64Const(0.0);
                 c->localSet(rl->vecLocal[rd]);
             } else {
                 c->v128ConstBytes(bytes);
@@ -2614,6 +2783,7 @@ CompiledFuncBody compileOneFunction(
                 markReadG(ins.rn, true);
                 rl.writeVecMask |= (1u << ins.rd);
                 if (ins.memSize != 4) rl.nonScalarF32VecMask |= (1u << ins.rd);
+                if (ins.memSize != 8) rl.nonScalarF64VecMask |= (1u << ins.rd);
                 if (ins.writeback) markWriteG(ins.rn, true);
                 hasSimd = true;
                 break;
@@ -2621,6 +2791,7 @@ CompiledFuncBody compileOneFunction(
                 markReadG(ins.rn, true);
                 rl.readVecMask |= (1u << ins.rd);
                 if (ins.memSize != 4) rl.nonScalarF32VecMask |= (1u << ins.rd);
+                if (ins.memSize != 8) rl.nonScalarF64VecMask |= (1u << ins.rd);
                 if (ins.writeback) markWriteG(ins.rn, true);
                 hasSimd = true;
                 break;
@@ -2629,6 +2800,7 @@ CompiledFuncBody compileOneFunction(
                 markReadG(ins.rm, false);
                 rl.writeVecMask |= (1u << ins.rd);
                 if (ins.memSize != 4) rl.nonScalarF32VecMask |= (1u << ins.rd);
+                if (ins.memSize != 8) rl.nonScalarF64VecMask |= (1u << ins.rd);
                 hasSimd = true;
                 break;
             case Arm64Op::kStrVecReg:
@@ -2636,17 +2808,20 @@ CompiledFuncBody compileOneFunction(
                 markReadG(ins.rm, false);
                 rl.readVecMask |= (1u << ins.rd);
                 if (ins.memSize != 4) rl.nonScalarF32VecMask |= (1u << ins.rd);
+                if (ins.memSize != 8) rl.nonScalarF64VecMask |= (1u << ins.rd);
                 hasSimd = true;
                 break;
             case Arm64Op::kLdrVecLit:
                 rl.writeVecMask |= (1u << ins.rd);
                 if (ins.memSize != 4) rl.nonScalarF32VecMask |= (1u << ins.rd);
+                if (ins.memSize != 8) rl.nonScalarF64VecMask |= (1u << ins.rd);
                 hasSimd = true;
                 break;
             case Arm64Op::kLdpVec:
                 markReadG(ins.rn, true);
                 rl.writeVecMask |= (1u << ins.rd) | (1u << ins.ra);
                 if (ins.memSize != 4) rl.nonScalarF32VecMask |= (1u << ins.rd) | (1u << ins.ra);
+                if (ins.memSize != 8) rl.nonScalarF64VecMask |= (1u << ins.rd) | (1u << ins.ra);
                 if (ins.writeback) markWriteG(ins.rn, true);
                 hasSimd = true;
                 break;
@@ -2654,6 +2829,7 @@ CompiledFuncBody compileOneFunction(
                 markReadG(ins.rn, true);
                 rl.readVecMask |= (1u << ins.rd) | (1u << ins.ra);
                 if (ins.memSize != 4) rl.nonScalarF32VecMask |= (1u << ins.rd) | (1u << ins.ra);
+                if (ins.memSize != 8) rl.nonScalarF64VecMask |= (1u << ins.rd) | (1u << ins.ra);
                 if (ins.writeback) markWriteG(ins.rn, true);
                 hasSimd = true;
                 break;
@@ -2665,6 +2841,7 @@ CompiledFuncBody compileOneFunction(
                 rl.readVecMask |= (1u << ins.rn);
                 rl.writeVecMask |= (1u << ins.rd);
                 rl.nonScalarF32VecMask |= (1u << ins.rn) | (1u << ins.rd);
+                rl.nonScalarF64VecMask |= (1u << ins.rn) | (1u << ins.rd);
                 hasSimd = true;
                 break;
             case Arm64Op::kFpSimd:
@@ -2675,6 +2852,7 @@ CompiledFuncBody compileOneFunction(
                     rl.readVecMask |= fpInfos[i].readVec;
                     rl.writeVecMask |= fpInfos[i].writeVec;
                     rl.nonScalarF32VecMask |= fpInfos[i].nonScalarF32Vec;
+                    rl.nonScalarF64VecMask |= fpInfos[i].nonScalarF64Vec;
                     if (fpInfos[i].usesSp) rl.usesSp = true;
                     if (fpInfos[i].writesSp) { rl.usesSp = true; rl.writesSp = true; }
                     hasSimd = true;
@@ -2705,6 +2883,12 @@ CompiledFuncBody compileOneFunction(
                         markReadG(30, false); // tail-call return sets mem1.pc = x30
                         rl.readVecMask |= 0x3u;
                         rl.writeVecMask |= 0x1u;
+                        bool isF32Math = (pltIt->second == AotLeafLibcKind::kFabsf || pltIt->second == AotLeafLibcKind::kSqrtf ||
+                                          pltIt->second == AotLeafLibcKind::kFloorf || pltIt->second == AotLeafLibcKind::kCeilf ||
+                                          pltIt->second == AotLeafLibcKind::kTruncf || pltIt->second == AotLeafLibcKind::kRoundf ||
+                                          pltIt->second == AotLeafLibcKind::kFminf || pltIt->second == AotLeafLibcKind::kFmaxf);
+                        if (isF32Math) rl.nonScalarF64VecMask |= 0x3u;
+                        else           rl.nonScalarF32VecMask |= 0x3u;
                         hasInlineLibc = true;
                     } else if (opts.enableLeafLibcInline && pltIt != pltMap.end()) {
                         markReadG(30, false); // tail-call return sets mem1.pc = x30
@@ -2746,6 +2930,12 @@ CompiledFuncBody compileOneFunction(
                     if (isInlineFpMath(pltIt->second)) {
                         rl.readVecMask |= 0x3u;
                         rl.writeVecMask |= 0x1u;
+                        bool isF32Math = (pltIt->second == AotLeafLibcKind::kFabsf || pltIt->second == AotLeafLibcKind::kSqrtf ||
+                                          pltIt->second == AotLeafLibcKind::kFloorf || pltIt->second == AotLeafLibcKind::kCeilf ||
+                                          pltIt->second == AotLeafLibcKind::kTruncf || pltIt->second == AotLeafLibcKind::kRoundf ||
+                                          pltIt->second == AotLeafLibcKind::kFminf || pltIt->second == AotLeafLibcKind::kFmaxf);
+                        if (isF32Math) rl.nonScalarF64VecMask |= 0x3u;
+                        else           rl.nonScalarF32VecMask |= 0x3u;
                     } else {
                         rl.readGprMask |= 0x7u;
                         rl.writeGprMask |= 0x1u;
@@ -2887,11 +3077,21 @@ CompiledFuncBody compileOneFunction(
             }
         }
         std::vector<uint8_t> liveIn(nBlocks, 0), liveOut(nBlocks, 0);
+        // AAPCS64 & ART Quick ABI never return live NZCV across RET in normal looping/ART functions!
+        // Keep conservative RET-live-NZCV ONLY for tiny loop-free stubs (LLVM MachineOutliner -Oz).
+        const bool retKillsNzcv = hasLoops || opts.isArtOat;
         bool changed = true;
         while (changed) {
             changed = false;
             for (int b = static_cast<int>(nBlocks) - 1; b >= 0; --b) {
-                uint8_t outL = blocks[b].exitsToHost ? 1u : 0u;
+                uint8_t outL = 0u;
+                if (blocks[b].exitsToHost) {
+                    bool isRetExit = retKillsNzcv &&
+                                     blocks[b].endIdx > blocks[b].startIdx &&
+                                     insnSupported[blocks[b].endIdx - 1u] &&
+                                     insns[blocks[b].endIdx - 1u].op == Arm64Op::kRet;
+                    outL = isRetExit ? 0u : 1u;
+                }
                 for (uint32_t s : blocks[b].succs) {
                     if (liveIn[s]) { outL = 1u; break; }
                 }
@@ -3321,11 +3521,15 @@ CompiledFuncBody compileOneFunction(
     WasmBuf& body = out.body;
     rl.emitLocalDecls(body);
 
-    // Load only used registers from mem1 into dense Wasm locals + pin arenaHi32 & budget in locals!
+    // Load only used registers from mem1 into dense Wasm locals + pin arenaHi32, arenaBase & budget in locals!
     const bool singleBlockFast = (nBlocks == 1u && !hasLoops && !hasSideExits);
     emitLoadUsedRegs(body, opts, rl);
     body.globalGet(kGlobArenaHi32);
-    body.localSet(FuncRegLayout::kLocArenaHi);
+    body.localTee(FuncRegLayout::kLocArenaHi);
+    body.u8(0xAD); // i64.extend_i32_u
+    body.i64Const(32);
+    body.u8(0x86); // i64.shl -> (u64)arenaHi32 << 32
+    body.localSet(FuncRegLayout::kLocArenaBase);
     body.globalGet(kGlobSoBase);
     body.localSet(FuncRegLayout::kLocSoBase);
     if (hasLoops) {
@@ -3335,6 +3539,9 @@ CompiledFuncBody compileOneFunction(
     if (!singleBlockFast) {
         body.i32Const(0);
         body.localSet(FuncRegLayout::kLocBbIdx);
+
+        // Wave 6a: Shared cold bailout block $bail wrapping loop $L (depth = curOuterLDepth + 1)
+        body.u8(0x02); body.u8(0x40); // block $bail
 
         // Main basic-block dispatch loop $L (safepoint/budget checked on exact-PC backedges)
         body.u8(0x03); body.u8(0x40); // loop $L
@@ -3350,16 +3557,78 @@ CompiledFuncBody compileOneFunction(
         body.u32(nBlocks);
     }
 
-    auto emitBackedgeCheck = [&](uint32_t targetRelOff) {
-        // Pure register decrement! Zero global/memory traffic except once every 4096 iterations!
+    // Emit volatile uncached ART x21 suspend check (invoked only once per 65,536 iterations!)
+    auto emitArtSuspendCheckBody = [&](uint32_t ldrRelOff, uint32_t bailDepthAtHere) {
+        const uint32_t b1 = (bailDepthAtHere != ~0u) ? (bailDepthAtHere + 1u) : ~0u;
+        emitGetX(body, rl, 21u, false);
+        body.u8(0x50); // i64.eqz -> x21 == 0: bail out at exact ldrRelOff for real SIGSEGV
+        body.u8(0x04); body.u8(0x40);
+        emitFastBail(body, opts, rl, ldrRelOff, b1);
+        body.u8(0x0B);
+        emitGetX(body, rl, 21u, false);
+        body.i32Const(8);
+        body.i32Const(2); // isSigned == 2 => volatile uncached ART suspend read
+        body.call(layout.fnSlowLoad);
+        body.localSet(FuncRegLayout::kLocR);
+        if (opts.pauseFlagOff != 0) {
+            body.i32Const(0);
+            body.loadMem1I32(opts.pauseFlagOff);
+            body.u8(0x04); body.u8(0x40);
+            emitFastBail(body, opts, rl, ldrRelOff, b1);
+            body.u8(0x0B);
+        }
+        // Android 14 ART suspend trigger is self-referential (*x21 == x21 when unarmed).
+        // Only write x21 inside the cold `val != x21` bailout branch so x21 stays 100% loop-invariant
+        // (eliminating loop-header phi move & double-branch trampoline on EVERY iteration!).
+        body.localGet(FuncRegLayout::kLocR);
+        emitGetX(body, rl, 21u, false);
+        body.u8(0x52); // i64.ne -> changed (including GC armed val == 0)
+        body.u8(0x04); body.u8(0x40);
+        body.localGet(FuncRegLayout::kLocR);
+        emitSetXFromTop(body, rl, 21u, true, false);
+        emitFastBail(body, opts, rl, ldrRelOff + 4u, b1);
+        body.u8(0x0B);
+    };
+
+    auto emitBackedgeCheck = [&](uint32_t targetRelOff, uint32_t bailDepthAtHere,
+                                 uint32_t fusedArtSuspendRel = ~0u,
+                                 uint32_t directLoopDepth = ~0u) {
+        // Pure register decrement! Zero global/memory traffic except once every 65,536 iterations (~200us)!
         body.localGet(FuncRegLayout::kLocBudget);
         body.i32Const(1);
         body.u8(0x6B);
         body.localTee(FuncRegLayout::kLocBudget);
-        body.i32Const(4095);
+        body.i32Const(65535);
         body.u8(0x71); // i32.and
-        body.u8(0x45); // i32.eqz -> fires every 4096 backedges
+        if (directLoopDepth != ~0u) {
+            // Single direct backward branch `b.ne loop_head`! Cold ART suspend / bailout stays out-of-line.
+            body.u8(0x0D); body.u32(directLoopDepth); // br_if $loop
+            if (fusedArtSuspendRel != ~0u) {
+                emitArtSuspendCheckBody(fusedArtSuspendRel, bailDepthAtHere);
+            }
+            body.localGet(FuncRegLayout::kLocBudget);
+            body.globalSet(kGlobBudget);
+            body.localGet(FuncRegLayout::kLocBudget);
+            body.i32Const(0);
+            body.u8(0x4C);
+            if (opts.pauseFlagOff != 0) {
+                body.i32Const(0);
+                body.loadMem1I32(opts.pauseFlagOff);
+                body.u8(0x72);
+            }
+            body.u8(0x04); body.u8(0x40);
+            emitFastBail(body, opts, rl, targetRelOff,
+                         (bailDepthAtHere != ~0u) ? (bailDepthAtHere + 1u) : ~0u);
+            body.u8(0x0B);
+            return;
+        }
+        const uint32_t b1 = (bailDepthAtHere != ~0u) ? (bailDepthAtHere + 1u) : ~0u;
+        const uint32_t b2 = (bailDepthAtHere != ~0u) ? (bailDepthAtHere + 2u) : ~0u;
+        body.u8(0x45); // i32.eqz -> fires every 65,536 backedges
         body.u8(0x04); body.u8(0x40);
+        if (fusedArtSuspendRel != ~0u) {
+            emitArtSuspendCheckBody(fusedArtSuspendRel, b1);
+        }
         body.localGet(FuncRegLayout::kLocBudget);
         body.globalSet(kGlobBudget);
         body.localGet(FuncRegLayout::kLocBudget);
@@ -3371,7 +3640,7 @@ CompiledFuncBody compileOneFunction(
             body.u8(0x72);
         }
         body.u8(0x04); body.u8(0x40);
-        emitBailoutReturn(body, opts, rl, targetRelOff, opts.statusPaused);
+        emitFastBail(body, opts, rl, targetRelOff, b2);
         body.u8(0x0B);
         body.u8(0x0B);
     };
@@ -3477,21 +3746,35 @@ CompiledFuncBody compileOneFunction(
     };
 
     auto emitInlineFpMathCall = [&](AotLeafLibcKind kind) {
-        auto getS = [&](uint8_t r) { body.localGet(rl.vecLocal[r]); body.simdLane(0x1F, 0); };
-        auto getD = [&](uint8_t r) { body.localGet(rl.vecLocal[r]); body.simdLane(0x21, 0); };
+        auto getS = [&](uint8_t r) {
+            body.localGet(rl.vecLocal[r]);
+            if (!rl.isScalarF32(r)) body.simdLane(0x1F, 0);
+        };
+        auto getD = [&](uint8_t r) {
+            body.localGet(rl.vecLocal[r]);
+            if (!rl.isScalarF64(r)) body.simdLane(0x21, 0);
+        };
         auto setS0 = [&]() {
-            body.localSet(FuncRegLayout::kLocTmpF32);
-            body.v128ConstZero();
-            body.localGet(FuncRegLayout::kLocTmpF32);
-            body.simdLane(0x20, 0);
-            body.localSet(rl.vecLocal[0]);
+            if (rl.isScalarF32(0)) {
+                body.localSet(rl.vecLocal[0]);
+            } else {
+                body.localSet(FuncRegLayout::kLocTmpF32);
+                body.v128ConstZero();
+                body.localGet(FuncRegLayout::kLocTmpF32);
+                body.simdLane(0x20, 0);
+                body.localSet(rl.vecLocal[0]);
+            }
         };
         auto setD0 = [&]() {
-            body.localSet(FuncRegLayout::kLocTmpF64);
-            body.v128ConstZero();
-            body.localGet(FuncRegLayout::kLocTmpF64);
-            body.simdLane(0x22, 0);
-            body.localSet(rl.vecLocal[0]);
+            if (rl.isScalarF64(0)) {
+                body.localSet(rl.vecLocal[0]);
+            } else {
+                body.localSet(FuncRegLayout::kLocTmpF64);
+                body.v128ConstZero();
+                body.localGet(FuncRegLayout::kLocTmpF64);
+                body.simdLane(0x22, 0);
+                body.localSet(rl.vecLocal[0]);
+            }
         };
         switch (kind) {
             case AotLeafLibcKind::kFabsf:  getS(0); body.u8(0x8B); setS0(); break;
@@ -3514,22 +3797,39 @@ CompiledFuncBody compileOneFunction(
         }
     };
 
-    // Inline static mem2 direct-mapped hash lookup (0 function call, 0 br_table mispredict!)
-    // Input: rel32 in kLocTmpI32. Leaves resolved tableIdx (0..N-1 or -1) in kLocTmpI32 and on stack.
-    auto emitResolveLocalInline = [&]() {
-        if (layout.hasMem2Hash) {
+    // Emit mem2 8-byte slot offset from i32 relOff on top of stack!
+    // Mode 1: (rel32 & byteMask) -> 1 single ARM64 `and` instruction!
+    // Mode 2: ((rel32 << 1) & byteMask) -> 2 instructions, 0 multiply!
+    // Mode 0: (((rel32 >>> 2) * mult) >>> rshift) << 3 -> general multiplicative hash.
+    auto emitMem2SlotOffFromI32 = [&]() {
+        if (layout.mem2HashMode == 1u) {
+            body.i32Const(static_cast<int32_t>(layout.mem2HashByteMask));
+            body.u8(0x71); // i32.and (ONE instruction!)
+        } else if (layout.mem2HashMode == 2u) {
+            body.i32Const(1); body.u8(0x74); // i32.shl
+            body.i32Const(static_cast<int32_t>(layout.mem2HashByteMask));
+            body.u8(0x71); // i32.and
+        } else {
             const uint32_t rshift = 32u - layout.mem2HashShiftBits;
-            // slot8 = (((rel32 >>> 2) * mult) >>> rshift) << 3
-            body.localGet(FuncRegLayout::kLocTmpI32);
             body.i32Const(2); body.u8(0x76); // i32.shr_u
             body.i32Const(static_cast<int32_t>(layout.mem2HashMult));
             body.u8(0x6C); // i32.mul
             body.i32Const(static_cast<int32_t>(rshift));
             body.u8(0x76); // i32.shr_u
-            body.i32Const(3); body.u8(0x74); // i32.shl (* 8 bytes per entry)
+            body.i32Const(3); body.u8(0x74); // i32.shl
+        }
+    };
+
+    // Inline static mem2 direct-mapped hash lookup (0 function call, 0 br_table mispredict!)
+    // Input: rel32 in kLocTmpI32. Leaves resolved tableIdx (0..N-1 or -1) in kLocTmpI32 and on stack.
+    auto emitResolveLocalInline = [&]() {
+        if (layout.hasMem2Hash) {
+            body.localGet(FuncRegLayout::kLocTmpI32);
+            emitMem2SlotOffFromI32();
             body.loadMem2I64(0);
-            body.localTee(FuncRegLayout::kLocB); // entry = (tableIdx << 32) | relOff
-            body.u8(0xA7); // (i32)entry == relOff?
+            body.localTee(FuncRegLayout::kLocB); // entry = (tableIdx << 32) | (relOff | nonFastBit31)
+            body.u8(0xA7);
+            body.i32Const(0x7FFFFFFF); body.u8(0x71); // clear bit 31 non-fast-leaf marker
             body.localGet(FuncRegLayout::kLocTmpI32);
             body.u8(0x46); // i32.eq
             body.u8(0x04); body.u8(0x7F); // if (result i32)
@@ -3550,35 +3850,22 @@ CompiledFuncBody compileOneFunction(
     auto emitIndirectOrCrossCall = [&](uint32_t nextRelOff, bool isCall, uint32_t locTargetVa,
                                        bool canFastLeaf = false) {
         if (isCall && canFastLeaf && layout.numFastLeafs > 0u) {
-            // Wave 4b Ultra-Fast Register-ABI Fast-Leaf BLR path!
-            // Uses pinned kLocSoBase (0 global.get!) + single-branch mem2 direct hit check!
+            // Wave 6c Ultra-Fast Register-ABI Fast-Leaf BLR path!
+            // Zero-multiply 1-insn mem2 hash + single i64.eq + direct call fnFastLeafSwitch
+            // + tiny out-of-line cold fallback fnSlowIndirect (prevents 128-case fnResolveLocal inlining!).
             body.localGet(locTargetVa);
             body.localGet(FuncRegLayout::kLocSoBase);
             body.u8(0x7D); // rel64 = targetVa - soBase
             body.localTee(FuncRegLayout::kLocR);
             if (layout.hasMem2Hash) {
-                const uint32_t rshift = 32u - layout.mem2HashShiftBits;
-                // Compute mem2 slot from low32(rel64) unconditionally (always in [0, M*8) < 64 KiB!)
                 body.u8(0xA7);
-                body.i32Const(2); body.u8(0x76);
-                body.i32Const(static_cast<int32_t>(layout.mem2HashMult));
-                body.u8(0x6C);
-                body.i32Const(static_cast<int32_t>(rshift));
-                body.u8(0x76);
-                body.i32Const(3); body.u8(0x74);
+                emitMem2SlotOffFromI32();
                 body.loadMem2I64(0);
-                body.localTee(FuncRegLayout::kLocB); // entry = (tableIdx << 32) | relOff
-                // Single combined guard: ((entry & 0xFFFFFFFF) == rel64) && ((u32)(entry >> 32) < numFastLeafs)
+                body.localTee(FuncRegLayout::kLocB); // entry = (tableIdx << 32) | (relOff | nonFastBit31)
                 body.i64Const(0xFFFFFFFFLL); body.u8(0x83);
                 body.localGet(FuncRegLayout::kLocR);
-                body.u8(0x51); // i64.eq (simultaneously proves high32(rel64)==0 AND low32(entry)==rel32!)
-                body.localGet(FuncRegLayout::kLocB);
-                body.i64Const(32); body.u8(0x88); body.u8(0xA7);
-                body.localTee(FuncRegLayout::kLocTmpI32);
-                body.i32Const(static_cast<int32_t>(layout.numFastLeafs));
-                body.u8(0x49); // i32.lt_u
-                body.u8(0x71); // i32.and
-                body.u8(0x04); body.u8(0x40); // SINGLE fast-path branch!
+                body.u8(0x51); // SINGLE i64.eq proves in-chunk + hit + fast-leaf (< numFastLeafs)!
+                body.u8(0x04); body.u8(0x40);
                 for (uint8_t arg = 0; arg < 4u; ++arg) {
                     if (rl.usedGprMask & (1u << arg)) {
                         emitGetX(body, rl, arg, false);
@@ -3589,8 +3876,13 @@ CompiledFuncBody compileOneFunction(
                         body.i64Const(0);
                     }
                 }
-                body.localGet(FuncRegLayout::kLocTmpI32);
-                body.callIndirect(kTypeFastLeaf, 1);
+                body.localGet(FuncRegLayout::kLocB);
+                body.i64Const(32); body.u8(0x88); body.u8(0xA7); // tableIdx (0..numFastLeafs-1)
+                if (layout.fnFastLeafSwitch != ~0u) {
+                    body.call(layout.fnFastLeafSwitch); // Direct call -> V8 TurboFan inlines switch + leaf!
+                } else {
+                    body.callIndirect(kTypeFastLeaf, 1);
+                }
                 if (rl.usedGprMask & 1u) {
                     emitSetXFromTop(body, rl, 0, true, false);
                 } else {
@@ -3598,39 +3890,13 @@ CompiledFuncBody compileOneFunction(
                     body.i32Const(0); body.localGet(FuncRegLayout::kLocR);
                     body.storeMem1I64(opts.regXOff);
                 }
-                body.u8(0x05); // cold fallback: hash collision / non-fast-leaf / cross-chunk / external
+                body.u8(0x05); // tiny cold fallback -> out-of-line fnSlowIndirect via table 1 (NEVER inlined!)
                 emitPicAddr(body, static_cast<int64_t>(nextRelOff));
                 emitSetXFromTop(body, rl, 30, true, false);
                 emitFlushRegs(body, opts, rl, false);
-                body.localGet(FuncRegLayout::kLocR);
-                body.i64Const(32); body.u8(0x88); body.u8(0x50);
-                body.u8(0x04); body.u8(0x7F);
-                body.localGet(FuncRegLayout::kLocR);
-                body.u8(0xA7);
-                body.call(layout.fnResolveLocal);
-                body.localTee(FuncRegLayout::kLocTmpI32);
-                body.i32Const(0); body.u8(0x4E);
-                body.u8(0x04); body.u8(0x7F);
-                body.localGet(FuncRegLayout::kLocTmpI32);
-                body.callIndirect(kTypeFnVoidI32, 0);
-                body.u8(0x05);
-                if (opts.useCrossDispatchImport) {
-                    body.localGet(locTargetVa);
-                    body.call(layout.fnDispatchCross);
-                } else {
-                    body.i32Const(0); body.localGet(locTargetVa); body.storeMem1I64(opts.regPcOff);
-                    body.i32Const(static_cast<int32_t>(opts.statusPaused));
-                }
-                body.u8(0x0B);
-                body.u8(0x05);
-                if (opts.useCrossDispatchImport) {
-                    body.localGet(locTargetVa);
-                    body.call(layout.fnDispatchCross);
-                } else {
-                    body.i32Const(0); body.localGet(locTargetVa); body.storeMem1I64(opts.regPcOff);
-                    body.i32Const(static_cast<int32_t>(opts.statusPaused));
-                }
-                body.u8(0x0B);
+                body.localGet(locTargetVa);
+                body.i32Const(static_cast<int32_t>(layout.numFastLeafs));
+                body.callIndirect(kTypeDispatchCross, 1);
                 body.localTee(FuncRegLayout::kLocTmpI32);
                 body.i32Const(static_cast<int32_t>(opts.statusOk));
                 body.u8(0x47);
@@ -3663,7 +3929,11 @@ CompiledFuncBody compileOneFunction(
                 }
             }
             body.localGet(FuncRegLayout::kLocTmpI32);
-            body.callIndirect(kTypeFastLeaf, 1); // table 1!
+            if (layout.fnFastLeafSwitch != ~0u) {
+                body.call(layout.fnFastLeafSwitch);
+            } else {
+                body.callIndirect(kTypeFastLeaf, 1); // table 1!
+            }
             if (rl.usedGprMask & 1u) {
                 emitSetXFromTop(body, rl, 0, true, false);
             } else {
@@ -3781,30 +4051,128 @@ CompiledFuncBody compileOneFunction(
         }
     };
 
-    for (uint32_t b = 0; b < nBlocks; ++b) {
-        if (!singleBlockFast) {
-            body.u8(0x0B); // end block b -> label for bb b
-        }
-        const uint32_t loopDepth = nBlocks - b;
-        const auto& bb = blocks[b];
-        bool terminated = false;
-
-        // Detect tight single-block inner self-loop (terminator branches directly to bb.startIdx!)
-        bool hasSelfLoop = false;
-        if (bb.endIdx > bb.startIdx) {
-            const auto& lastIns = insns[bb.endIdx - 1u];
-            if (insnSupported[bb.endIdx - 1u] &&
-                (lastIns.op == Arm64Op::kBCond || lastIns.op == Arm64Op::kCbz ||
-                 lastIns.op == Arm64Op::kCbnz || lastIns.op == Arm64Op::kTbz ||
-                 lastIns.op == Arm64Op::kTbnz || lastIns.op == Arm64Op::kB)) {
-                if (lastIns.imm == funcRelOff + bb.startIdx * 4u) {
-                    hasSelfLoop = true;
+    // Wave 5b: Detect forward-structured multi-BB natural inner loops [b .. bEnd] (2..8 blocks)
+    // with single header entry b, forward-only internal edges, and backedge(s) to b.
+    // Emits a direct Wasm `loop` + nested forward `block`s so multi-BB loops (e.g. if-diamonds
+    // inside for/while loops) run with ZERO br_table / $bbIdx dispatch overhead!
+    std::vector<uint32_t> multiLoopEnd(nBlocks, ~0u);
+    std::vector<uint8_t> multiLoopConsumed(nBlocks, 0u);
+    if (!singleBlockFast && nBlocks >= 2u) {
+        auto getBlockSuccs = [&](uint32_t bi, uint32_t outSucc[2], uint32_t& outCnt) {
+            outCnt = 0u;
+            const auto& blk = blocks[bi];
+            if (blk.endIdx == blk.startIdx) return;
+            uint32_t li = blk.endIdx - 1u;
+            const auto& last = insns[li];
+            if (!insnSupported[li]) return;
+            bool isCond = (last.op == Arm64Op::kBCond || last.op == Arm64Op::kCbz ||
+                           last.op == Arm64Op::kCbnz || last.op == Arm64Op::kTbz ||
+                           last.op == Arm64Op::kTbnz);
+            bool isUncond = (last.op == Arm64Op::kB);
+            bool isTerm = (last.op == Arm64Op::kRet || last.op == Arm64Op::kBr ||
+                           last.op == Arm64Op::kInvalid || last.op == Arm64Op::kSvc);
+            if (isCond || isUncond) {
+                if (last.imm >= funcRelOff && last.imm < funcEndRel && ((last.imm - funcRelOff) & 3u) == 0) {
+                    uint32_t ti = static_cast<uint32_t>((last.imm - funcRelOff) >> 2);
+                    outSucc[outCnt++] = insnToBb[ti];
                 }
             }
+            if (!isUncond && !isTerm) {
+                uint32_t fallBb = (blk.endIdx < nInsns) ? insnToBb[blk.endIdx] : nBlocks;
+                if (fallBb < nBlocks) outSucc[outCnt++] = fallBb;
+            }
+        };
+        for (uint32_t b = 0; b < nBlocks; ++b) {
+            if (multiLoopConsumed[b]) continue;
+            uint32_t bestEnd = ~0u;
+            uint32_t maxEnd = std::min<uint32_t>(nBlocks - 1u, b + 7u);
+            for (uint32_t cand = maxEnd; cand > b; --cand) {
+                if (multiLoopConsumed[cand]) continue;
+                // Require cand to actually branch back to header b
+                uint32_t s[2]; uint32_t sc = 0u;
+                getBlockSuccs(cand, s, sc);
+                bool hasBackToB = false;
+                for (uint32_t si = 0; si < sc; ++si) {
+                    if (s[si] == b) hasBackToB = true;
+                }
+                if (!hasBackToB) continue;
+                // Condition 1: no block outside [b..cand] jumps or falls into [b+1..cand]
+                bool ok = true;
+                for (uint32_t x = 0; x < nBlocks && ok; ++x) {
+                    if (x >= b && x <= cand) continue;
+                    uint32_t xs[2]; uint32_t xsc = 0u;
+                    getBlockSuccs(x, xs, xsc);
+                    for (uint32_t si = 0; si < xsc; ++si) {
+                        if (xs[si] > b && xs[si] <= cand) { ok = false; break; }
+                    }
+                }
+                // Condition 2: every internal edge inside [b..cand] is strictly forward (s > k) or back to header b
+                for (uint32_t k = b; k <= cand && ok; ++k) {
+                    uint32_t ks[2]; uint32_t ksc = 0u;
+                    getBlockSuccs(k, ks, ksc);
+                    for (uint32_t si = 0; si < ksc; ++si) {
+                        uint32_t dst = ks[si];
+                        if (dst > b && dst <= k) { ok = false; break; }
+                    }
+                }
+                if (ok) { bestEnd = cand; break; }
+            }
+            if (bestEnd != ~0u) {
+                multiLoopEnd[b] = bestEnd;
+                for (uint32_t k = b + 1u; k <= bestEnd; ++k) multiLoopConsumed[k] = 1u;
+            }
         }
-        if (hasSelfLoop) {
-            body.u8(0x03); body.u8(0x40); // inner loop $self (0 br_table overhead!)
+    }
+
+    for (uint32_t outerB = 0; outerB < nBlocks; ++outerB) {
+        if (!singleBlockFast) {
+            body.u8(0x0B); // end block outerB -> label for bb outerB
         }
+        const uint32_t loopDepth = nBlocks - outerB;
+        if (multiLoopConsumed[outerB]) {
+            // Consumed inside a structured multi-BB inner loop; unreachable from outer br_table.
+            body.u8(0x00); // unreachable
+            continue;
+        }
+        const uint32_t mEnd = multiLoopEnd[outerB];
+        const bool isMultiLoop = (mEnd != ~0u);
+        const uint32_t mCount = isMultiLoop ? (mEnd - outerB + 1u) : 1u;
+        if (isMultiLoop) {
+            body.u8(0x03); body.u8(0x40); // inner loop $inner
+            for (uint32_t f = 0; f + 1u < mCount; ++f) {
+                body.u8(0x02); body.u8(0x40); // forward block $B_{mCount-1-f}
+            }
+        }
+
+        for (uint32_t subK = 0; subK < mCount; ++subK) {
+            const uint32_t b = outerB + subK;
+            if (isMultiLoop && subK > 0u) {
+                body.u8(0x0B); // end forward block $B_{subK}
+            }
+            const uint32_t remFwd = isMultiLoop ? (mCount - 1u - subK) : 0u;
+            const uint32_t innerLoopDepth = remFwd;
+            const uint32_t outerLDepth = isMultiLoop ? (remFwd + 1u + loopDepth) : loopDepth;
+            const auto& bb = blocks[b];
+            bool terminated = false;
+
+            // Detect tight single-block inner self-loop (terminator branches directly to bb.startIdx!)
+            bool hasSelfLoop = false;
+            if (!isMultiLoop && bb.endIdx > bb.startIdx) {
+                const auto& lastIns = insns[bb.endIdx - 1u];
+                if (insnSupported[bb.endIdx - 1u] &&
+                    (lastIns.op == Arm64Op::kBCond || lastIns.op == Arm64Op::kCbz ||
+                     lastIns.op == Arm64Op::kCbnz || lastIns.op == Arm64Op::kTbz ||
+                     lastIns.op == Arm64Op::kTbnz || lastIns.op == Arm64Op::kB)) {
+                    if (lastIns.imm == funcRelOff + bb.startIdx * 4u) {
+                        hasSelfLoop = true;
+                    }
+                }
+            }
+            if (hasSelfLoop) {
+                body.u8(0x03); body.u8(0x40); // inner loop $self (0 br_table overhead!)
+            }
+            const uint32_t curOuterLDepth = isMultiLoop ? outerLDepth : (hasSelfLoop ? (loopDepth + 1u) : loopDepth);
+            const uint32_t bailDepth = singleBlockFast ? ~0u : (curOuterLDepth + 1u);
 
         // Wave 1: Coalesced Base-Register Span Check inside tight self-loops!
         // Proves [rn + minOff .. rn + maxEnd) ONCE per live base segment (count >= 2),
@@ -3856,7 +4224,9 @@ CompiledFuncBody compileOneFunction(
                         spanGuardAt[firstRel].rn = static_cast<uint8_t>(r);
                         spanGuardAt[firstRel].minOff = sp.minOff;
                         spanGuardAt[firstRel].maxEnd = sp.maxEnd;
-                        spanGuardAt[firstRel].guardMin = sp.hasStore ? 0x400000u : (sp.hasQ ? 0x240000u : 0u);
+                        // Only stores protect [0..0x400000); read-only spans (including Q-loads) use guardMin=0
+                        // so 0x100000000-spanBytes folds into 1-insn ARM64 bitmask immediate with ZERO sub!
+                        spanGuardAt[firstRel].guardMin = sp.hasStore ? 0x400000u : 0u;
                         spanGuardAt[firstRel].spanLocal = assignedLoc;
                         for (uint32_t idx : sp.relIndices) {
                             uncheckedMem[idx] = 1u;
@@ -3921,18 +4291,24 @@ CompiledFuncBody compileOneFunction(
                 int64_t sz = 0;
                 if (in.writeback == 0 && in.rn < 31u) {
                     if (in.op == Arm64Op::kLdrImm || in.op == Arm64Op::kStrImm) {
-                        isFixedMem = true; isStore = (in.op == Arm64Op::kStrImm); sz = in.memSize;
+                        bool isArtSusp = opts.isArtOat && in.op == Arm64Op::kLdrImm &&
+                                         in.rn == 21u && in.rd == 21u && in.imm == 0 && in.memSize == 8;
+                        if (!isArtSusp) {
+                            isFixedMem = true; isStore = (in.op == Arm64Op::kStrImm); sz = in.memSize;
+                        }
                     } else if (in.op == Arm64Op::kLdp || in.op == Arm64Op::kStp) {
                         isFixedMem = true; isStore = (in.op == Arm64Op::kStp); sz = static_cast<int64_t>(in.memSize) * 2;
                     } else if (in.op == Arm64Op::kLdrVecImm || in.op == Arm64Op::kStrVecImm) {
-                        if (in.memSize == 16 || (in.memSize == 4 && rl.isScalarF32(in.rd))) {
+                        if (in.memSize == 16 || (in.memSize == 4 && rl.isScalarF32(in.rd)) ||
+                            (in.memSize == 8 && rl.isScalarF64(in.rd))) {
                             isFixedMem = true; isStore = (in.op == Arm64Op::kStrVecImm);
                             isQ = (in.memSize == 16); sz = in.memSize;
                         }
                     } else if (in.op == Arm64Op::kLdpVec || in.op == Arm64Op::kStpVec) {
                         bool bothF32 = (in.memSize == 4 && rl.isScalarF32(in.rd) && rl.isScalarF32(in.ra));
+                        bool bothF64 = (in.memSize == 8 && rl.isScalarF64(in.rd) && rl.isScalarF64(in.ra));
                         bool bothQ = (in.memSize == 16);
-                        if (bothF32 || bothQ) {
+                        if (bothF32 || bothF64 || bothQ) {
                             isFixedMem = true; isStore = (in.op == Arm64Op::kStpVec);
                             isQ = bothQ; sz = static_cast<int64_t>(in.memSize) * 2;
                         }
@@ -3984,6 +4360,7 @@ CompiledFuncBody compileOneFunction(
         };
 
         uint32_t epilogueRestoredDMask = 0u;
+        uint32_t pendingArtSuspendRel = ~0u;
         for (uint32_t i = bb.startIdx; i < bb.endIdx; ++i) {
             const uint32_t bbRel = i - bb.startIdx;
             const auto& ins = insns[i];
@@ -4000,7 +4377,7 @@ CompiledFuncBody compileOneFunction(
             if (!spanGuardAt.empty() && spanGuardAt[bbRel].valid) {
                 const auto& g = spanGuardAt[bbRel];
                 emitCoalescedSpanGuard(body, opts, rl, insRel, g.rn, g.minOff, g.maxEnd, g.guardMin,
-                                       g.spanLocal, [&]() { emitDeferredCmpFlags(deferredCmp); });
+                                       g.spanLocal, bailDepth, [&]() { emitDeferredCmpFlags(deferredCmp); });
             }
 
             if (deferredCmp >= 0 && !isUncheckedMem &&
@@ -4016,7 +4393,7 @@ CompiledFuncBody compileOneFunction(
             }
 
             if (!insnSupported[i]) {
-                emitBailoutReturn(body, opts, rl, insRel, opts.statusPaused);
+                emitFastBail(body, opts, rl, insRel, bailDepth);
                 terminated = true;
                 break;
             }
@@ -4060,6 +4437,16 @@ CompiledFuncBody compileOneFunction(
                 case Arm64Op::kAddImm:
                 case Arm64Op::kSubImm: {
                     bool isSub = (ins.op == Arm64Op::kSubImm);
+                    if (isSub && isFusedProd && !wantFlags && ins.rd == 31u &&
+                        fusedCond != 4u && fusedCond != 5u) {
+                        // Pure fused CMP Xn/Wn, #imm -> skip dead sub & kLocR completely!
+                        emitGetX(body, rl, ins.rn, true);
+                        body.localSet(FuncRegLayout::kLocA);
+                        body.i64Const(static_cast<int64_t>(ins.imm));
+                        body.localSet(FuncRegLayout::kLocB);
+                        emitFusedSubCond(is64, fusedCond);
+                        break;
+                    }
                     bool needAB = ins.setFlags && (wantFlags || (isFusedProd && isSub));
                     emitGetX(body, rl, ins.rn, true);
                     if (needAB) body.localTee(FuncRegLayout::kLocA);
@@ -4087,22 +4474,35 @@ CompiledFuncBody compileOneFunction(
                     emitGetX(body, rl, ins.rn, false);
                     body.i64Const(static_cast<int64_t>(ins.imm));
                     body.u8(ins.op == Arm64Op::kAndImm ? 0x83 : (ins.op == Arm64Op::kOrrImm ? 0x84 : 0x85));
+                    // AND Wd, Wn, #imm32 already zeroes upper 32 bits; skip redundant & 0xFFFFFFFF!
+                    const bool skipMask32 = (ins.op == Arm64Op::kAndImm && !is64 && (ins.imm >> 32) == 0ULL);
                     if (ins.setFlags && wantFlags) {
                         body.localTee(FuncRegLayout::kLocR);
-                        emitSetXFromTop(body, rl, ins.rd, is64, false);
+                        emitSetXFromTop(body, rl, ins.rd, is64 || skipMask32, false);
                         emitSetLogicFlags(body, is64, FuncRegLayout::kLocR);
                     } else if (isFusedProd) {
                         body.localTee(FuncRegLayout::kLocR);
-                        emitSetXFromTop(body, rl, ins.rd, is64, false);
+                        emitSetXFromTop(body, rl, ins.rd, is64 || skipMask32, false);
                         emitFusedResultCond(is64, fusedCond);
                     } else {
-                        emitSetXFromTop(body, rl, ins.rd, is64, !ins.setFlags);
+                        emitSetXFromTop(body, rl, ins.rd, is64 || skipMask32, !ins.setFlags);
                     }
                     break;
                 }
                 case Arm64Op::kAddReg:
                 case Arm64Op::kSubReg: {
                     bool isSub = (ins.op == Arm64Op::kSubReg);
+                    if (isSub && isFusedProd && !wantFlags && ins.rd == 31u &&
+                        fusedCond != 4u && fusedCond != 5u) {
+                        // Pure fused CMP Xn/Wn, Xm/Wm -> skip dead sub & kLocR completely (eliminates stack spill!)
+                        emitGetX(body, rl, ins.rn, false);
+                        body.localSet(FuncRegLayout::kLocA);
+                        emitGetX(body, rl, ins.rm, false);
+                        emitShiftVal(body, is64, ins.shiftType, ins.shiftAmt);
+                        body.localSet(FuncRegLayout::kLocB);
+                        emitFusedSubCond(is64, fusedCond);
+                        break;
+                    }
                     bool needAB = ins.setFlags && (wantFlags || (isFusedProd && isSub));
                     emitGetX(body, rl, ins.rn, false);
                     if (needAB) body.localTee(FuncRegLayout::kLocA);
@@ -4128,6 +4528,16 @@ CompiledFuncBody compileOneFunction(
                 case Arm64Op::kAddExt:
                 case Arm64Op::kSubExt: {
                     bool isSub = (ins.op == Arm64Op::kSubExt);
+                    if (isSub && isFusedProd && !wantFlags && ins.rd == 31u &&
+                        fusedCond != 4u && fusedCond != 5u) {
+                        emitGetX(body, rl, ins.rn, true);
+                        body.localSet(FuncRegLayout::kLocA);
+                        emitGetX(body, rl, ins.rm, false);
+                        emitExtendVal(body, ins.extType, ins.shiftAmt);
+                        body.localSet(FuncRegLayout::kLocB);
+                        emitFusedSubCond(is64, fusedCond);
+                        break;
+                    }
                     bool needAB = ins.setFlags && (wantFlags || (isFusedProd && isSub));
                     emitGetX(body, rl, ins.rn, true);
                     if (needAB) body.localTee(FuncRegLayout::kLocA);
@@ -4337,6 +4747,12 @@ CompiledFuncBody compileOneFunction(
                     const uint32_t r = ins.immr;
                     const uint32_t s = ins.imms;
                     emitGetX(body, rl, ins.rn, false);
+                    if (isS && is64 && r == 0u && s == 31u) {
+                        // SXTW Xd, Wn -> single ARM64 sxtw via i32.wrap_i64 + i64.extend_i32_s!
+                        body.u8(0xA7); body.u8(0xAC);
+                        emitSetXFromTop(body, rl, ins.rd, true, false);
+                        break;
+                    }
                     if (!is64) { body.i64Const(0xFFFFFFFFLL); body.u8(0x83); }
                     if (s >= r) {
                         uint32_t fieldW = s - r + 1u;
@@ -4551,6 +4967,33 @@ CompiledFuncBody compileOneFunction(
                     break;
                 case Arm64Op::kLdrImm:
                 case Arm64Op::kStrImm: {
+                    if (opts.isArtOat && ins.op == Arm64Op::kLdrImm &&
+                        ins.rn == 21u && ins.rd == 21u && ins.imm == 0 &&
+                        ins.memSize == 8 && ins.writeback == 0 && opts.useSlowMemImports) {
+                        // ART Android 14 implicit suspend check (ldr x21, [x21]):
+                        // If immediately followed by an unconditional backward branch `b header` in this BB,
+                        // fuse straight into the backedge `(kLocBudget & 0xFFFF) == 0` check (0 hot insns!).
+                        if (hasLoops && i + 1u < bb.endIdx && insnSupported[i + 1u] &&
+                            insns[i + 1u].op == Arm64Op::kB &&
+                            insns[i + 1u].imm >= funcRelOff && insns[i + 1u].imm < funcEndRel &&
+                            ((insns[i + 1u].imm - funcRelOff) & 3u) == 0 &&
+                            static_cast<uint32_t>((insns[i + 1u].imm - funcRelOff) >> 2) <= i + 1u) {
+                            pendingArtSuspendRel = insRel;
+                            break;
+                        }
+                        if (hasLoops) {
+                            body.localGet(FuncRegLayout::kLocBudget);
+                            body.i32Const(65535);
+                            body.u8(0x71); // i32.and
+                            body.u8(0x45); // i32.eqz
+                            body.u8(0x04); body.u8(0x40);
+                            emitArtSuspendCheckBody(insRel, (bailDepth != ~0u) ? (bailDepth + 1u) : ~0u);
+                            body.u8(0x0B);
+                        } else {
+                            emitArtSuspendCheckBody(insRel, bailDepth);
+                        }
+                        break;
+                    }
                     const int64_t off = static_cast<int64_t>(ins.imm);
                     if (isUncheckedMem) {
                         uint32_t woff = 0u;
@@ -4572,11 +5015,11 @@ CompiledFuncBody compileOneFunction(
                         body.localSet(FuncRegLayout::kLocB);
                     }
                     if (ins.op == Arm64Op::kLdrImm) {
-                        emitMemLoad64(body, opts, rl, layout, insRel, ins.memSize, ins.memSigned != 0, allowSlowMem);
+                        emitMemLoad64(body, opts, rl, layout, insRel, ins.memSize, ins.memSigned != 0, allowSlowMem, bailDepth);
                         emitSetXFromTop(body, rl, ins.rd, is64 || ins.memSize == 8, false);
                     } else {
                         emitGetX(body, rl, ins.rd, false); body.localSet(FuncRegLayout::kLocR);
-                        emitMemStore64(body, opts, rl, layout, insRel, ins.memSize, FuncRegLayout::kLocR, allowSlowMem);
+                        emitMemStore64(body, opts, rl, layout, insRel, ins.memSize, FuncRegLayout::kLocR, allowSlowMem, bailDepth);
                     }
                     if (ins.writeback == 1) {
                         body.localGet(FuncRegLayout::kLocB); emitSetXFromTop(body, rl, ins.rn, true, true);
@@ -4593,18 +5036,18 @@ CompiledFuncBody compileOneFunction(
                     emitExtendVal(body, ins.extType, ins.shiftAmt);
                     body.u8(0x7C); body.localSet(FuncRegLayout::kLocB);
                     if (ins.op == Arm64Op::kLdrReg) {
-                        emitMemLoad64(body, opts, rl, layout, insRel, ins.memSize, ins.memSigned != 0, allowSlowMem);
+                        emitMemLoad64(body, opts, rl, layout, insRel, ins.memSize, ins.memSigned != 0, allowSlowMem, bailDepth);
                         emitSetXFromTop(body, rl, ins.rd, is64 || ins.memSize == 8, false);
                     } else {
                         emitGetX(body, rl, ins.rd, false); body.localSet(FuncRegLayout::kLocR);
-                        emitMemStore64(body, opts, rl, layout, insRel, ins.memSize, FuncRegLayout::kLocR, allowSlowMem);
+                        emitMemStore64(body, opts, rl, layout, insRel, ins.memSize, FuncRegLayout::kLocR, allowSlowMem, bailDepth);
                     }
                     break;
                 }
                 case Arm64Op::kLdrLit:
                     emitPicAddr(body, static_cast<int64_t>(ins.imm));
                     body.localSet(FuncRegLayout::kLocB);
-                    emitMemLoad64(body, opts, rl, layout, insRel, ins.memSize, ins.memSigned != 0);
+                    emitMemLoad64(body, opts, rl, layout, insRel, ins.memSize, ins.memSigned != 0, true, bailDepth);
                     emitSetXFromTop(body, rl, ins.rd, is64 || ins.memSize == 8, false);
                     break;
                 case Arm64Op::kLdp:
@@ -4648,18 +5091,19 @@ CompiledFuncBody compileOneFunction(
                         body.localSet(FuncRegLayout::kLocR);
                         body.u8(0x05); // else (slow fallback or loop bailout)
                         if (allowSlowMem) {
-                            emitMemLoad64(body, opts, rl, layout, insRel, ins.memSize, ins.memSigned != 0, true);
+                            const uint32_t bd1 = (bailDepth != ~0u) ? (bailDepth + 1u) : ~0u;
+                            emitMemLoad64(body, opts, rl, layout, insRel, ins.memSize, ins.memSigned != 0, true, bd1);
                             body.localSet(FuncRegLayout::kLocA);
                             body.localGet(FuncRegLayout::kLocB); body.i64Const(ins.memSize); body.u8(0x7C);
                             body.localSet(FuncRegLayout::kLocB);
-                            emitMemLoad64(body, opts, rl, layout, insRel, ins.memSize, ins.memSigned != 0, true);
+                            emitMemLoad64(body, opts, rl, layout, insRel, ins.memSize, ins.memSigned != 0, true, bd1);
                             body.localSet(FuncRegLayout::kLocR);
                             if (ins.writeback != 0) {
                                 body.localGet(FuncRegLayout::kLocB); body.i64Const(ins.memSize); body.u8(0x7D);
                                 body.localSet(FuncRegLayout::kLocB);
                             }
                         } else {
-                            emitBailoutReturn(body, opts, rl, insRel, opts.statusPaused);
+                            emitFastBail(body, opts, rl, insRel, (bailDepth != ~0u) ? (bailDepth + 1u) : ~0u);
                         }
                         body.u8(0x0B);
                         if (ins.writeback != 0) {
@@ -4683,18 +5127,19 @@ CompiledFuncBody compileOneFunction(
                         emitMemStore64Op(body, ins.memSize, ins.memSize);
                         body.u8(0x05);
                         if (allowSlowMem) {
+                            const uint32_t bd1 = (bailDepth != ~0u) ? (bailDepth + 1u) : ~0u;
                             emitGetX(body, rl, ins.rd, false); body.localSet(FuncRegLayout::kLocR);
-                            emitMemStore64(body, opts, rl, layout, insRel, ins.memSize, FuncRegLayout::kLocR, true);
+                            emitMemStore64(body, opts, rl, layout, insRel, ins.memSize, FuncRegLayout::kLocR, true, bd1);
                             body.localGet(FuncRegLayout::kLocB); body.i64Const(ins.memSize); body.u8(0x7C);
                             body.localSet(FuncRegLayout::kLocB);
                             emitGetX(body, rl, ins.ra, false); body.localSet(FuncRegLayout::kLocR);
-                            emitMemStore64(body, opts, rl, layout, insRel, ins.memSize, FuncRegLayout::kLocR, true);
+                            emitMemStore64(body, opts, rl, layout, insRel, ins.memSize, FuncRegLayout::kLocR, true, bd1);
                             if (ins.writeback != 0) {
                                 body.localGet(FuncRegLayout::kLocB); body.i64Const(ins.memSize); body.u8(0x7D);
                                 body.localSet(FuncRegLayout::kLocB);
                             }
                         } else {
-                            emitBailoutReturn(body, opts, rl, insRel, opts.statusPaused);
+                            emitFastBail(body, opts, rl, insRel, (bailDepth != ~0u) ? (bailDepth + 1u) : ~0u);
                         }
                         body.u8(0x0B);
                         if (ins.writeback != 0) {
@@ -4852,9 +5297,9 @@ CompiledFuncBody compileOneFunction(
                         if (ins.op == Arm64Op::kStrVecImm) {
                             body.i32Const(0); body.loadMem1I64(opts.regVOff + ins.rd * 16u);
                             body.localSet(FuncRegLayout::kLocR);
-                            emitMemStore64(body, opts, rl, layout, insRel, 8, FuncRegLayout::kLocR, true);
+                            emitMemStore64(body, opts, rl, layout, insRel, 8, FuncRegLayout::kLocR, true, bailDepth);
                         } else {
-                            emitMemLoad64(body, opts, rl, layout, insRel, 8, false, true);
+                            emitMemLoad64(body, opts, rl, layout, insRel, 8, false, true, bailDepth);
                             body.localSet(FuncRegLayout::kLocR);
                             body.i32Const(0); body.localGet(FuncRegLayout::kLocR);
                             body.storeMem1I64(opts.regVOff + ins.rd * 16u);
@@ -4877,6 +5322,8 @@ CompiledFuncBody compileOneFunction(
                         if (ins.op == Arm64Op::kLdrVecImm) {
                             if (ins.memSize == 4 && rl.isScalarF32(ins.rd)) {
                                 body.loadMem0F32Off(woff);
+                            } else if (ins.memSize == 8 && rl.isScalarF64(ins.rd)) {
+                                body.loadMem0F64Off(woff);
                             } else {
                                 body.loadMem0V128Off(woff);
                             }
@@ -4885,6 +5332,8 @@ CompiledFuncBody compileOneFunction(
                             body.localGet(rl.vecLocal[ins.rd]);
                             if (ins.memSize == 4 && rl.isScalarF32(ins.rd)) {
                                 body.storeMem0F32Off(woff);
+                            } else if (ins.memSize == 8 && rl.isScalarF64(ins.rd)) {
+                                body.storeMem0F64Off(woff);
                             } else {
                                 body.storeMem0V128Off(woff);
                             }
@@ -4897,16 +5346,20 @@ CompiledFuncBody compileOneFunction(
                     else { if (off != 0) { body.i64Const(off); body.u8(0x7C); } body.localSet(FuncRegLayout::kLocB); }
                     if (ins.op == Arm64Op::kLdrVecImm) {
                         if (ins.memSize == 4 && rl.isScalarF32(ins.rd)) {
-                            emitMemLoadF32(body, opts, rl, layout, insRel, allowSlowMem);
+                            emitMemLoadF32(body, opts, rl, layout, insRel, allowSlowMem, bailDepth);
+                        } else if (ins.memSize == 8 && rl.isScalarF64(ins.rd)) {
+                            emitMemLoadF64(body, opts, rl, layout, insRel, allowSlowMem, bailDepth);
                         } else {
-                            emitMemLoadVec(body, opts, rl, layout, insRel, ins.memSize, allowSlowMem);
+                            emitMemLoadVec(body, opts, rl, layout, insRel, ins.memSize, allowSlowMem, bailDepth);
                         }
                         body.localSet(rl.vecLocal[ins.rd]);
                     } else {
                         if (ins.memSize == 4 && rl.isScalarF32(ins.rd)) {
-                            emitMemStoreF32(body, opts, rl, layout, insRel, rl.vecLocal[ins.rd], allowSlowMem);
+                            emitMemStoreF32(body, opts, rl, layout, insRel, rl.vecLocal[ins.rd], allowSlowMem, bailDepth);
+                        } else if (ins.memSize == 8 && rl.isScalarF64(ins.rd)) {
+                            emitMemStoreF64(body, opts, rl, layout, insRel, rl.vecLocal[ins.rd], allowSlowMem, bailDepth);
                         } else {
-                            emitMemStoreVec(body, opts, rl, layout, insRel, ins.memSize, rl.vecLocal[ins.rd], allowSlowMem);
+                            emitMemStoreVec(body, opts, rl, layout, insRel, ins.memSize, rl.vecLocal[ins.rd], allowSlowMem, bailDepth);
                         }
                     }
                     if (ins.writeback == 1) {
@@ -4926,16 +5379,20 @@ CompiledFuncBody compileOneFunction(
                     body.u8(0x7C); body.localSet(FuncRegLayout::kLocB);
                     if (ins.op == Arm64Op::kLdrVecReg) {
                         if (ins.memSize == 4 && rl.isScalarF32(ins.rd)) {
-                            emitMemLoadF32(body, opts, rl, layout, insRel, allowSlowMem);
+                            emitMemLoadF32(body, opts, rl, layout, insRel, allowSlowMem, bailDepth);
+                        } else if (ins.memSize == 8 && rl.isScalarF64(ins.rd)) {
+                            emitMemLoadF64(body, opts, rl, layout, insRel, allowSlowMem, bailDepth);
                         } else {
-                            emitMemLoadVec(body, opts, rl, layout, insRel, ins.memSize, allowSlowMem);
+                            emitMemLoadVec(body, opts, rl, layout, insRel, ins.memSize, allowSlowMem, bailDepth);
                         }
                         body.localSet(rl.vecLocal[ins.rd]);
                     } else {
                         if (ins.memSize == 4 && rl.isScalarF32(ins.rd)) {
-                            emitMemStoreF32(body, opts, rl, layout, insRel, rl.vecLocal[ins.rd], allowSlowMem);
+                            emitMemStoreF32(body, opts, rl, layout, insRel, rl.vecLocal[ins.rd], allowSlowMem, bailDepth);
+                        } else if (ins.memSize == 8 && rl.isScalarF64(ins.rd)) {
+                            emitMemStoreF64(body, opts, rl, layout, insRel, rl.vecLocal[ins.rd], allowSlowMem, bailDepth);
                         } else {
-                            emitMemStoreVec(body, opts, rl, layout, insRel, ins.memSize, rl.vecLocal[ins.rd], allowSlowMem);
+                            emitMemStoreVec(body, opts, rl, layout, insRel, ins.memSize, rl.vecLocal[ins.rd], allowSlowMem, bailDepth);
                         }
                     }
                     out.simdInsns++;
@@ -4945,9 +5402,11 @@ CompiledFuncBody compileOneFunction(
                     emitPicAddr(body, static_cast<int64_t>(ins.imm));
                     body.localSet(FuncRegLayout::kLocB);
                     if (ins.memSize == 4 && rl.isScalarF32(ins.rd)) {
-                        emitMemLoadF32(body, opts, rl, layout, insRel);
+                        emitMemLoadF32(body, opts, rl, layout, insRel, true, bailDepth);
+                    } else if (ins.memSize == 8 && rl.isScalarF64(ins.rd)) {
+                        emitMemLoadF64(body, opts, rl, layout, insRel, true, bailDepth);
                     } else {
-                        emitMemLoadVec(body, opts, rl, layout, insRel, ins.memSize);
+                        emitMemLoadVec(body, opts, rl, layout, insRel, ins.memSize, true, bailDepth);
                     }
                     body.localSet(rl.vecLocal[ins.rd]);
                     out.simdInsns++;
@@ -4965,22 +5424,27 @@ CompiledFuncBody compileOneFunction(
                             if (rl.calleeSaveDMask & (1u << r)) {
                                 body.i32Const(0); body.loadMem1I64(opts.regVOff + r * 16u);
                                 body.localSet(FuncRegLayout::kLocR);
-                                emitMemStore64(body, opts, rl, layout, insRel, 8, FuncRegLayout::kLocR, true);
+                                emitMemStore64(body, opts, rl, layout, insRel, 8, FuncRegLayout::kLocR, true, bailDepth);
+                            } else if (rl.isScalarF64(r)) {
+                                emitMemStoreF64(body, opts, rl, layout, insRel, rl.vecLocal[r], true, bailDepth);
                             } else {
-                                emitMemStoreVec(body, opts, rl, layout, insRel, 8, rl.vecLocal[r], true);
+                                emitMemStoreVec(body, opts, rl, layout, insRel, 8, rl.vecLocal[r], true, bailDepth);
                             }
                         };
                         auto emitLoadOneD = [&](uint8_t r) {
                             if (rl.calleeSaveDMask & (1u << r)) {
-                                emitMemLoad64(body, opts, rl, layout, insRel, 8, false, true);
+                                emitMemLoad64(body, opts, rl, layout, insRel, 8, false, true, bailDepth);
                                 body.localSet(FuncRegLayout::kLocR);
                                 body.i32Const(0); body.localGet(FuncRegLayout::kLocR);
                                 body.storeMem1I64(opts.regVOff + r * 16u);
                                 body.i32Const(0); body.i64Const(0);
                                 body.storeMem1I64(opts.regVOff + r * 16u + 8u);
                                 epilogueRestoredDMask |= (1u << r);
+                            } else if (rl.isScalarF64(r)) {
+                                emitMemLoadF64(body, opts, rl, layout, insRel, true, bailDepth);
+                                body.localSet(rl.vecLocal[r]);
                             } else {
-                                emitMemLoadVec(body, opts, rl, layout, insRel, 8, true);
+                                emitMemLoadVec(body, opts, rl, layout, insRel, 8, true, bailDepth);
                                 body.localSet(rl.vecLocal[r]);
                             }
                         };
@@ -5004,8 +5468,9 @@ CompiledFuncBody compileOneFunction(
                         break;
                     }
                     const bool bothF32 = (ins.memSize == 4 && rl.isScalarF32(ins.rd) && rl.isScalarF32(ins.ra));
+                    const bool bothF64 = (ins.memSize == 8 && rl.isScalarF64(ins.rd) && rl.isScalarF64(ins.ra));
                     const bool bothQ = (ins.memSize == 16);
-                    if (isUncheckedMem && (bothF32 || bothQ)) {
+                    if (isUncheckedMem && (bothF32 || bothF64 || bothQ)) {
                         uint32_t woff = 0u;
                         emitUncheckedBase32(bbRel, ins.rn, off, woff);
                         body.localTee(FuncRegLayout::kLocTmpI32);
@@ -5016,6 +5481,13 @@ CompiledFuncBody compileOneFunction(
                                 body.localGet(FuncRegLayout::kLocTmpI32); body.loadMem0F32Off(woff + 4u);
                                 body.localSet(rl.vecLocal[ins.ra]);
                                 body.localGet(FuncRegLayout::kLocTmpF32);
+                                body.localSet(rl.vecLocal[ins.rd]);
+                            } else if (bothF64) {
+                                body.loadMem0F64Off(woff);
+                                body.localSet(FuncRegLayout::kLocTmpF64);
+                                body.localGet(FuncRegLayout::kLocTmpI32); body.loadMem0F64Off(woff + 8u);
+                                body.localSet(rl.vecLocal[ins.ra]);
+                                body.localGet(FuncRegLayout::kLocTmpF64);
                                 body.localSet(rl.vecLocal[ins.rd]);
                             } else {
                                 body.loadMem0V128Off(woff);
@@ -5030,6 +5502,10 @@ CompiledFuncBody compileOneFunction(
                                 body.localGet(rl.vecLocal[ins.rd]); body.storeMem0F32Off(woff);
                                 body.localGet(FuncRegLayout::kLocTmpI32);
                                 body.localGet(rl.vecLocal[ins.ra]); body.storeMem0F32Off(woff + 4u);
+                            } else if (bothF64) {
+                                body.localGet(rl.vecLocal[ins.rd]); body.storeMem0F64Off(woff);
+                                body.localGet(FuncRegLayout::kLocTmpI32);
+                                body.localGet(rl.vecLocal[ins.ra]); body.storeMem0F64Off(woff + 8u);
                             } else {
                                 body.localGet(rl.vecLocal[ins.rd]); body.storeMem0V128Off(woff);
                                 body.localGet(FuncRegLayout::kLocTmpI32);
@@ -5043,7 +5519,8 @@ CompiledFuncBody compileOneFunction(
                     if (ins.writeback == 2) body.localSet(FuncRegLayout::kLocB);
                     else { if (off != 0) { body.i64Const(off); body.u8(0x7C); } body.localSet(FuncRegLayout::kLocB); }
                     if (ins.op == Arm64Op::kLdpVec) {
-                        if (bothF32 || bothQ) {
+                        if (bothF32 || bothF64 || bothQ) {
+                            const uint32_t bd1 = (bailDepth != ~0u) ? (bailDepth + 1u) : ~0u;
                             emitFastPairAddrCheck(body, FuncRegLayout::kLocB, bothQ ? 0x240000u : 0u,
                                                   static_cast<uint32_t>(ins.memSize) * 2u);
                             body.u8(0x04); body.u8(0x40);
@@ -5053,6 +5530,13 @@ CompiledFuncBody compileOneFunction(
                                 body.localGet(FuncRegLayout::kLocTmpI32); body.loadMem0F32Off(4u);
                                 body.localSet(rl.vecLocal[ins.ra]);
                                 body.localGet(FuncRegLayout::kLocTmpF32);
+                                body.localSet(rl.vecLocal[ins.rd]);
+                            } else if (bothF64) {
+                                body.localGet(FuncRegLayout::kLocTmpI32); body.loadMem0F64Off(0u);
+                                body.localSet(FuncRegLayout::kLocTmpF64);
+                                body.localGet(FuncRegLayout::kLocTmpI32); body.loadMem0F64Off(8u);
+                                body.localSet(rl.vecLocal[ins.ra]);
+                                body.localGet(FuncRegLayout::kLocTmpF64);
                                 body.localSet(rl.vecLocal[ins.rd]);
                             } else {
                                 body.localGet(FuncRegLayout::kLocTmpI32); body.loadMem0V128Off(0u);
@@ -5065,20 +5549,29 @@ CompiledFuncBody compileOneFunction(
                             body.u8(0x05);
                             if (allowSlowMem) {
                                 if (bothF32) {
-                                    emitMemLoadF32(body, opts, rl, layout, insRel, true);
+                                    emitMemLoadF32(body, opts, rl, layout, insRel, true, bd1);
                                     body.localSet(FuncRegLayout::kLocTmpF32);
                                     body.localGet(FuncRegLayout::kLocB); body.i64Const(4); body.u8(0x7C);
                                     body.localSet(FuncRegLayout::kLocB);
-                                    emitMemLoadF32(body, opts, rl, layout, insRel, true);
+                                    emitMemLoadF32(body, opts, rl, layout, insRel, true, bd1);
                                     body.localSet(rl.vecLocal[ins.ra]);
                                     body.localGet(FuncRegLayout::kLocTmpF32);
                                     body.localSet(rl.vecLocal[ins.rd]);
+                                } else if (bothF64) {
+                                    emitMemLoadF64(body, opts, rl, layout, insRel, true, bd1);
+                                    body.localSet(FuncRegLayout::kLocTmpF64);
+                                    body.localGet(FuncRegLayout::kLocB); body.i64Const(8); body.u8(0x7C);
+                                    body.localSet(FuncRegLayout::kLocB);
+                                    emitMemLoadF64(body, opts, rl, layout, insRel, true, bd1);
+                                    body.localSet(rl.vecLocal[ins.ra]);
+                                    body.localGet(FuncRegLayout::kLocTmpF64);
+                                    body.localSet(rl.vecLocal[ins.rd]);
                                 } else {
-                                    emitMemLoadVec(body, opts, rl, layout, insRel, 16, true);
+                                    emitMemLoadVec(body, opts, rl, layout, insRel, 16, true, bd1);
                                     body.localSet(FuncRegLayout::kLocTmpV);
                                     body.localGet(FuncRegLayout::kLocB); body.i64Const(16); body.u8(0x7C);
                                     body.localSet(FuncRegLayout::kLocB);
-                                    emitMemLoadVec(body, opts, rl, layout, insRel, 16, true);
+                                    emitMemLoadVec(body, opts, rl, layout, insRel, 16, true, bd1);
                                     body.localSet(rl.vecLocal[ins.ra]);
                                     body.localGet(FuncRegLayout::kLocTmpV);
                                     body.localSet(rl.vecLocal[ins.rd]);
@@ -5088,7 +5581,7 @@ CompiledFuncBody compileOneFunction(
                                     body.localSet(FuncRegLayout::kLocB);
                                 }
                             } else {
-                                emitBailoutReturn(body, opts, rl, insRel, opts.statusPaused);
+                                emitFastBail(body, opts, rl, insRel, bd1);
                             }
                             body.u8(0x0B);
                             if (ins.writeback != 0) {
@@ -5098,22 +5591,29 @@ CompiledFuncBody compileOneFunction(
                             }
                         } else {
                             if (ins.memSize == 4 && rl.isScalarF32(ins.rd)) {
-                                emitMemLoadF32(body, opts, rl, layout, insRel, allowSlowMem);
+                                emitMemLoadF32(body, opts, rl, layout, insRel, allowSlowMem, bailDepth);
                                 body.localSet(FuncRegLayout::kLocTmpF32);
+                            } else if (ins.memSize == 8 && rl.isScalarF64(ins.rd)) {
+                                emitMemLoadF64(body, opts, rl, layout, insRel, allowSlowMem, bailDepth);
+                                body.localSet(FuncRegLayout::kLocTmpF64);
                             } else {
-                                emitMemLoadVec(body, opts, rl, layout, insRel, ins.memSize, allowSlowMem);
+                                emitMemLoadVec(body, opts, rl, layout, insRel, ins.memSize, allowSlowMem, bailDepth);
                                 body.localSet(FuncRegLayout::kLocTmpV);
                             }
                             body.localGet(FuncRegLayout::kLocB); body.i64Const(ins.memSize); body.u8(0x7C);
                             body.localSet(FuncRegLayout::kLocB);
                             if (ins.memSize == 4 && rl.isScalarF32(ins.ra)) {
-                                emitMemLoadF32(body, opts, rl, layout, insRel, allowSlowMem);
+                                emitMemLoadF32(body, opts, rl, layout, insRel, allowSlowMem, bailDepth);
+                            } else if (ins.memSize == 8 && rl.isScalarF64(ins.ra)) {
+                                emitMemLoadF64(body, opts, rl, layout, insRel, allowSlowMem, bailDepth);
                             } else {
-                                emitMemLoadVec(body, opts, rl, layout, insRel, ins.memSize, allowSlowMem);
+                                emitMemLoadVec(body, opts, rl, layout, insRel, ins.memSize, allowSlowMem, bailDepth);
                             }
                             body.localSet(rl.vecLocal[ins.ra]);
                             if (ins.memSize == 4 && rl.isScalarF32(ins.rd)) {
                                 body.localGet(FuncRegLayout::kLocTmpF32);
+                            } else if (ins.memSize == 8 && rl.isScalarF64(ins.rd)) {
+                                body.localGet(FuncRegLayout::kLocTmpF64);
                             } else {
                                 body.localGet(FuncRegLayout::kLocTmpV);
                             }
@@ -5125,7 +5625,8 @@ CompiledFuncBody compileOneFunction(
                             }
                         }
                     } else {
-                        if (bothF32 || bothQ) {
+                        if (bothF32 || bothF64 || bothQ) {
+                            const uint32_t bd1 = (bailDepth != ~0u) ? (bailDepth + 1u) : ~0u;
                             emitFastPairAddrCheck(body, FuncRegLayout::kLocB, 0x400000u,
                                                   static_cast<uint32_t>(ins.memSize) * 2u);
                             body.u8(0x04); body.u8(0x40);
@@ -5134,6 +5635,11 @@ CompiledFuncBody compileOneFunction(
                                 body.storeMem0F32Off(0u);
                                 body.localGet(FuncRegLayout::kLocTmpI32); body.localGet(rl.vecLocal[ins.ra]);
                                 body.storeMem0F32Off(4u);
+                            } else if (bothF64) {
+                                body.localGet(FuncRegLayout::kLocTmpI32); body.localGet(rl.vecLocal[ins.rd]);
+                                body.storeMem0F64Off(0u);
+                                body.localGet(FuncRegLayout::kLocTmpI32); body.localGet(rl.vecLocal[ins.ra]);
+                                body.storeMem0F64Off(8u);
                             } else {
                                 body.localGet(FuncRegLayout::kLocTmpI32); body.localGet(rl.vecLocal[ins.rd]);
                                 body.storeMem0V128Off(0u);
@@ -5143,22 +5649,27 @@ CompiledFuncBody compileOneFunction(
                             body.u8(0x05);
                             if (allowSlowMem) {
                                 if (bothF32) {
-                                    emitMemStoreF32(body, opts, rl, layout, insRel, rl.vecLocal[ins.rd], true);
+                                    emitMemStoreF32(body, opts, rl, layout, insRel, rl.vecLocal[ins.rd], true, bd1);
                                     body.localGet(FuncRegLayout::kLocB); body.i64Const(4); body.u8(0x7C);
                                     body.localSet(FuncRegLayout::kLocB);
-                                    emitMemStoreF32(body, opts, rl, layout, insRel, rl.vecLocal[ins.ra], true);
+                                    emitMemStoreF32(body, opts, rl, layout, insRel, rl.vecLocal[ins.ra], true, bd1);
+                                } else if (bothF64) {
+                                    emitMemStoreF64(body, opts, rl, layout, insRel, rl.vecLocal[ins.rd], true, bd1);
+                                    body.localGet(FuncRegLayout::kLocB); body.i64Const(8); body.u8(0x7C);
+                                    body.localSet(FuncRegLayout::kLocB);
+                                    emitMemStoreF64(body, opts, rl, layout, insRel, rl.vecLocal[ins.ra], true, bd1);
                                 } else {
-                                    emitMemStoreVec(body, opts, rl, layout, insRel, 16, rl.vecLocal[ins.rd], true);
+                                    emitMemStoreVec(body, opts, rl, layout, insRel, 16, rl.vecLocal[ins.rd], true, bd1);
                                     body.localGet(FuncRegLayout::kLocB); body.i64Const(16); body.u8(0x7C);
                                     body.localSet(FuncRegLayout::kLocB);
-                                    emitMemStoreVec(body, opts, rl, layout, insRel, 16, rl.vecLocal[ins.ra], true);
+                                    emitMemStoreVec(body, opts, rl, layout, insRel, 16, rl.vecLocal[ins.ra], true, bd1);
                                 }
                                 if (ins.writeback != 0) {
                                     body.localGet(FuncRegLayout::kLocB); body.i64Const(ins.memSize); body.u8(0x7D);
                                     body.localSet(FuncRegLayout::kLocB);
                                 }
                             } else {
-                                emitBailoutReturn(body, opts, rl, insRel, opts.statusPaused);
+                                emitFastBail(body, opts, rl, insRel, bd1);
                             }
                             body.u8(0x0B);
                             if (ins.writeback != 0) {
@@ -5168,16 +5679,20 @@ CompiledFuncBody compileOneFunction(
                             }
                         } else {
                             if (ins.memSize == 4 && rl.isScalarF32(ins.rd)) {
-                                emitMemStoreF32(body, opts, rl, layout, insRel, rl.vecLocal[ins.rd], allowSlowMem);
+                                emitMemStoreF32(body, opts, rl, layout, insRel, rl.vecLocal[ins.rd], allowSlowMem, bailDepth);
+                            } else if (ins.memSize == 8 && rl.isScalarF64(ins.rd)) {
+                                emitMemStoreF64(body, opts, rl, layout, insRel, rl.vecLocal[ins.rd], allowSlowMem, bailDepth);
                             } else {
-                                emitMemStoreVec(body, opts, rl, layout, insRel, ins.memSize, rl.vecLocal[ins.rd], allowSlowMem);
+                                emitMemStoreVec(body, opts, rl, layout, insRel, ins.memSize, rl.vecLocal[ins.rd], allowSlowMem, bailDepth);
                             }
                             body.localGet(FuncRegLayout::kLocB); body.i64Const(ins.memSize); body.u8(0x7C);
                             body.localSet(FuncRegLayout::kLocB);
                             if (ins.memSize == 4 && rl.isScalarF32(ins.ra)) {
-                                emitMemStoreF32(body, opts, rl, layout, insRel, rl.vecLocal[ins.ra], allowSlowMem);
+                                emitMemStoreF32(body, opts, rl, layout, insRel, rl.vecLocal[ins.ra], allowSlowMem, bailDepth);
+                            } else if (ins.memSize == 8 && rl.isScalarF64(ins.ra)) {
+                                emitMemStoreF64(body, opts, rl, layout, insRel, rl.vecLocal[ins.ra], allowSlowMem, bailDepth);
                             } else {
-                                emitMemStoreVec(body, opts, rl, layout, insRel, ins.memSize, rl.vecLocal[ins.ra], allowSlowMem);
+                                emitMemStoreVec(body, opts, rl, layout, insRel, ins.memSize, rl.vecLocal[ins.ra], allowSlowMem, bailDepth);
                             }
                             if (ins.writeback != 0) {
                                 body.localGet(FuncRegLayout::kLocB); body.i64Const(ins.memSize); body.u8(0x7D);
@@ -5190,8 +5705,9 @@ CompiledFuncBody compileOneFunction(
                     break;
                 }
                 case Arm64Op::kDupVec:
-                    if (rl.isScalarF32(ins.rd)) body.f32Const(0.0f);
-                    else                        body.v128ConstZero();
+                    if (rl.isScalarF32(ins.rd))      body.f32Const(0.0f);
+                    else if (rl.isScalarF64(ins.rd)) body.f64Const(0.0);
+                    else                             body.v128ConstZero();
                     body.localSet(rl.vecLocal[ins.rd]);
                     out.simdInsns++;
                     break;
@@ -5203,7 +5719,7 @@ CompiledFuncBody compileOneFunction(
                 case Arm64Op::kFpSimd: {
                     FpSimdRegInfo dummy{};
                     if (!tryEmitFpSimd(ins.raw, false, dummy, &body, &opts, &rl, &layout, insRel, wantFlags)) {
-                        emitBailoutReturn(body, opts, rl, insRel, opts.statusPaused);
+                        emitFastBail(body, opts, rl, insRel, bailDepth);
                         terminated = true;
                     } else {
                         out.simdInsns++;
@@ -5214,11 +5730,29 @@ CompiledFuncBody compileOneFunction(
                     uint64_t tgt = ins.imm;
                     if (tgt >= funcRelOff && tgt < funcEndRel && ((tgt - funcRelOff) & 3u) == 0) {
                         uint32_t ti = static_cast<uint32_t>((tgt - funcRelOff) >> 2);
-                        if (ti <= i) emitBackedgeCheck(static_cast<uint32_t>(tgt));
-                        if (hasSelfLoop && ti == bb.startIdx) {
+                        uint32_t tgtBb = insnToBb[ti];
+                        uint32_t directLoop = ~0u;
+                        if (isMultiLoop && tgtBb == outerB) directLoop = innerLoopDepth;
+                        else if (!isMultiLoop && hasSelfLoop && ti == bb.startIdx) directLoop = 0u;
+                        if (ti <= i) {
+                            emitBackedgeCheck(static_cast<uint32_t>(tgt), bailDepth,
+                                              pendingArtSuspendRel, directLoop);
+                            pendingArtSuspendRel = ~0u;
+                        }
+                        if (isMultiLoop) {
+                            if (tgtBb == outerB) {
+                                body.u8(0x0C); body.u32(innerLoopDepth); // br $inner
+                            } else if (tgtBb > b && tgtBb <= mEnd) {
+                                body.u8(0x0C); body.u32(tgtBb - b - 1u); // br $B_tgt
+                            } else {
+                                body.i32Const(static_cast<int32_t>(tgtBb));
+                                body.localSet(FuncRegLayout::kLocBbIdx);
+                                body.u8(0x0C); body.u32(outerLDepth); // br $L
+                            }
+                        } else if (hasSelfLoop && ti == bb.startIdx) {
                             body.u8(0x0C); body.u32(0); // br $self
                         } else {
-                            body.i32Const(static_cast<int32_t>(insnToBb[ti]));
+                            body.i32Const(static_cast<int32_t>(tgtBb));
                             body.localSet(FuncRegLayout::kLocBbIdx);
                         }
                     } else {
@@ -5261,7 +5795,7 @@ CompiledFuncBody compileOneFunction(
                             emitIndirectOrCrossCall(insRel + 4u, false, FuncRegLayout::kLocA);
                             out.indirectCalls++;
                         } else {
-                            emitBailoutReturn(body, opts, rl, tgt32, opts.statusPaused);
+                            emitFastBail(body, opts, rl, tgt32, bailDepth);
                         }
                     }
                     terminated = true;
@@ -5317,7 +5851,7 @@ CompiledFuncBody compileOneFunction(
                     } else {
                         emitPicAddr(body, static_cast<int64_t>(nextRel));
                         emitSetXFromTop(body, rl, 30, true, false);
-                        emitBailoutReturn(body, opts, rl, tgt32, opts.statusPaused);
+                        emitFastBail(body, opts, rl, tgt32, bailDepth);
                         terminated = true;
                     }
                     break;
@@ -5339,16 +5873,40 @@ CompiledFuncBody compileOneFunction(
                 }
                 case Arm64Op::kBCond: {
                     uint32_t fallBb = (i + 1u < nInsns) ? insnToBb[i + 1u] : nBlocks;
+                    const uint32_t bd1 = (bailDepth != ~0u) ? (bailDepth + 1u) : ~0u;
                     auto emitC = [&]() {
                         if (isFusedCons) body.localGet(FuncRegLayout::kLocFusedCond);
                         else             emitCondCheck(body, ins.cond);
                     };
                     if (ins.imm >= funcRelOff && ins.imm < funcEndRel && ((ins.imm - funcRelOff) & 3u) == 0) {
                         uint32_t ti = static_cast<uint32_t>((ins.imm - funcRelOff) >> 2);
-                        if (hasSelfLoop && ti == bb.startIdx) {
+                        uint32_t tgtBb = insnToBb[ti];
+                        if (isMultiLoop) {
+                            if (tgtBb > b && tgtBb <= mEnd) {
+                                emitC();
+                                body.u8(0x0D); body.u32(tgtBb - b - 1u); // br_if $B_tgt
+                            } else if (tgtBb == outerB) {
+                                emitC();
+                                body.u8(0x04); body.u8(0x40);
+                                emitBackedgeCheck(static_cast<uint32_t>(ins.imm), bd1);
+                                body.u8(0x0C); body.u32(innerLoopDepth + 1u);
+                                body.u8(0x0B);
+                            } else {
+                                emitC();
+                                body.u8(0x04); body.u8(0x40);
+                                body.i32Const(static_cast<int32_t>(tgtBb));
+                                body.localSet(FuncRegLayout::kLocBbIdx);
+                                body.u8(0x0C); body.u32(outerLDepth + 1u);
+                                body.u8(0x0B);
+                            }
+                            if (b == mEnd) {
+                                body.i32Const(static_cast<int32_t>(fallBb));
+                                body.localSet(FuncRegLayout::kLocBbIdx);
+                            }
+                        } else if (hasSelfLoop && ti == bb.startIdx) {
                             emitC();
                             body.u8(0x04); body.u8(0x40);
-                            emitBackedgeCheck(static_cast<uint32_t>(ins.imm));
+                            emitBackedgeCheck(static_cast<uint32_t>(ins.imm), bd1);
                             body.u8(0x0C); body.u32(1); // br $self (inside if -> depth 1)
                             body.u8(0x0B);
                             body.i32Const(static_cast<int32_t>(fallBb));
@@ -5356,15 +5914,15 @@ CompiledFuncBody compileOneFunction(
                         } else if (ti <= i) {
                             emitC();
                             body.u8(0x04); body.u8(0x40);
-                            emitBackedgeCheck(static_cast<uint32_t>(ins.imm));
-                            body.i32Const(static_cast<int32_t>(insnToBb[ti]));
+                            emitBackedgeCheck(static_cast<uint32_t>(ins.imm), bd1);
+                            body.i32Const(static_cast<int32_t>(tgtBb));
                             body.localSet(FuncRegLayout::kLocBbIdx);
                             body.u8(0x05);
                             body.i32Const(static_cast<int32_t>(fallBb));
                             body.localSet(FuncRegLayout::kLocBbIdx);
                             body.u8(0x0B);
                         } else {
-                            body.i32Const(static_cast<int32_t>(insnToBb[ti]));
+                            body.i32Const(static_cast<int32_t>(tgtBb));
                             body.i32Const(static_cast<int32_t>(fallBb));
                             emitC();
                             body.u8(0x1B);
@@ -5373,10 +5931,12 @@ CompiledFuncBody compileOneFunction(
                     } else {
                         emitC();
                         body.u8(0x04); body.u8(0x40);
-                        emitBailoutReturn(body, opts, rl, static_cast<uint32_t>(ins.imm), opts.statusPaused);
+                        emitFastBail(body, opts, rl, static_cast<uint32_t>(ins.imm), bd1);
                         body.u8(0x0B);
-                        body.i32Const(static_cast<int32_t>(fallBb));
-                        body.localSet(FuncRegLayout::kLocBbIdx);
+                        if (!isMultiLoop || b == mEnd) {
+                            body.i32Const(static_cast<int32_t>(fallBb));
+                            body.localSet(FuncRegLayout::kLocBbIdx);
+                        }
                     }
                     terminated = true;
                     break;
@@ -5384,18 +5944,46 @@ CompiledFuncBody compileOneFunction(
                 case Arm64Op::kCbz:
                 case Arm64Op::kCbnz: {
                     uint32_t fallBb = (i + 1u < nInsns) ? insnToBb[i + 1u] : nBlocks;
+                    const uint32_t bd1 = (bailDepth != ~0u) ? (bailDepth + 1u) : ~0u;
                     auto emitCond = [&]() {
                         emitGetX(body, rl, ins.rd, false);
-                        if (!is64) { body.i64Const(0xFFFFFFFFLL); body.u8(0x83); }
-                        body.u8(0x50);
-                        if (ins.op == Arm64Op::kCbnz) body.u8(0x45);
+                        if (!is64) {
+                            body.u8(0xA7); // i32.wrap_i64 (maps directly to ARM64 cbz/cbnz wD!)
+                            if (ins.op == Arm64Op::kCbz) body.u8(0x45); // i32.eqz
+                        } else {
+                            body.u8(0x50); // i64.eqz
+                            if (ins.op == Arm64Op::kCbnz) body.u8(0x45);
+                        }
                     };
                     if (ins.imm >= funcRelOff && ins.imm < funcEndRel && ((ins.imm - funcRelOff) & 3u) == 0) {
                         uint32_t ti = static_cast<uint32_t>((ins.imm - funcRelOff) >> 2);
-                        if (hasSelfLoop && ti == bb.startIdx) {
+                        uint32_t tgtBb = insnToBb[ti];
+                        if (isMultiLoop) {
+                            if (tgtBb > b && tgtBb <= mEnd) {
+                                emitCond();
+                                body.u8(0x0D); body.u32(tgtBb - b - 1u); // br_if $B_tgt
+                            } else if (tgtBb == outerB) {
+                                emitCond();
+                                body.u8(0x04); body.u8(0x40);
+                                emitBackedgeCheck(static_cast<uint32_t>(ins.imm), bd1);
+                                body.u8(0x0C); body.u32(innerLoopDepth + 1u);
+                                body.u8(0x0B);
+                            } else {
+                                emitCond();
+                                body.u8(0x04); body.u8(0x40);
+                                body.i32Const(static_cast<int32_t>(tgtBb));
+                                body.localSet(FuncRegLayout::kLocBbIdx);
+                                body.u8(0x0C); body.u32(outerLDepth + 1u);
+                                body.u8(0x0B);
+                            }
+                            if (b == mEnd) {
+                                body.i32Const(static_cast<int32_t>(fallBb));
+                                body.localSet(FuncRegLayout::kLocBbIdx);
+                            }
+                        } else if (hasSelfLoop && ti == bb.startIdx) {
                             emitCond();
                             body.u8(0x04); body.u8(0x40);
-                            emitBackedgeCheck(static_cast<uint32_t>(ins.imm));
+                            emitBackedgeCheck(static_cast<uint32_t>(ins.imm), bd1);
                             body.u8(0x0C); body.u32(1); // br $self
                             body.u8(0x0B);
                             body.i32Const(static_cast<int32_t>(fallBb));
@@ -5403,15 +5991,15 @@ CompiledFuncBody compileOneFunction(
                         } else if (ti <= i) {
                             emitCond();
                             body.u8(0x04); body.u8(0x40);
-                            emitBackedgeCheck(static_cast<uint32_t>(ins.imm));
-                            body.i32Const(static_cast<int32_t>(insnToBb[ti]));
+                            emitBackedgeCheck(static_cast<uint32_t>(ins.imm), bd1);
+                            body.i32Const(static_cast<int32_t>(tgtBb));
                             body.localSet(FuncRegLayout::kLocBbIdx);
                             body.u8(0x05);
                             body.i32Const(static_cast<int32_t>(fallBb));
                             body.localSet(FuncRegLayout::kLocBbIdx);
                             body.u8(0x0B);
                         } else {
-                            body.i32Const(static_cast<int32_t>(insnToBb[ti]));
+                            body.i32Const(static_cast<int32_t>(tgtBb));
                             body.i32Const(static_cast<int32_t>(fallBb));
                             emitCond();
                             body.u8(0x1B);
@@ -5420,10 +6008,12 @@ CompiledFuncBody compileOneFunction(
                     } else {
                         emitCond();
                         body.u8(0x04); body.u8(0x40);
-                        emitBailoutReturn(body, opts, rl, static_cast<uint32_t>(ins.imm), opts.statusPaused);
+                        emitFastBail(body, opts, rl, static_cast<uint32_t>(ins.imm), bd1);
                         body.u8(0x0B);
-                        body.i32Const(static_cast<int32_t>(fallBb));
-                        body.localSet(FuncRegLayout::kLocBbIdx);
+                        if (!isMultiLoop || b == mEnd) {
+                            body.i32Const(static_cast<int32_t>(fallBb));
+                            body.localSet(FuncRegLayout::kLocBbIdx);
+                        }
                     }
                     terminated = true;
                     break;
@@ -5431,6 +6021,7 @@ CompiledFuncBody compileOneFunction(
                 case Arm64Op::kTbz:
                 case Arm64Op::kTbnz: {
                     uint32_t fallBb = (i + 1u < nInsns) ? insnToBb[i + 1u] : nBlocks;
+                    const uint32_t bd1 = (bailDepth != ~0u) ? (bailDepth + 1u) : ~0u;
                     auto emitCond = [&]() {
                         emitGetX(body, rl, ins.rd, false);
                         body.i64Const(ins.shiftAmt); body.u8(0x88);
@@ -5440,10 +6031,33 @@ CompiledFuncBody compileOneFunction(
                     };
                     if (ins.imm >= funcRelOff && ins.imm < funcEndRel && ((ins.imm - funcRelOff) & 3u) == 0) {
                         uint32_t ti = static_cast<uint32_t>((ins.imm - funcRelOff) >> 2);
-                        if (hasSelfLoop && ti == bb.startIdx) {
+                        uint32_t tgtBb = insnToBb[ti];
+                        if (isMultiLoop) {
+                            if (tgtBb > b && tgtBb <= mEnd) {
+                                emitCond();
+                                body.u8(0x0D); body.u32(tgtBb - b - 1u); // br_if $B_tgt
+                            } else if (tgtBb == outerB) {
+                                emitCond();
+                                body.u8(0x04); body.u8(0x40);
+                                emitBackedgeCheck(static_cast<uint32_t>(ins.imm), bd1);
+                                body.u8(0x0C); body.u32(innerLoopDepth + 1u);
+                                body.u8(0x0B);
+                            } else {
+                                emitCond();
+                                body.u8(0x04); body.u8(0x40);
+                                body.i32Const(static_cast<int32_t>(tgtBb));
+                                body.localSet(FuncRegLayout::kLocBbIdx);
+                                body.u8(0x0C); body.u32(outerLDepth + 1u);
+                                body.u8(0x0B);
+                            }
+                            if (b == mEnd) {
+                                body.i32Const(static_cast<int32_t>(fallBb));
+                                body.localSet(FuncRegLayout::kLocBbIdx);
+                            }
+                        } else if (hasSelfLoop && ti == bb.startIdx) {
                             emitCond();
                             body.u8(0x04); body.u8(0x40);
-                            emitBackedgeCheck(static_cast<uint32_t>(ins.imm));
+                            emitBackedgeCheck(static_cast<uint32_t>(ins.imm), bd1);
                             body.u8(0x0C); body.u32(1); // br $self
                             body.u8(0x0B);
                             body.i32Const(static_cast<int32_t>(fallBb));
@@ -5451,15 +6065,15 @@ CompiledFuncBody compileOneFunction(
                         } else if (ti <= i) {
                             emitCond();
                             body.u8(0x04); body.u8(0x40);
-                            emitBackedgeCheck(static_cast<uint32_t>(ins.imm));
-                            body.i32Const(static_cast<int32_t>(insnToBb[ti]));
+                            emitBackedgeCheck(static_cast<uint32_t>(ins.imm), bd1);
+                            body.i32Const(static_cast<int32_t>(tgtBb));
                             body.localSet(FuncRegLayout::kLocBbIdx);
                             body.u8(0x05);
                             body.i32Const(static_cast<int32_t>(fallBb));
                             body.localSet(FuncRegLayout::kLocBbIdx);
                             body.u8(0x0B);
                         } else {
-                            body.i32Const(static_cast<int32_t>(insnToBb[ti]));
+                            body.i32Const(static_cast<int32_t>(tgtBb));
                             body.i32Const(static_cast<int32_t>(fallBb));
                             emitCond();
                             body.u8(0x1B);
@@ -5468,16 +6082,19 @@ CompiledFuncBody compileOneFunction(
                     } else {
                         emitCond();
                         body.u8(0x04); body.u8(0x40);
-                        emitBailoutReturn(body, opts, rl, static_cast<uint32_t>(ins.imm), opts.statusPaused);
+                        emitFastBail(body, opts, rl, static_cast<uint32_t>(ins.imm), bd1);
                         body.u8(0x0B);
-                        body.i32Const(static_cast<int32_t>(fallBb));
-                        body.localSet(FuncRegLayout::kLocBbIdx);
+                        if (!isMultiLoop || b == mEnd) {
+                            body.i32Const(static_cast<int32_t>(fallBb));
+                            body.localSet(FuncRegLayout::kLocBbIdx);
+                        }
                     }
                     terminated = true;
                     break;
                 }
                 case Arm64Op::kRet: {
-                    uint32_t skipVec = epilogueRestoredDMask | (rl.scalarF32VecMask & ~bbMayWriteVecOut[b]);
+                    uint32_t skipVec = epilogueRestoredDMask |
+                                       ((rl.scalarF32VecMask | rl.scalarF64VecMask) & ~bbMayWriteVecOut[b]);
                     emitFlushRegs(body, opts, rl, false, skipVec);
                     body.i32Const(0);
                     emitGetX(body, rl, ins.rn, false);
@@ -5488,35 +6105,55 @@ CompiledFuncBody compileOneFunction(
                     break;
                 }
                 default:
-                    emitBailoutReturn(body, opts, rl, insRel, opts.statusPaused);
+                    emitFastBail(body, opts, rl, insRel, bailDepth);
                     terminated = true;
                     break;
             }
             if (terminated) break;
         }
 
-        if (singleBlockFast) {
-            if (!terminated) {
-                emitBailoutReturn(body, opts, rl, funcEndRel, opts.statusPaused);
+            if (singleBlockFast) {
+                if (!terminated) {
+                    emitBailoutReturn(body, opts, rl, funcEndRel, opts.statusPaused);
+                }
+            } else {
+                if (!terminated && (!isMultiLoop || b == mEnd)) {
+                    uint32_t fallBb = (bb.endIdx < nInsns) ? insnToBb[bb.endIdx] : nBlocks;
+                    body.i32Const(static_cast<int32_t>(fallBb));
+                    body.localSet(FuncRegLayout::kLocBbIdx);
+                }
+                if (hasSelfLoop) {
+                    body.u8(0x0B); // end inner loop $self
+                }
             }
-        } else {
-            if (!terminated) {
-                uint32_t fallBb = (bb.endIdx < nInsns) ? insnToBb[bb.endIdx] : nBlocks;
-                body.i32Const(static_cast<int32_t>(fallBb));
-                body.localSet(FuncRegLayout::kLocBbIdx);
-            }
-            if (hasSelfLoop) {
-                body.u8(0x0B); // end inner loop $self
+        } // end subK
+
+        if (!singleBlockFast) {
+            if (isMultiLoop) {
+                body.u8(0x0B); // end inner loop $inner
             }
             body.u8(0x0C); body.u32(loopDepth); // br $L
         }
     }
 
     if (!singleBlockFast) {
-        // Default handler (fall-off past end of function -> clean side-exit at funcEndRel)
+        // Default handler (fall-off past end of function -> shared cold bailout at funcEndRel)
         body.u8(0x0B);
-        emitBailoutReturn(body, opts, rl, funcEndRel, opts.statusPaused);
+        body.i32Const(static_cast<int32_t>(funcEndRel));
+        body.localSet(FuncRegLayout::kLocBailPc);
+        body.u8(0x0C); body.u32(1); // br $bail (depth 1 past loop $L)
         body.u8(0x0B); // end loop $L
+        body.u8(0x0B); // end block $bail
+        // Single shared cold register-flush & side-exit handler for the entire function!
+        emitFlushRegs(body, opts, rl, false);
+        body.i32Const(0);
+        body.localGet(FuncRegLayout::kLocSoBase);
+        body.localGet(FuncRegLayout::kLocBailPc);
+        body.u8(0xAD); // i64.extend_i32_u
+        body.u8(0x7C); // i64.add
+        body.storeMem1I64(opts.regPcOff);
+        body.i32Const(static_cast<int32_t>(opts.statusPaused));
+        body.u8(0x0F); // return
     }
     body.i32Const(static_cast<int32_t>(opts.statusPaused));
     body.u8(0x0B); // end function
@@ -5543,6 +6180,84 @@ struct FuncSliceInput {
     std::string name;
 };
 
+// Wave 6a: Direct-call br_table switch over K <= 24 Fast-Leaf functions (ZERO call_indirect!)
+// Signature: (i64 x0, i64 x1, i64 x2, i64 x3, i32 idx) -> i64
+// V8 TurboFan inlines both this switch AND all tiny pure-ALU leaf bodies straight into BLR loops!
+WasmBuf buildFastLeafSwitchFunc(uint32_t fnFastLeafBase, uint32_t nFastLeafs) {
+    WasmBuf fn;
+    fn.u32(0); // 0 extra locals
+    if (nFastLeafs == 0u) {
+        fn.i64Const(0);
+        fn.u8(0x0B);
+        return fn;
+    }
+    if (nFastLeafs == 1u) {
+        fn.localGet(0); fn.localGet(1); fn.localGet(2); fn.localGet(3);
+        fn.call(fnFastLeafBase);
+        fn.u8(0x0B);
+        return fn;
+    }
+    for (uint32_t k = 0; k < nFastLeafs; ++k) {
+        fn.u8(0x02); fn.u8(0x40); // block $case_k
+    }
+    fn.localGet(4); // idx
+    fn.u8(0x0E); // br_table
+    fn.u32(nFastLeafs);
+    for (uint32_t k = 0; k < nFastLeafs; ++k) fn.u32(k);
+    fn.u32(0); // default -> case 0 (caller already proved idx < nFastLeafs)
+    for (uint32_t k = 0; k < nFastLeafs; ++k) {
+        fn.u8(0x0B); // end block $case_k
+        fn.localGet(0); fn.localGet(1); fn.localGet(2); fn.localGet(3);
+        fn.call(fnFastLeafBase + k);
+        if (k + 1u < nFastLeafs) fn.u8(0x0F); // return
+    }
+    fn.u8(0x0B); // end function
+    return fn;
+}
+
+// Wave 6c: Out-of-line slow indirect call helper (i64 targetVa) -> i32
+// Keeps hot BLR loops compact so V8 TurboFan NEVER inlines 128-case fnResolveLocal into hot loops!
+WasmBuf buildSlowIndirectFunc(const WasmAotCompileOptions& opts, const ChunkLayout& layout) {
+    WasmBuf fn;
+    // param 0: i64 targetVa; local 1: i64 rel64; local 2: i32 idx
+    fn.u32(2);
+    fn.u32(1); fn.u8(0x7E); // local 1: rel64
+    fn.u32(1); fn.u8(0x7F); // local 2: idx
+    fn.localGet(0);
+    fn.globalGet(kGlobSoBase);
+    fn.u8(0x7D); // rel64 = targetVa - g_so_base
+    fn.localTee(1);
+    fn.i64Const(32); fn.u8(0x88); fn.u8(0x50); // high32 == 0?
+    fn.u8(0x04); fn.u8(0x7F);
+    fn.localGet(1); fn.u8(0xA7);
+    fn.call(layout.fnResolveLocal);
+    fn.localTee(2);
+    fn.i32Const(0); fn.u8(0x4E); // idx >= 0?
+    fn.u8(0x04); fn.u8(0x7F);
+    fn.localGet(2);
+    fn.callIndirect(kTypeFnVoidI32, 0);
+    fn.u8(0x05);
+    if (opts.useCrossDispatchImport) {
+        fn.localGet(0);
+        fn.call(layout.fnDispatchCross);
+    } else {
+        fn.i32Const(0); fn.localGet(0); fn.storeMem1I64(opts.regPcOff);
+        fn.i32Const(static_cast<int32_t>(opts.statusPaused));
+    }
+    fn.u8(0x0B);
+    fn.u8(0x05);
+    if (opts.useCrossDispatchImport) {
+        fn.localGet(0);
+        fn.call(layout.fnDispatchCross);
+    } else {
+        fn.i32Const(0); fn.localGet(0); fn.storeMem1I64(opts.regPcOff);
+        fn.i32Const(static_cast<int32_t>(opts.statusPaused));
+    }
+    fn.u8(0x0B);
+    fn.u8(0x0B); // end function
+    return fn;
+}
+
 AotChunkResult compileChunkToWasm(
     uint32_t chunkId,
     const std::string& soSha256Hex,
@@ -5553,28 +6268,7 @@ AotChunkResult compileChunkToWasm(
     chunk.chunkId = chunkId;
     chunk.cacheKeyHex = WasmDiskCache::makeAotChunkKeyHex(kWasmAotCompilerAbiVersion, soSha256Hex, chunkId);
 
-    // 1. Pre-compute import & helper function indices
-    ChunkLayout layout{};
-    uint32_t idx = 0;
-    if (opts.useSlowMemImports) {
-        layout.fnSlowLoad = idx++;
-        layout.fnSlowStore = idx++;
-    }
-    if (opts.useCrossDispatchImport) {
-        layout.fnDispatchCross = idx++;
-    }
-    layout.numImports = idx;
-    layout.fnResolveLocal   = idx++;
-    layout.fnMemcpy         = idx++;
-    layout.fnMemmove        = idx++;
-    layout.fnMemset         = idx++;
-    layout.fnMemcmp         = idx++;
-    layout.fnStrlen         = idx++;
-    layout.fnStrcmp         = idx++;
-    layout.fnExportDispatch = idx++;
-    layout.fnUserBase       = idx;
-
-    // 2. First pass: filter compilable functions, detect Wave 4 pure-ALU Fast-Leaf functions,
+    // 1. First pass: filter compilable functions, detect Wave 4 pure-ALU Fast-Leaf functions,
     // and partition fast-leafs into table indices [0 .. K-1] (others in [K .. N-1]).
     std::vector<FuncSliceInput> fastSlices;
     std::vector<FastLeafCompiled> fastBodies;
@@ -5601,6 +6295,32 @@ AotChunkResult compileChunkToWasm(
     for (const auto& f : otherSlices) valid.push_back(f);
     if (valid.empty()) return chunk;
 
+    // 2. Pre-compute import & helper function indices (9 fixed helpers + optional fnFastLeafSwitch)
+    const bool hasFastSwitch = (!fastBodies.empty() && fastBodies.size() <= 24u);
+    ChunkLayout layout{};
+    uint32_t idx = 0;
+    if (opts.useSlowMemImports) {
+        layout.fnSlowLoad = idx++;
+        layout.fnSlowStore = idx++;
+    }
+    if (opts.useCrossDispatchImport) {
+        layout.fnDispatchCross = idx++;
+    }
+    layout.numImports = idx;
+    layout.fnResolveLocal   = idx++;
+    layout.fnMemcpy         = idx++;
+    layout.fnMemmove        = idx++;
+    layout.fnMemset         = idx++;
+    layout.fnMemcmp         = idx++;
+    layout.fnStrlen         = idx++;
+    layout.fnStrcmp         = idx++;
+    layout.fnExportDispatch = idx++;
+    layout.fnSlowIndirect   = idx++;
+    if (hasFastSwitch) {
+        layout.fnFastLeafSwitch = idx++;
+    }
+    layout.fnUserBase       = idx;
+
     // Helper to build layout fast-leaf metadata + static mem2 direct-mapped hash table for `valid`
     std::vector<uint8_t> mem2HashBytes;
     auto rebuildDispatchMeta = [&]() {
@@ -5613,44 +6333,88 @@ AotChunkResult compileChunkToWasm(
         }
         mem2HashBytes.clear();
         layout.hasMem2Hash = false;
+        layout.mem2HashMode = 0u;
         layout.mem2HashShiftBits = 0u;
         layout.mem2HashMult = 0u;
+        layout.mem2HashByteMask = 0u;
         const size_t n = valid.size();
         if (n >= 4u && n <= 512u) {
             uint32_t shiftBits = 7u; // M = 128 .. 2048 (1 KiB .. 16 KiB, fits in 1 Wasm page!)
             while ((1u << shiftBits) < n * 4u && shiftBits < 11u) ++shiftBits;
             const uint32_t M = 1u << shiftBits;
-            const uint32_t rshift = 32u - shiftBits;
-            static constexpr uint32_t kMults[8] = {
-                0x9e3779b1u, 0x85ebca6bu, 0xc2b2ae35u, 0x27d4eb2fu,
-                0x165667b1u, 0xd3a2646cu, 0xfd7046c5u, 0xb55a4f09u
-            };
-            uint32_t bestMult = kMults[0];
-            size_t bestHits = 0u;
+            const uint32_t byteMask = (M - 1u) << 3;
+
+            // Wave 6c: First try ZERO-MULTIPLY hashing:
+            //   Mode 1: slotByte = (rel32 & byteMask)         -> 1 single ARM64 `and`!
+            //   Mode 2: slotByte = ((rel32 << 1) & byteMask)  -> 2 insns, 0 multiply!
+            // Require 100% collision-free coverage of ALL fast-leafs [0..numFastLeafs-1]!
             std::vector<uint64_t> bestTab;
-            for (uint32_t mult : kMults) {
-                std::vector<uint64_t> tab(M, 0xFFFFFFFFFFFFFFFFULL);
-                size_t hits = 0u;
-                for (size_t k = 0; k < n; ++k) {
-                    uint32_t rel = valid[k].relOff;
-                    uint32_t h = static_cast<uint32_t>(((rel >> 2) * mult) >> rshift);
-                    if (tab[h] == 0xFFFFFFFFFFFFFFFFULL) {
-                        tab[h] = (static_cast<uint64_t>(k) << 32) | static_cast<uint64_t>(rel);
-                        hits++;
+            uint8_t chosenMode = 0u;
+            if (layout.numFastLeafs > 0u) {
+                for (uint8_t tryMode : {1u, 2u}) {
+                    std::vector<uint64_t> tab(M, 0xFFFFFFFFFFFFFFFFULL);
+                    bool allFastOk = true;
+                    for (size_t k = 0; k < n; ++k) {
+                        uint32_t rel = valid[k].relOff;
+                        uint32_t h = (tryMode == 1u) ? ((rel & byteMask) >> 3)
+                                                     : (((rel << 1) & byteMask) >> 3);
+                        if (tab[h] == 0xFFFFFFFFFFFFFFFFULL) {
+                            uint32_t tagRel = rel | ((k >= layout.numFastLeafs) ? 0x80000000u : 0u);
+                            tab[h] = (static_cast<uint64_t>(k) << 32) | static_cast<uint64_t>(tagRel);
+                        } else if (k < layout.numFastLeafs) {
+                            allFastOk = false;
+                            break;
+                        }
+                    }
+                    if (allFastOk) {
+                        chosenMode = tryMode;
+                        bestTab = std::move(tab);
+                        break;
                     }
                 }
-                if (hits > bestHits) {
-                    bestHits = hits;
-                    bestMult = mult;
-                    bestTab = std::move(tab);
-                    if (bestHits == n) break;
-                }
             }
-            layout.hasMem2Hash = true;
-            layout.mem2HashShiftBits = shiftBits;
-            layout.mem2HashMult = bestMult;
-            mem2HashBytes.resize(M * 8u);
-            std::memcpy(mem2HashBytes.data(), bestTab.data(), M * 8u);
+
+            if (chosenMode != 0u) {
+                layout.hasMem2Hash = true;
+                layout.mem2HashMode = chosenMode;
+                layout.mem2HashShiftBits = shiftBits;
+                layout.mem2HashByteMask = byteMask;
+                mem2HashBytes.resize(M * 8u);
+                std::memcpy(mem2HashBytes.data(), bestTab.data(), M * 8u);
+            } else {
+                const uint32_t rshift = 32u - shiftBits;
+                static constexpr uint32_t kMults[8] = {
+                    0x9e3779b1u, 0x85ebca6bu, 0xc2b2ae35u, 0x27d4eb2fu,
+                    0x165667b1u, 0xd3a2646cu, 0xfd7046c5u, 0xb55a4f09u
+                };
+                uint32_t bestMult = kMults[0];
+                size_t bestHits = 0u;
+                for (uint32_t mult : kMults) {
+                    std::vector<uint64_t> tab(M, 0xFFFFFFFFFFFFFFFFULL);
+                    size_t hits = 0u;
+                    for (size_t k = 0; k < n; ++k) {
+                        uint32_t rel = valid[k].relOff;
+                        uint32_t h = static_cast<uint32_t>(((rel >> 2) * mult) >> rshift);
+                        if (tab[h] == 0xFFFFFFFFFFFFFFFFULL) {
+                            uint32_t tagRel = rel | ((k >= layout.numFastLeafs) ? 0x80000000u : 0u);
+                            tab[h] = (static_cast<uint64_t>(k) << 32) | static_cast<uint64_t>(tagRel);
+                            hits++;
+                        }
+                    }
+                    if (hits > bestHits) {
+                        bestHits = hits;
+                        bestMult = mult;
+                        bestTab = std::move(tab);
+                        if (bestHits == n) break;
+                    }
+                }
+                layout.hasMem2Hash = true;
+                layout.mem2HashMode = 0u;
+                layout.mem2HashShiftBits = shiftBits;
+                layout.mem2HashMult = bestMult;
+                mem2HashBytes.resize(M * 8u);
+                std::memcpy(mem2HashBytes.data(), bestTab.data(), M * 8u);
+            }
         }
     };
 
@@ -5661,7 +6425,7 @@ AotChunkResult compileChunkToWasm(
     }
     rebuildDispatchMeta();
 
-    // Compile all valid functions (with intra-chunk direct call map + Wave 4 BLR fast-leaf & mem2 hash!)
+    // Compile all valid functions (with intra-chunk direct call map + Wave 4/6 BLR fast-leaf & mem2 hash!)
     std::vector<CompiledFuncBody> compiled;
     compiled.reserve(valid.size());
     std::vector<uint32_t> sortedRels;
@@ -5713,6 +6477,11 @@ AotChunkResult compileChunkToWasm(
     WasmBuf fnStrlen   = buildStrlenHelper(opts);
     WasmBuf fnStrcmp   = buildStrcmpHelper(opts);
     WasmBuf fnDispatch = buildExportDispatchFunc(opts);
+    WasmBuf fnSlowInd  = buildSlowIndirectFunc(opts, layout);
+    WasmBuf fnFastSwitch;
+    if (hasFastSwitch) {
+        fnFastSwitch = buildFastLeafSwitchFunc(fnFastLeafBase, nFastLeafs);
+    }
 
     // 4. Assemble complete Wasm32 binary module
     WasmBuf mod;
@@ -5721,7 +6490,7 @@ AotChunkResult compileChunkToWasm(
     // Section 1: Type
     {
         WasmBuf s;
-        s.u32(7);
+        s.u32(8);
         // type 0: () -> i32
         s.u8(0x60); s.u32(0); s.u32(1); s.u8(0x7F);
         // type 1: (i32, i32, i32, i32) -> i32
@@ -5736,6 +6505,8 @@ AotChunkResult compileChunkToWasm(
         s.u8(0x60); s.u32(1); s.u8(0x7E); s.u32(1); s.u8(0x7F);
         // type 6: (i64, i64, i64, i64) -> i64  (Wave 4 Fast-Leaf register ABI)
         s.u8(0x60); s.u32(4); s.u8(0x7E); s.u8(0x7E); s.u8(0x7E); s.u8(0x7E); s.u32(1); s.u8(0x7E);
+        // type 7: (i64, i64, i64, i64, i32) -> i64  (Wave 6a Direct-Call Fast-Leaf Switch)
+        s.u8(0x60); s.u32(5); s.u8(0x7E); s.u8(0x7E); s.u8(0x7E); s.u8(0x7E); s.u8(0x7F); s.u32(1); s.u8(0x7E);
         mod.section(1, s);
     }
 
@@ -5763,19 +6534,23 @@ AotChunkResult compileChunkToWasm(
         mod.section(2, s);
     }
 
-    // Section 3: Function (8 helpers + N standard funcs + K fast-leaf funcs)
-    const uint32_t nDefined = 8u + static_cast<uint32_t>(compiled.size()) + nFastLeafs;
+    // Section 3: Function (9 helpers + optional fnFastLeafSwitch + N standard funcs + K fast-leaf funcs)
+    const uint32_t nDefined = 9u + (hasFastSwitch ? 1u : 0u) + static_cast<uint32_t>(compiled.size()) + nFastLeafs;
     {
         WasmBuf s;
         s.u32(nDefined);
-        s.u32(kTypeResolveLocal); // fnResolveLocal
-        s.u32(kTypeFnVoidI32);    // fnMemcpy
-        s.u32(kTypeFnVoidI32);    // fnMemmove
-        s.u32(kTypeFnVoidI32);    // fnMemset
-        s.u32(kTypeFnVoidI32);    // fnMemcmp
-        s.u32(kTypeFnVoidI32);    // fnStrlen
-        s.u32(kTypeFnVoidI32);    // fnStrcmp
-        s.u32(kTypeDispatch);     // fnExportDispatch
+        s.u32(kTypeResolveLocal);  // fnResolveLocal
+        s.u32(kTypeFnVoidI32);     // fnMemcpy
+        s.u32(kTypeFnVoidI32);     // fnMemmove
+        s.u32(kTypeFnVoidI32);     // fnMemset
+        s.u32(kTypeFnVoidI32);     // fnMemcmp
+        s.u32(kTypeFnVoidI32);     // fnStrlen
+        s.u32(kTypeFnVoidI32);     // fnStrcmp
+        s.u32(kTypeDispatch);      // fnExportDispatch
+        s.u32(kTypeDispatchCross); // fnSlowIndirect: (i64) -> i32
+        if (hasFastSwitch) {
+            s.u32(kTypeFastLeafSwitch); // fnFastLeafSwitch
+        }
         for (size_t k = 0; k < compiled.size(); ++k) {
             s.u32(kTypeFnVoidI32);
         }
@@ -5796,8 +6571,8 @@ AotChunkResult compileChunkToWasm(
         if (nFastLeafs > 0u) {
             s.u8(0x70); // funcref
             s.u8(0x01); // has_max
-            s.u32(nFastLeafs);
-            s.u32(nFastLeafs);
+            s.u32(nFastLeafs + 1u); // [0..nFastLeafs-1] = fast-leafs, [nFastLeafs] = fnSlowIndirect
+            s.u32(nFastLeafs + 1u);
         }
         mod.section(4, s);
     }
@@ -5846,10 +6621,11 @@ AotChunkResult compileChunkToWasm(
             s.u32(1); // table 1
             s.i32Const(0); s.u8(0x0B);
             s.u8(0x00); // elemkind = funcref
-            s.u32(nFastLeafs);
+            s.u32(nFastLeafs + 1u);
             for (uint32_t k = 0; k < nFastLeafs; ++k) {
                 s.u32(fnFastLeafBase + k);
             }
+            s.u32(layout.fnSlowIndirect);
         }
         mod.section(9, s);
     }
@@ -5870,6 +6646,10 @@ AotChunkResult compileChunkToWasm(
         emitFn(fnStrlen);
         emitFn(fnStrcmp);
         emitFn(fnDispatch);
+        emitFn(fnSlowInd);
+        if (hasFastSwitch) {
+            emitFn(fnFastSwitch);
+        }
         for (const auto& cf : compiled) {
             emitFn(cf.body);
         }
@@ -5892,7 +6672,7 @@ AotChunkResult compileChunkToWasm(
     }
 
     chunk.funcCount = static_cast<uint32_t>(compiled.size());
-    chunk.extraFastLeafCount = nFastLeafs;
+    chunk.extraFastLeafCount = nFastLeafs + (hasFastSwitch ? 1u : 0u);
     chunk.funcs.reserve(compiled.size());
     for (auto& cf : compiled) {
         chunk.totalInsns += cf.info.insnCount;
@@ -5915,6 +6695,7 @@ AotChunkResult compileChunkToWasm(
 // =============================================================================
 struct ElfExecImage {
     bool ok = false;
+    bool isArtOat = false;
     std::string error;
     uint64_t minVaddr = 0;
     uint64_t execRelLo = 0;
@@ -6184,8 +6965,8 @@ ElfExecImage parseArm64Elf(const uint8_t* elfData, size_t elfSize) {
     img.minVaddr = minLoadVaddr;
     img.execRelLo = minExecVaddr - minLoadVaddr;
     img.execRelHi = maxExecVaddr - minLoadVaddr;
-    if (img.execRelHi - img.execRelLo > 256ULL * 1024ULL * 1024ULL) {
-        img.error = "Executable segment exceeds 256 MiB limit";
+    if (img.execRelHi - img.execRelLo > 512ULL * 1024ULL * 1024ULL) {
+        img.error = "Executable segment exceeds 512 MiB limit";
         return img;
     }
     img.execBytes.assign(static_cast<size_t>(img.execRelHi - img.execRelLo), 0);
@@ -6205,9 +6986,11 @@ ElfExecImage parseArm64Elf(const uint8_t* elfData, size_t elfSize) {
             }
         }
     }
-    // Bionic linker64 passes unrounded len = (p_vaddr + p_filesz) - (p_vaddr & ~0xFFF) to mmap().
-    // Hash with exact rawExecLen so disk ELF SHA-256 matches live guest mmap SHA-256 byte-for-byte.
+    // Bionic linker64 / ART ElfFileImpl passes unrounded len = (p_vaddr + p_filesz) - (p_vaddr & ~0xFFF)
+    // to mmap(), and the kernel always maps at least 1 full 4 KiB page. Hash full 4096B when rawExecLen
+    // fits in 1 page (e.g. compact speed-profile base.odex) so disk SHA-256 matches live guest mmap 100%!
     size_t rawExecLen = static_cast<size_t>(maxExecRawVaddr - minExecVaddr);
+    if (rawExecLen < 4096u && img.execBytes.size() >= 4096u) rawExecLen = 4096u;
     if (rawExecLen > img.execBytes.size()) rawExecLen = img.execBytes.size();
     img.soSha256Hex = hashExecSegmentFast(img.execBytes.data(), rawExecLen);
 
@@ -6239,6 +7022,9 @@ ElfExecImage parseArm64Elf(const uint8_t* elfData, size_t elfSize) {
     };
 
     const Elf64_Shdr* pltSec = nullptr;
+    const Elf64_Shdr* rodataSec = nullptr;
+    uint64_t oatexecVa = 0;
+    uint64_t oatlastwordVa = 0;
     for (size_t i = 0; i < shdrs.size(); ++i) {
         const auto& sh = shdrs[i];
         const char* name = secName(sh);
@@ -6248,6 +7034,8 @@ ElfExecImage parseArm64Elf(const uint8_t* elfData, size_t elfSize) {
             parseEhFrameFdes(elfData + sh.sh_offset, sh.sh_size, sh.sh_addr, minLoadVaddr, funcSizes);
         } else if (std::strcmp(name, ".plt") == 0) {
             pltSec = &sh;
+        } else if (std::strcmp(name, ".rodata") == 0) {
+            rodataSec = &sh;
         } else if (sh.sh_type == SHT_DYNSYM || sh.sh_type == SHT_SYMTAB) {
             if (sh.sh_link < shdrs.size() && sh.sh_entsize >= sizeof(Elf64_Sym)) {
                 const auto& strSh = shdrs[sh.sh_link];
@@ -6257,6 +7045,11 @@ ElfExecImage parseArm64Elf(const uint8_t* elfData, size_t elfSize) {
                     for (size_t k = 0; k < nSyms; ++k) {
                         Elf64_Sym sym{};
                         std::memcpy(&sym, elfData + sh.sh_offset + k * sh.sh_entsize, sizeof(sym));
+                        if (sym.st_shndx != SHN_UNDEF && sym.st_name < strSh.sh_size) {
+                            const char* sn0 = strs + sym.st_name;
+                            if (std::strcmp(sn0, "oatexec") == 0) oatexecVa = sym.st_value;
+                            else if (std::strcmp(sn0, "oatlastword") == 0) oatlastwordVa = sym.st_value;
+                        }
                         if (ELF64_ST_TYPE(sym.st_info) != STT_FUNC || sym.st_shndx == SHN_UNDEF) continue;
                         if (sym.st_value < minExecVaddr || sym.st_value >= maxExecVaddr) continue;
                         if ((sym.st_value & 3u) != 0) continue;
@@ -6335,25 +7128,86 @@ ElfExecImage parseArm64Elf(const uint8_t* elfData, size_t elfSize) {
         }
     }
 
+    // 3b. Android ART OAT (.odex) Method Discovery via OatQuickMethodHeader scan!
+    // ART OAT ELF64 files have no .eh_frame and no per-method .dynsym symbols; every compiled
+    // quick method in oatexec is 16-byte aligned and immediately preceded by a 4-byte
+    // OatQuickMethodHeader (bit 30 = kIsCodeInfoMask, bits [29:0] = code_va - code_info_va).
+    if (rodataSec && rodataSec->sh_size >= 64u &&
+        rodataSec->sh_offset + rodataSec->sh_size <= elfSize &&
+        std::memcmp(elfData + rodataSec->sh_offset, "oat\n", 4) == 0 &&
+        oatexecVa >= minExecVaddr && oatexecVa < maxExecVaddr) {
+        img.isArtOat = true;
+        uint32_t oatDexFilesOff = 0u;
+        std::memcpy(&oatDexFilesOff, elfData + rodataSec->sh_offset + 24u, 4);
+        uint64_t ciLo = rodataSec->sh_addr + 64u;
+        uint64_t ciHi = (oatDexFilesOff >= 64u && oatDexFilesOff <= rodataSec->sh_size)
+                            ? (rodataSec->sh_addr + oatDexFilesOff)
+                            : (rodataSec->sh_addr + rodataSec->sh_size);
+        uint64_t scanLo = (oatexecVa + 16u + 15u) & ~15ULL;
+        uint64_t scanHi = (oatlastwordVa > oatexecVa && oatlastwordVa <= maxExecVaddr)
+                              ? oatlastwordVa : maxExecRawVaddr;
+        std::vector<uint32_t> oatRels;
+        for (uint64_t va = scanLo; va + 4u <= scanHi; va += 16u) {
+            size_t bOff = static_cast<size_t>(va - minExecVaddr);
+            if (bOff < 4u || bOff + 4u > img.execBytes.size()) break;
+            uint32_t hdr = 0u, firstInsn = 0u;
+            std::memcpy(&hdr, img.execBytes.data() + bOff - 4u, 4);
+            std::memcpy(&firstInsn, img.execBytes.data() + bOff, 4);
+            if ((hdr & 0xC0000000u) == 0x40000000u && firstInsn != 0u) {
+                uint32_t relCi = hdr & 0x3FFFFFFFu;
+                if (va > relCi) {
+                    uint64_t ciVa = va - relCi;
+                    if (ciVa >= ciLo && ciVa < ciHi) {
+                        oatRels.push_back(static_cast<uint32_t>(va - minLoadVaddr));
+                    }
+                }
+            }
+        }
+        for (size_t k = 0; k < oatRels.size(); ++k) {
+            uint32_t rel = oatRels[k];
+            uint32_t nextRel = (k + 1u < oatRels.size())
+                                   ? (oatRels[k + 1u] - 4u)
+                                   : static_cast<uint32_t>(scanHi - minLoadVaddr);
+            if (nextRel <= rel) continue;
+            uint32_t sz = (nextRel - rel) & ~3u;
+            if (sz > 16384u) sz = 16384u;
+            if (sz < 16u) continue;
+            // Skip art_jni_trampoline stubs (contain str x16, [x19, #176] = 0xF9005A70 or
+            // ldxr/stlxr + blr without a real compute loop) — they immediately exit to native C!
+            size_t bOff = static_cast<size_t>(rel - img.execRelLo);
+            bool isJniTramp = false;
+            uint32_t nWords = sz >> 2;
+            for (uint32_t wi = 0; wi < nWords && wi < 32u; ++wi) {
+                uint32_t w = 0u;
+                std::memcpy(&w, img.execBytes.data() + bOff + wi * 4u, 4);
+                if (w == 0xF9005A70u) { isJniTramp = true; break; }
+            }
+            if (isJniTramp) continue;
+            funcSizes[rel] = sz;
+        }
+    }
+
     // 4. Full-library BL imm26 scan to discover any internal leaf functions missing from .eh_frame
     std::set<uint32_t> blTargets;
-    for (size_t off = 0; off + 4 <= img.execBytes.size(); off += 4) {
-        uint32_t raw = 0;
-        std::memcpy(&raw, img.execBytes.data() + off, 4);
-        if ((raw & 0xFC000000u) == 0x94000000u) {
-            int64_t imm26 = static_cast<int64_t>(raw & 0x03FFFFFFu);
-            if (imm26 & 0x02000000LL) imm26 |= ~0x03FFFFFFLL;
-            uint64_t curRel = img.execRelLo + off;
-            int64_t tgt = static_cast<int64_t>(curRel) + (imm26 << 2);
-            if (tgt >= static_cast<int64_t>(img.execRelLo) &&
-                tgt < static_cast<int64_t>(img.execRelHi) && (tgt & 3) == 0) {
-                uint32_t tgt32 = static_cast<uint32_t>(tgt);
-                // Ignore PLT stubs themselves
-                if (pltSec && tgt32 >= pltSec->sh_addr - minLoadVaddr &&
-                    tgt32 < pltSec->sh_addr - minLoadVaddr + pltSec->sh_size) {
-                    continue;
+    if (!img.isArtOat) {
+        for (size_t off = 0; off + 4 <= img.execBytes.size(); off += 4) {
+            uint32_t raw = 0;
+            std::memcpy(&raw, img.execBytes.data() + off, 4);
+            if ((raw & 0xFC000000u) == 0x94000000u) {
+                int64_t imm26 = static_cast<int64_t>(raw & 0x03FFFFFFu);
+                if (imm26 & 0x02000000LL) imm26 |= ~0x03FFFFFFLL;
+                uint64_t curRel = img.execRelLo + off;
+                int64_t tgt = static_cast<int64_t>(curRel) + (imm26 << 2);
+                if (tgt >= static_cast<int64_t>(img.execRelLo) &&
+                    tgt < static_cast<int64_t>(img.execRelHi) && (tgt & 3) == 0) {
+                    uint32_t tgt32 = static_cast<uint32_t>(tgt);
+                    // Ignore PLT stubs themselves
+                    if (pltSec && tgt32 >= pltSec->sh_addr - minLoadVaddr &&
+                        tgt32 < pltSec->sh_addr - minLoadVaddr + pltSec->sh_size) {
+                        continue;
+                    }
+                    blTargets.insert(tgt32);
                 }
-                blTargets.insert(tgt32);
             }
         }
     }
@@ -6432,10 +7286,37 @@ void compilePartitionedChunksWithHotChunk0(
     // Build fast lookup from relOff -> index
     std::unordered_set<uint32_t> runtimeHotSet(opts.hotFuncRelOffs.begin(), opts.hotFuncRelOffs.end());
 
-    // Optional large-library leaf-stub pruning (e.g. IL2CPP 500k functions where ~50% are <48B
-    // property getters that execute ~25x faster in in-process MT-SB than over SPSC RPC).
+    // Optional large-library leaf-stub pruning (e.g. IL2CPP 200k-500k functions where ~60% are tiny
+    // straight-line getters that execute ~25x faster in in-process MT-SB than over SPSC RPC).
+    auto hasLoopOrHeavySimd = [](const uint8_t* code, uint32_t byteSize) -> bool {
+        if (!code || byteSize < 16u) return false;
+        uint32_t n = std::min<uint32_t>(byteSize >> 2, 2048u);
+        uint32_t simdCnt = 0u;
+        for (uint32_t k = 0; k < n; ++k) {
+            uint32_t w = 0;
+            std::memcpy(&w, code + k * 4u, sizeof(w));
+            if ((w & 0xFC000000u) == 0x14000000u && (w & 0x02000000u) != 0u) return true; // backward B
+            if (((w & 0xFF000010u) == 0x54000000u || (w & 0x7E000000u) == 0x34000000u) &&
+                (w & 0x00800000u) != 0u) return true; // backward B.cc / CBZ / CBNZ
+            if ((w & 0x7E000000u) == 0x36000000u && (w & 0x00040000u) != 0u) return true; // backward TBZ / TBNZ
+            if ((w & 0x0E000000u) == 0x0E000000u && ++simdCnt >= 8u) return true;
+        }
+        return false;
+    };
     std::vector<FuncSliceInput> workFuncs;
-    if (opts.minFuncBytesForLargeLib > 0u && allFuncs.size() > 65536u) {
+    if (opts.minFuncBytesForLargeLib > 0u && allFuncs.size() > 160000u) {
+        // Mega-lib (e.g. 300 MiB unstripped libil2cpp.so): keep all profiled hot functions,
+        // all loop/SIMD kernels >= minFuncBytesForLargeLib, and all substantial functions >= 192B.
+        const uint32_t megaMinBytes = std::max<uint32_t>(opts.minFuncBytesForLargeLib, 192u);
+        workFuncs.reserve(allFuncs.size() / 3u + 1024u);
+        for (auto& f : allFuncs) {
+            if (f.byteSize >= megaMinBytes ||
+                runtimeHotSet.count(f.relOff) ||
+                (f.byteSize >= opts.minFuncBytesForLargeLib && hasLoopOrHeavySimd(f.code, f.byteSize))) {
+                workFuncs.push_back(std::move(f));
+            }
+        }
+    } else if (opts.minFuncBytesForLargeLib > 0u && allFuncs.size() > 65536u) {
         workFuncs.reserve(allFuncs.size() / 2u + 1024u);
         for (auto& f : allFuncs) {
             if (f.byteSize >= opts.minFuncBytesForLargeLib || runtimeHotSet.count(f.relOff)) {
@@ -6715,9 +7596,11 @@ AotLibraryResult compileElfToPicWasmChunks(const uint8_t* elfData,
     res.execRangeHi = img.execRelHi;
     res.pltResolved = static_cast<uint32_t>(img.pltMap.size());
 
+    WasmAotCompileOptions localOpts = opts;
+    localOpts.isArtOat = img.isArtOat;
     auto blInDegree = countBlInDegrees(
         img.execBytes.data(), img.execBytes.size(), static_cast<uint32_t>(img.execRelLo));
-    compilePartitionedChunksWithHotChunk0(img.discoveredFuncs, blInDegree, img.pltMap, opts, res);
+    compilePartitionedChunksWithHotChunk0(img.discoveredFuncs, blInDegree, img.pltMap, localOpts, res);
     if (!res.ok) res.error = "No compilable functions found in ELF";
     return res;
 }

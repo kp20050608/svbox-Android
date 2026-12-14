@@ -1,9 +1,22 @@
 #ifndef SVBOX_USERSPACE_EXEC_H
 #define SVBOX_USERSPACE_EXEC_H
 
+#include <stddef.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/**
+ * Reserve the fixed virtual address windows required by libsvbox_loader.so
+ * (0x3f00000000, 16 MiB) and libsvbox_payload.so (0x3f80000000, 32 MiB)
+ * using PROT_NONE | MAP_FIXED_NOREPLACE before GPU/Vulkan/JS/thread allocators
+ * run. Returns 0 if the windows are clean/reserved (safe for forked children),
+ * or -1 if an un-unmappable kernel/device VMA ([vdso]/[shmm]/[kshare] or /dev/)
+ * already occupies either window (exact colliding VMA written to conflictOut).
+ */
+int ReserveSvboxExecVaWindows(char* conflictOut, size_t conflictCap);
+void FormatSvboxVaMapsDiag(char* out, size_t cap);
 
 /**
  * Execute a static AArch64 ET_EXEC ELF binary completely in userspace without

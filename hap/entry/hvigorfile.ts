@@ -87,6 +87,10 @@ function svboxPhoneTargetPlugin(): HvigorPlugin {
               !phonePerms.some((p) => p.name === 'ohos.permission.kernel.ALLOW_EXECUTABLE_FORT_MEMORY')) {
             phonePerms.push({ name: 'ohos.permission.kernel.ALLOW_EXECUTABLE_FORT_MEMORY' });
           }
+          if (localPcTest && process.env['SVBOX_PHONE_ADD_WCM'] === '1' &&
+              !phonePerms.some((p) => p.name === 'ohos.permission.kernel.ALLOW_WRITABLE_CODE_MEMORY')) {
+            phonePerms.push({ name: 'ohos.permission.kernel.ALLOW_WRITABLE_CODE_MEMORY' });
+          }
           modOpt.module.requestPermissions = phonePerms;
 
           if (Array.isArray(modOpt.module.extensionAbilities)) {
@@ -101,7 +105,10 @@ function svboxPhoneTargetPlugin(): HvigorPlugin {
         const bpOpt = hapCtx.getBuildProfileOpt();
         if (bpOpt) {
           if (bpOpt.buildOption && bpOpt.buildOption.externalNativeOptions) {
-            bpOpt.buildOption.externalNativeOptions.arguments = '-DSVBOX_PHONE_TARGET=1';
+            bpOpt.buildOption.externalNativeOptions.arguments =
+              (localPcTest && process.env['SVBOX_PHONE_ADD_WCM'] === '1')
+                ? '-DSVBOX_PHONE_TARGET=1 -DSVBOX_PHONE_LOCAL_WCM_TEST=1'
+                : '-DSVBOX_PHONE_TARGET=1';
           }
           if (localPcTest && Array.isArray(bpOpt.targets)) {
             for (const t of bpOpt.targets) {

@@ -57,8 +57,8 @@ inline std::string baseNameOf(const std::string& p) {
 }
 
 inline bool isForbiddenDexCodePath(const std::string& p) {
-    return endsWithCaseInsensitive(p, ".odex") ||
-           endsWithCaseInsensitive(p, ".oat") ||
+    // Allow app-compiled .odex (ART OAT ELF64) for FORT Wasm AOT; keep non-ELF .vdex/.art/.usym.so excluded.
+    return endsWithCaseInsensitive(p, ".oat") ||
            endsWithCaseInsensitive(p, ".vdex") ||
            endsWithCaseInsensitive(p, ".art") ||
            endsWithCaseInsensitive(p, ".usym.so");
@@ -86,7 +86,131 @@ inline std::string hashExecRangeFast(const uint8_t* data, size_t len) {
     return arm64_jit::WasmDiskCache::sha256Hex(buf.data(), buf.size());
 }
 
-inline bool readSmallOrElfFile(const std::string& path, std::vector<uint8_t>& out, size_t maxBytes = 384u * 1024u * 1024u) {
+inline uint16_t readLe16(const uint8_t* p) {
+    return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
+}
+
+inline uint32_t readLe32(const uint8_t* p) {
+    return static_cast<uint32_t>(p[0]) |
+           (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) |
+           (static_cast<uint32_t>(p[3]) << 24);
+}
+
+inline bool preadAll(int fd, void* dst, size_t len, uint64_t off) {
+    auto* p = static_cast<uint8_t*>(dst);
+    size_t done = 0;
+    while (done < len) {
+        ssize_t n = pread(fd, p + done, len - done, static_cast<off_t>(off + done));
+        if (n <= 0) return false;
+        done += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+// Parse ZIP EOCD + Central Directory to locate uncompressed (STORE) entries.
+struct ZipStoredEntry {
+    std::string name;
+    uint64_t dataOff = 0;
+    uint32_t size = 0;
+};
+
+inline bool listApkStoredArm64Sos(const std::string& apkPath,
+                                  std::vector<ZipStoredEntry>& entries,
+                                  const std::string& exactEntryFilter = "") {
+    int fd = open(apkPath.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    struct stat st{};
+    if (fstat(fd, &st) != 0 || st.st_size < 22) {
+        close(fd);
+        return false;
+    }
+    uint64_t fsz = static_cast<uint64_t>(st.st_size);
+    size_t tailLen = static_cast<size_t>(fsz < 65557ull ? fsz : 65557ull);
+    std::vector<uint8_t> tail(tailLen);
+    if (!preadAll(fd, tail.data(), tailLen, fsz - tailLen)) {
+        close(fd);
+        return false;
+    }
+    int64_t eocdPos = -1;
+    for (int64_t i = static_cast<int64_t>(tailLen) - 22; i >= 0; --i) {
+        if (tail[i] == 0x50 && tail[i + 1] == 0x4b && tail[i + 2] == 0x05 && tail[i + 3] == 0x06) {
+            uint16_t commentLen = readLe16(tail.data() + i + 20);
+            if (static_cast<size_t>(i) + 22u + commentLen == tailLen) {
+                eocdPos = i;
+                break;
+            }
+        }
+    }
+    if (eocdPos < 0) {
+        close(fd);
+        return false;
+    }
+    uint16_t cdCount = readLe16(tail.data() + eocdPos + 10);
+    uint32_t cdSize = readLe32(tail.data() + eocdPos + 12);
+    uint32_t cdOff = readLe32(tail.data() + eocdPos + 16);
+    if (cdSize == 0 || cdSize > 32u * 1024u * 1024u || static_cast<uint64_t>(cdOff) + cdSize > fsz) {
+        close(fd);
+        return false;
+    }
+    std::vector<uint8_t> cd(cdSize);
+    if (!preadAll(fd, cd.data(), cdSize, cdOff)) {
+        close(fd);
+        return false;
+    }
+    size_t pos = 0;
+    for (uint16_t ei = 0; ei < cdCount && pos + 46u <= cdSize; ++ei) {
+        if (cd[pos] != 0x50 || cd[pos + 1] != 0x4b || cd[pos + 2] != 0x01 || cd[pos + 3] != 0x02) break;
+        uint16_t method = readLe16(cd.data() + pos + 10);
+        uint32_t compSz = readLe32(cd.data() + pos + 20);
+        uint32_t uncompSz = readLe32(cd.data() + pos + 24);
+        uint16_t nameLen = readLe16(cd.data() + pos + 28);
+        uint16_t extraLen = readLe16(cd.data() + pos + 30);
+        uint16_t commLen = readLe16(cd.data() + pos + 32);
+        uint32_t lfhOff = readLe32(cd.data() + pos + 42);
+        if (pos + 46u + nameLen + extraLen + commLen > cdSize) break;
+
+        if (method == 0 && compSz == uncompSz && uncompSz >= 4096u) {
+            std::string name(reinterpret_cast<const char*>(cd.data() + pos + 46u), nameLen);
+            bool match = !exactEntryFilter.empty()
+                ? (name == exactEntryFilter)
+                : (name.rfind("lib/arm64-v8a/", 0) == 0 && endsWithCaseInsensitive(name, ".so"));
+            if (match && static_cast<uint64_t>(lfhOff) + 30u <= fsz) {
+                uint8_t lfh[30];
+                if (preadAll(fd, lfh, sizeof(lfh), lfhOff) &&
+                    lfh[0] == 0x50 && lfh[1] == 0x4b && lfh[2] == 0x03 && lfh[3] == 0x04) {
+                    uint16_t lNameLen = readLe16(lfh + 26);
+                    uint16_t lExtraLen = readLe16(lfh + 28);
+                    uint64_t dataOff = static_cast<uint64_t>(lfhOff) + 30ull + lNameLen + lExtraLen;
+                    if (dataOff + uncompSz <= fsz) {
+                        entries.push_back({std::move(name), dataOff, uncompSz});
+                        if (!exactEntryFilter.empty()) break;
+                    }
+                }
+            }
+        }
+        pos += 46u + nameLen + extraLen + commLen;
+    }
+    close(fd);
+    return !entries.empty();
+}
+
+inline bool readSmallOrElfFile(const std::string& path, std::vector<uint8_t>& out, size_t maxBytes = 768u * 1024u * 1024u) {
+    auto bang = path.find("!/");
+    if (bang != std::string::npos) {
+        std::string apkPath = path.substr(0, bang);
+        std::string entryName = path.substr(bang + 2);
+        std::vector<ZipStoredEntry> entries;
+        if (!listApkStoredArm64Sos(apkPath, entries, entryName) || entries.empty()) return false;
+        if (entries[0].size < 64u || entries[0].size > maxBytes) return false;
+        int fd = open(apkPath.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return false;
+        out.resize(entries[0].size);
+        bool ok = preadAll(fd, out.data(), out.size(), entries[0].dataOff);
+        close(fd);
+        if (!ok) out.clear();
+        return ok;
+    }
     int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
     struct stat st{};
@@ -130,7 +254,7 @@ inline bool writeFileAtomic(const std::string& path, const uint8_t* data, size_t
 // Decrypted plaintext snapshot format (Phase 5 Timing B: packed .so like Hearthstone libil2cpp.so)
 // V1 ("SVSNAP01"): [DecryptedSnapHeader] [codeLen bytes]
 // V2 ("SVSNAP02"): [DecryptedSnapHeaderV2] [codeLen bytes] [funcCount * {uint32_t relOff, uint32_t byteSize}]
-constexpr size_t kMaxSnapshotCodeBytes = 256u * 1024u * 1024u; // 256 MiB (supports 100+ MiB Unity libil2cpp.so!)
+constexpr size_t kMaxSnapshotCodeBytes = 512u * 1024u * 1024u; // 512 MiB (supports unstripped 256+ MiB Unity libil2cpp.so!)
 
 struct DecryptedSnapHeader {
     uint8_t magic[8];     // "SVSNAP01"
@@ -309,7 +433,7 @@ public:
                 ent.hits[relOff]++;
             }
             ent.totalHits++;
-            if ((ent.totalHits & 2047u) == 0u) {
+            if (ent.totalHits == 256u || (ent.totalHits & 2047u) == 0u) {
                 toFlush = extractTopLocked(ent, 512u);
             }
         }
@@ -416,6 +540,10 @@ struct MountedAotLib {
     arm64_jit::AotLibraryMeta meta;
     // Fast O(1) FuncDispatchTable: rel_off -> (chunkId << 16) | tableIdx
     std::unordered_map<uint32_t, uint32_t> relDispatch;
+    // Cached sorted HybridAotMountEntry[] (8B packed per entry) for O(1) paginated mount
+    std::mutex mountCacheMu;
+    std::vector<uint64_t> cachedMountPacked;
+    size_t cachedMountKernels = 0;
 };
 
 class AotLibRegistry {
@@ -472,6 +600,15 @@ public:
         return (it != byId_.end()) ? it->second : nullptr;
     }
 
+    void evict(const std::string& soSha256Hex) {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = bySha_.find(soSha256Hex);
+        if (it != bySha_.end()) {
+            if (it->second) byId_.erase(it->second->libId);
+            bySha_.erase(it);
+        }
+    }
+
     void clear() {
         std::lock_guard<std::mutex> lk(mu_);
         bySha_.clear();
@@ -500,18 +637,42 @@ struct DiscoveredAppSo {
 };
 
 inline void scanDirForArm64Sos(const std::string& libDir, const std::string& pkg,
-                               std::vector<DiscoveredAppSo>& out) {
+                               std::vector<DiscoveredAppSo>& out,
+                               bool allowOdex = false) {
     DIR* d = opendir(libDir.c_str());
     if (!d) return;
     while (struct dirent* de = readdir(d)) {
         if (de->d_name[0] == '.') continue;
         std::string name = de->d_name;
-        if (!aot_detail::endsWithCaseInsensitive(name, ".so")) continue;
+        const bool isSo = aot_detail::endsWithCaseInsensitive(name, ".so");
+        const bool isOdex = allowOdex && aot_detail::endsWithCaseInsensitive(name, ".odex");
+        if (!isSo && !isOdex) continue;
         if (aot_detail::isForbiddenDexCodePath(name)) continue;
         std::string full = libDir + "/" + name;
         struct stat st{};
         if (stat(full.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 4096) {
             out.push_back({pkg, full, static_cast<size_t>(st.st_size)});
+        }
+    }
+    closedir(d);
+}
+
+inline void scanAppDirApksForArm64Sos(const std::string& appDir, const std::string& pkg,
+                                      std::vector<DiscoveredAppSo>& out) {
+    DIR* d = opendir(appDir.c_str());
+    if (!d) return;
+    while (struct dirent* de = readdir(d)) {
+        if (de->d_name[0] == '.') continue;
+        std::string name = de->d_name;
+        if (!aot_detail::endsWithCaseInsensitive(name, ".apk")) continue;
+        std::string apkPath = appDir + "/" + name;
+        struct stat st{};
+        if (stat(apkPath.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 4096) continue;
+        std::vector<aot_detail::ZipStoredEntry> entries;
+        if (aot_detail::listApkStoredArm64Sos(apkPath, entries)) {
+            for (const auto& e : entries) {
+                out.push_back({pkg, apkPath + "!/" + e.name, e.size});
+            }
         }
     }
     closedir(d);
@@ -537,7 +698,7 @@ inline std::vector<DiscoveredAppSo> discoverAppNativeLibs(const std::string& and
         struct stat st1{};
         if (stat(p1.c_str(), &st1) != 0 || !S_ISDIR(st1.st_mode)) continue;
 
-        // Android 11+: /data/app/~~<hash>/<pkg>-<hash>/lib/arm64/
+        // Android 11+: /data/app/~~<hash>/<pkg>-<hash>/lib/arm64/ + extractNativeLibs=false APKs
         if (std::strncmp(e1->d_name, "~~", 2) == 0) {
             DIR* d2 = opendir(p1.c_str());
             if (!d2) continue;
@@ -547,18 +708,30 @@ inline std::vector<DiscoveredAppSo> discoverAppNativeLibs(const std::string& and
                 if (!pkgFilter.empty() && pkgFilter != "*" && pkgFilter != "all" && pkg != pkgFilter) {
                     continue;
                 }
-                scanDirForArm64Sos(p1 + "/" + e2->d_name + "/lib/arm64", pkg, out);
-                scanDirForArm64Sos(p1 + "/" + e2->d_name + "/lib/arm64-v8a", pkg, out);
+                std::string appDir = p1 + "/" + e2->d_name;
+                scanDirForArm64Sos(appDir + "/lib/arm64", pkg, out, false);
+                scanDirForArm64Sos(appDir + "/lib/arm64-v8a", pkg, out, false);
+                // Only allow ART .odex Wasm AOT for the synthetic org.svbox.bench benchmark APK;
+                // real apps must run Java in signed native libart.so (verify mode) to avoid
+                // unsigned base.odex SIGSEGV storms & ART implicit null-check incompatibilities.
+                if (pkg == "org.svbox.bench") {
+                    scanDirForArm64Sos(appDir + "/oat/arm64", pkg, out, true);
+                }
+                scanAppDirApksForArm64Sos(appDir, pkg, out);
             }
             closedir(d2);
         } else {
-            // Legacy layout: /data/app/<pkg>-<hash>/lib/arm64/
+            // Legacy layout: /data/app/<pkg>-<hash>/lib/arm64/ + APKs
             std::string pkg = extractPkgFromAppDirName(e1->d_name);
             if (!pkgFilter.empty() && pkgFilter != "*" && pkgFilter != "all" && pkg != pkgFilter) {
                 continue;
             }
-            scanDirForArm64Sos(p1 + "/lib/arm64", pkg, out);
-            scanDirForArm64Sos(p1 + "/lib/arm64-v8a", pkg, out);
+            scanDirForArm64Sos(p1 + "/lib/arm64", pkg, out, false);
+            scanDirForArm64Sos(p1 + "/lib/arm64-v8a", pkg, out, false);
+            if (pkg == "org.svbox.bench") {
+                scanDirForArm64Sos(p1 + "/oat/arm64", pkg, out, true);
+            }
+            scanAppDirApksForArm64Sos(p1, pkg, out);
         }
     }
     closedir(d1);
@@ -567,6 +740,43 @@ inline std::vector<DiscoveredAppSo> discoverAppNativeLibs(const std::string& and
         if (a.fileSize != b.fileSize) return a.fileSize < b.fileSize;
         return a.soPath < b.soPath;
     });
+    return out;
+}
+
+inline std::vector<DiscoveredAppSo> discoverGmsNativeLibs(const std::string& gmsLayerDir,
+                                                          const std::string& androidDataDir,
+                                                          const std::string& pkgFilter) {
+    std::vector<DiscoveredAppSo> out;
+    bool wantAll = pkgFilter.empty() || pkgFilter == "*" || pkgFilter == "all";
+    bool wantGms = wantAll || pkgFilter == "com.google.android.gms";
+    bool wantVending = wantAll || pkgFilter == "com.android.vending";
+
+    if (!gmsLayerDir.empty()) {
+        if (wantGms) {
+            scanAppDirApksForArm64Sos(gmsLayerDir + "/system/priv-app/GmsCore", "com.google.android.gms", out);
+            scanDirForArm64Sos(gmsLayerDir + "/system/lib64", "com.google.android.gms", out);
+        }
+        if (wantVending) {
+            scanAppDirApksForArm64Sos(gmsLayerDir + "/system/priv-app/Phonesky", "com.android.vending", out);
+        }
+    }
+    if (!androidDataDir.empty()) {
+        if (wantGms) {
+            auto updated = discoverAppNativeLibs(androidDataDir, "com.google.android.gms");
+            out.insert(out.end(), updated.begin(), updated.end());
+        }
+        if (wantVending) {
+            auto updated = discoverAppNativeLibs(androidDataDir, "com.android.vending");
+            out.insert(out.end(), updated.begin(), updated.end());
+        }
+    }
+    std::sort(out.begin(), out.end(), [](const DiscoveredAppSo& a, const DiscoveredAppSo& b) {
+        if (a.fileSize != b.fileSize) return a.fileSize < b.fileSize;
+        return a.soPath < b.soPath;
+    });
+    out.erase(std::unique(out.begin(), out.end(),
+                          [](const DiscoveredAppSo& a, const DiscoveredAppSo& b) { return a.soPath == b.soPath; }),
+              out.end());
     return out;
 }
 

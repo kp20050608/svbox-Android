@@ -2578,6 +2578,7 @@ napi_value GetHostCapabilityNapi(napi_env env, napi_callback_info info) {
         setStr("executionTierDetail", ti.detail);
         setBool("wasmCacheEnabled", ti.wasmCacheEnabled);
         setBool("tier1HwAvailable", ti.tier1HwAvailable);
+        setBool("wcmAvailable", ti.wcmAvailable);
         setBool("tier2HwAvailable", ti.fortAvailable);
         setBool("phoneTargetBuild", ti.phoneTargetBuild);
     }

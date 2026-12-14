@@ -44,6 +44,19 @@ public class MainActivity extends Activity {
     private Button btnClearBase;
     private TextView tvLabelBadge;
 
+    // Visual Animation Benchmark Tab
+    private Button btnTabAnim;
+    private Button btnTabBench;
+    private LinearLayout animSection;
+    private LinearLayout benchSection;
+    private AnimBenchView animView;
+    private TextView tvAnimSummary;
+    private Button btnAnimToggle;
+    private Button[] sceneBtns = new Button[3];
+    private Button[] loadBtns = new Button[3];
+    private boolean showingAnimTab = true;
+    private boolean animWasRunningBeforePause = false;
+
     private volatile boolean running = false;
     private String currentLabel = "android";
     private int currentRound = 1;
@@ -65,6 +78,24 @@ public class MainActivity extends Activity {
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         handleAutoRunIntent(intent);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (showingAnimTab && animView != null && animWasRunningBeforePause) {
+            animView.startAnim();
+            updateAnimControls();
+        }
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        if (animView != null) {
+            animWasRunningBeforePause = animView.isAnimRunning();
+            animView.pauseAnim();
+        }
     }
 
     private int dp(int v) {
@@ -103,11 +134,161 @@ public class MainActivity extends Activity {
         root.addView(title);
 
         TextView sub = new TextView(this);
-        sub.setText("鸿蒙原生 / 桌易通 / 原生直通 / 手机模式 0-WCM +FORT 统一同源基准");
+        sub.setText("实时动画帧率对比演示 & 16 项同源性能基准（无加速 vs FORT 加速 / 原生直通）");
         sub.setTextColor(0xFF8EA1B8);
         sub.setTextSize(12);
-        sub.setPadding(0, dp(2), 0, dp(10));
+        sub.setPadding(0, dp(2), 0, dp(8));
         root.addView(sub);
+
+        // Top Mode Tab Switcher: Visual Animation Demo vs Full 16-Item Benchmark
+        LinearLayout tabRow = new LinearLayout(this);
+        tabRow.setOrientation(LinearLayout.HORIZONTAL);
+        tabRow.setPadding(0, 0, 0, dp(8));
+        btnTabAnim = makeBtn("▶ 实时动画测试 (FPS)", 0xFF0A59F7);
+        btnTabAnim.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                switchMainTab(true);
+            }
+        });
+        btnTabBench = makeBtn("全面基准测试 (16 项)", 0xFF263344);
+        btnTabBench.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                switchMainTab(false);
+            }
+        });
+        tabRow.addView(btnTabAnim);
+        tabRow.addView(btnTabBench);
+        root.addView(tabRow);
+
+        // ============================================================
+        // TAB 1: Real-Time Visual Animation Benchmark (FPS + HUD)
+        // ============================================================
+        animSection = new LinearLayout(this);
+        animSection.setOrientation(LinearLayout.VERTICAL);
+
+        animView = new AnimBenchView(this);
+        LinearLayout.LayoutParams avLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(330));
+        avLp.setMargins(0, 0, 0, dp(8));
+        animView.setLayoutParams(avLp);
+        animView.setStatsListener(new AnimBenchView.StatsListener() {
+            @Override
+            public void onStatsUpdated(final String summaryLine) {
+                uiHandler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (tvAnimSummary != null) {
+                            tvAnimSummary.setText(summaryLine);
+                        }
+                    }
+                });
+            }
+        });
+        animSection.addView(animView);
+
+        tvAnimSummary = new TextView(this);
+        tvAnimSummary.setBackgroundColor(0xFF151C26);
+        tvAnimSummary.setTextColor(0xFFD5E1EE);
+        tvAnimSummary.setTextSize(11);
+        tvAnimSummary.setTypeface(Typeface.MONOSPACE);
+        tvAnimSummary.setPadding(dp(8), dp(6), dp(8), dp(6));
+        tvAnimSummary.setText("点击画面可交互扰动 · 切换下方场景/负载即可实时观察 FPS 与渲染耗时");
+        animSection.addView(tvAnimSummary);
+
+        // Scene selector row
+        LinearLayout sceneRow = new LinearLayout(this);
+        sceneRow.setOrientation(LinearLayout.HORIZONTAL);
+        sceneRow.setPadding(0, dp(6), 0, 0);
+        String[] sceneNames = new String[] {"光影粒子物理", "动态分形", "3D 矩阵星云"};
+        for (int i = 0; i < 3; i++) {
+            final int sIdx = i;
+            Button sb = makeBtn(sceneNames[i], 0xFF263344);
+            sb.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    animView.setScene(sIdx);
+                    updateAnimControls();
+                }
+            });
+            sceneBtns[i] = sb;
+            sceneRow.addView(sb);
+        }
+        animSection.addView(sceneRow);
+
+        // Load level row
+        LinearLayout loadRow = new LinearLayout(this);
+        loadRow.setOrientation(LinearLayout.HORIZONTAL);
+        String[] loadNames = new String[] {"标准 (280×180)", "高负载 (360×230)", "极限 (480×300)"};
+        for (int i = 0; i < 3; i++) {
+            final int lIdx = i;
+            Button lb = makeBtn(loadNames[i], 0xFF263344);
+            lb.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    animView.setLoadLevel(lIdx);
+                    updateAnimControls();
+                }
+            });
+            loadBtns[i] = lb;
+            loadRow.addView(lb);
+        }
+        animSection.addView(loadRow);
+
+        // Playback controls row
+        LinearLayout animCtrlRow = new LinearLayout(this);
+        animCtrlRow.setOrientation(LinearLayout.HORIZONTAL);
+        btnAnimToggle = makeBtn("⏸ 暂停动画", 0xFF1F7AE0);
+        btnAnimToggle.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (animView.isAnimRunning()) {
+                    animView.pauseAnim();
+                } else {
+                    animView.startAnim();
+                }
+                updateAnimControls();
+            }
+        });
+        Button btnAnimReset = makeBtn("↺ 重置统计", 0xFF424B57);
+        btnAnimReset.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                animView.resetStats();
+                tvAnimSummary.setText("已重置帧率统计...");
+            }
+        });
+        Button btnAnimCopy = makeBtn("复制帧率摘要", 0xFF2B6F52);
+        btnAnimCopy.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                if (cm != null) {
+                    cm.setPrimaryClip(ClipData.newPlainText("SVBoxAnim", animView.getSummaryLine()));
+                    Toast.makeText(MainActivity.this, "已复制动画帧率摘要", Toast.LENGTH_SHORT).show();
+                }
+            }
+        });
+        animCtrlRow.addView(btnAnimToggle);
+        animCtrlRow.addView(btnAnimReset);
+        animCtrlRow.addView(btnAnimCopy);
+        animSection.addView(animCtrlRow);
+
+        TextView animHint = new TextView(this);
+        animHint.setTextColor(0xFF8EA1B8);
+        animHint.setTextSize(11);
+        animHint.setPadding(dp(4), dp(6), dp(4), dp(4));
+        animHint.setText("对比方法：所有动画像素着色、3D 矩阵变换与物理碰撞均在未签名原生 .so 中逐帧实时计算。\n在模拟器顶部徽标或菜单切换「FORT 加速 / 无加速」，即可直观录制流畅度与 FPS 曲线对比。");
+        animSection.addView(animHint);
+
+        root.addView(animSection);
+
+        // ============================================================
+        // TAB 2: Full 16-Item Cross-Platform Benchmark Suite
+        // ============================================================
+        benchSection = new LinearLayout(this);
+        benchSection.setOrientation(LinearLayout.VERTICAL);
 
         // Environment Card
         tvEnv = new TextView(this);
@@ -117,17 +298,17 @@ public class MainActivity extends Activity {
         tvEnv.setTypeface(Typeface.MONOSPACE);
         tvEnv.setPadding(dp(10), dp(10), dp(10), dp(10));
         tvEnv.setText("正在探测运行环境...");
-        root.addView(tvEnv);
+        benchSection.addView(tvEnv);
 
         // Label preset row
         LinearLayout labelRow = new LinearLayout(this);
         labelRow.setOrientation(LinearLayout.HORIZONTAL);
         labelRow.setPadding(0, dp(8), 0, dp(2));
         String[][] presets = new String[][] {
-            {"手机模式", "phone_fort"},
+            {"FORT加速", "phone_fort"},
+            {"无加速对比", "phone_no_accel"},
             {"原生直通", "pc_native"},
-            {"桌易通", "zhuoyitong"},
-            {"Android", "android"}
+            {"桌易通", "zhuoyitong"}
         };
         for (final String[] p : presets) {
             Button pb = makeBtn(p[0], 0xFF263344);
@@ -140,14 +321,14 @@ public class MainActivity extends Activity {
             });
             labelRow.addView(pb);
         }
-        root.addView(labelRow);
+        benchSection.addView(labelRow);
 
         tvLabelBadge = new TextView(this);
         tvLabelBadge.setTextColor(0xFF7EC8FF);
         tvLabelBadge.setTextSize(12);
         tvLabelBadge.setPadding(dp(4), dp(2), dp(4), dp(6));
         updateLabelBadge();
-        root.addView(tvLabelBadge);
+        benchSection.addView(tvLabelBadge);
 
         // Main Action Buttons Row 1
         LinearLayout row1 = new LinearLayout(this);
@@ -168,7 +349,7 @@ public class MainActivity extends Activity {
         });
         row1.addView(btnRun);
         row1.addView(btnCopy);
-        root.addView(row1);
+        benchSection.addView(row1);
 
         // Action Buttons Row 2
         LinearLayout row2 = new LinearLayout(this);
@@ -194,7 +375,7 @@ public class MainActivity extends Activity {
         });
         row2.addView(btnBaseline);
         row2.addView(btnClearBase);
-        root.addView(row2);
+        benchSection.addView(row2);
 
         // Progress Bar + Status
         progressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
@@ -204,14 +385,14 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(12));
         plp.setMargins(0, dp(8), 0, dp(4));
         progressBar.setLayoutParams(plp);
-        root.addView(progressBar);
+        benchSection.addView(progressBar);
 
         tvStatus = new TextView(this);
         tvStatus.setTextColor(0xFFFFD166);
         tvStatus.setTextSize(12);
-        tvStatus.setText("就绪：点击「开始全项测试」运行 16 项同源性能基准（冷启后重启 App 再测可自动对比 FORT .wcache 加速比）");
+        tvStatus.setText("就绪：点击「开始全项测试」运行 16 项同源性能基准（可对比无加速 / FORT 加速 / 原生直通）");
         tvStatus.setPadding(0, dp(2), 0, dp(8));
-        root.addView(tvStatus);
+        benchSection.addView(tvStatus);
 
         // Report Display
         tvReport = new TextView(this);
@@ -222,10 +403,47 @@ public class MainActivity extends Activity {
         tvReport.setPadding(dp(10), dp(10), dp(10), dp(10));
         tvReport.setGravity(Gravity.TOP | Gravity.START);
         tvReport.setTextIsSelectable(true);
-        root.addView(tvReport);
+        benchSection.addView(tvReport);
+
+        root.addView(benchSection);
 
         setContentView(scroll);
         refreshReportView();
+        switchMainTab(true);
+    }
+
+    private void switchMainTab(boolean animTab) {
+        showingAnimTab = animTab;
+        animSection.setVisibility(animTab ? View.VISIBLE : View.GONE);
+        benchSection.setVisibility(animTab ? View.GONE : View.VISIBLE);
+        btnTabAnim.setBackgroundColor(animTab ? 0xFF0A59F7 : 0xFF263344);
+        btnTabBench.setBackgroundColor(animTab ? 0xFF263344 : 0xFF0A59F7);
+        if (animTab) {
+            animView.startAnim();
+            animWasRunningBeforePause = true;
+        } else {
+            animView.pauseAnim();
+            animWasRunningBeforePause = false;
+        }
+        updateAnimControls();
+    }
+
+    private void updateAnimControls() {
+        if (animView == null) return;
+        int curScene = animView.getScene();
+        int curLoad = animView.getLoadLevel();
+        for (int i = 0; i < 3; i++) {
+            if (sceneBtns[i] != null) {
+                sceneBtns[i].setBackgroundColor(i == curScene ? 0xFF0A59F7 : 0xFF263344);
+            }
+            if (loadBtns[i] != null) {
+                loadBtns[i].setBackgroundColor(i == curLoad ? 0xFF2B6F52 : 0xFF263344);
+            }
+        }
+        if (btnAnimToggle != null) {
+            btnAnimToggle.setText(animView.isAnimRunning() ? "⏸ 暂停动画" : "▶ 继续动画");
+            btnAnimToggle.setBackgroundColor(animView.isAnimRunning() ? 0xFF1F7AE0 : 0xFFED6F21);
+        }
     }
 
     private void updateLabelBadge() {
@@ -272,6 +490,10 @@ public class MainActivity extends Activity {
                     public void run() {
                         tvEnv.setText(sb.toString());
                         updateLabelBadge();
+                        if (animView != null) {
+                            String banner = sb.toString().contains("ACTIVE") ? "4G Arena · Native .so" : "Native VA · .so";
+                            animView.setModeBanner(banner);
+                        }
                     }
                 });
             }
@@ -287,7 +509,24 @@ public class MainActivity extends Activity {
         }
         int rnd = intent.getIntExtra("round", -1);
         if (rnd > 0) currentRound = rnd;
+        int sceneReq = intent.getIntExtra("scene", -1);
+        if (sceneReq >= 0 && sceneReq <= 2 && animView != null) {
+            animView.setScene(sceneReq);
+            updateAnimControls();
+        }
+        int loadReq = intent.getIntExtra("load", -1);
+        if (loadReq >= 0 && loadReq <= 2 && animView != null) {
+            animView.setLoadLevel(loadReq);
+            updateAnimControls();
+        }
+        String tabReq = intent.getStringExtra("tab");
+        if ("bench".equals(tabReq)) {
+            switchMainTab(false);
+        } else if ("anim".equals(tabReq)) {
+            switchMainTab(true);
+        }
         if (intent.getBooleanExtra("autoRun", false)) {
+            switchMainTab(false);
             int warmup = intent.getIntExtra("warmup", 2);
             startBenchmark(currentLabel, currentRound, warmup);
         }

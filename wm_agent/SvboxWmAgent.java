@@ -1114,6 +1114,20 @@ public class SvboxWmAgent {
     private void runDexoptThirdPartyAppsPass() {
         try {
             if (!isSystemFullyBooted() || systemContext == null) return;
+            // Respect Zero-WCM Phone Mode policy (pm.dexopt.bg-dexopt=verify):
+            // never generate unsigned speed-profile base.odex that triggers libart.so->odex SIGSEGV storms.
+            try {
+                Class<?> spCls = Class.forName("android.os.SystemProperties");
+                String bgFilter = (String) spCls.getMethod("get", String.class, String.class)
+                        .invoke(null, "pm.dexopt.bg-dexopt", "");
+                String instFilter = (String) spCls.getMethod("get", String.class, String.class)
+                        .invoke(null, "pm.dexopt.install", "");
+                if ("verify".equals(bgFilter) || "extract".equals(bgFilter) ||
+                        "quicken".equals(bgFilter) || "assume-verified".equals(bgFilter) ||
+                        "verify".equals(instFilter)) {
+                    return;
+                }
+            } catch (Throwable ignored) {}
             // Ensure artd binder reference is held before triggering compile jobs
             refreshServicesOnce();
             Object pm = systemContext.getClass().getMethod("getPackageManager").invoke(systemContext);

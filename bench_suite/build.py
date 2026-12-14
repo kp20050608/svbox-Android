@@ -129,6 +129,8 @@ import android.view.View;
 public class Activity extends Context {
     protected void onCreate(Bundle savedInstanceState) {}
     protected void onNewIntent(Intent intent) {}
+    protected void onResume() {}
+    protected void onPause() {}
     public Intent getIntent() { return null; }
     public void setContentView(View v) {}
 }
@@ -140,6 +142,67 @@ public class Typeface {
     public static final Typeface MONOSPACE = null;
 }
 """,
+    "android/graphics/Bitmap.java": """package android.graphics;
+public final class Bitmap {
+    public enum Config { ARGB_8888 }
+    public static Bitmap createBitmap(int w, int h, Config cfg) { return null; }
+    public void setPixels(int[] pixels, int offset, int stride, int x, int y, int w, int h) {}
+    public void recycle() {}
+}
+""",
+    "android/graphics/Rect.java": """package android.graphics;
+public final class Rect {
+    public int left, top, right, bottom;
+    public void set(int l, int t, int r, int b) {}
+}
+""",
+    "android/graphics/RectF.java": """package android.graphics;
+public class RectF {
+    public float left, top, right, bottom;
+    public void set(float l, float t, float r, float b) {}
+}
+""",
+    "android/graphics/Path.java": """package android.graphics;
+public class Path {
+    public void reset() {}
+    public void moveTo(float x, float y) {}
+    public void lineTo(float x, float y) {}
+    public void close() {}
+}
+""",
+    "android/graphics/Paint.java": """package android.graphics;
+public class Paint {
+    public enum Style { FILL, STROKE, FILL_AND_STROKE }
+    public void setColor(int c) {}
+    public void setStyle(Style s) {}
+    public void setStrokeWidth(float w) {}
+    public void setAntiAlias(boolean aa) {}
+    public void setFilterBitmap(boolean fb) {}
+    public void setTextSize(float s) {}
+    public Typeface setTypeface(Typeface tf) { return tf; }
+}
+""",
+    "android/graphics/Canvas.java": """package android.graphics;
+public class Canvas {
+    public void drawColor(int c) {}
+    public void drawBitmap(Bitmap b, Rect src, Rect dst, Paint p) {}
+    public void drawRoundRect(RectF r, float rx, float ry, Paint p) {}
+    public void drawText(String text, float x, float y, Paint p) {}
+    public void drawLine(float sx, float sy, float ex, float ey, Paint p) {}
+    public void drawPath(Path path, Paint p) {}
+}
+""",
+    "android/view/MotionEvent.java": """package android.view;
+public final class MotionEvent {
+    public static final int ACTION_DOWN = 0;
+    public static final int ACTION_UP = 1;
+    public static final int ACTION_MOVE = 2;
+    public static final int ACTION_CANCEL = 3;
+    public int getAction() { return 0; }
+    public float getX() { return 0f; }
+    public float getY() { return 0f; }
+}
+""",
     "android/view/Gravity.java": """package android.view;
 public class Gravity {
     public static final int TOP = 0x30;
@@ -148,7 +211,11 @@ public class Gravity {
 """,
     "android/view/View.java": """package android.view;
 import android.content.Context;
+import android.content.res.Resources;
+import android.graphics.Canvas;
 public class View {
+    public static final int VISIBLE = 0;
+    public static final int GONE = 8;
     public interface OnClickListener { void onClick(View v); }
     public View(Context c) {}
     public void setBackgroundColor(int color) {}
@@ -156,6 +223,14 @@ public class View {
     public void setLayoutParams(ViewGroup.LayoutParams p) {}
     public void setOnClickListener(OnClickListener l) {}
     public void setEnabled(boolean e) {}
+    public void setVisibility(int v) {}
+    public int getWidth() { return 0; }
+    public int getHeight() { return 0; }
+    public Resources getResources() { return null; }
+    public void invalidate() {}
+    public void postInvalidate() {}
+    protected void onDraw(Canvas canvas) {}
+    public boolean onTouchEvent(MotionEvent ev) { return false; }
 }
 """,
     "android/view/ViewGroup.java": """package android.view;
@@ -588,19 +663,27 @@ def build_ohos_native():
 
 def build_android_jni_so():
     os.makedirs(OUT_DIR, exist_ok=True)
+    os.makedirs(BUILD_DIR, exist_ok=True)
     out_so = os.path.join(OUT_DIR, "libsvbox_bench_jni.so")
+    obj_kernels = os.path.join(BUILD_DIR, "bench_kernels.o")
+    obj_jni = os.path.join(BUILD_DIR, "bench_jni.o")
+    common_flags = [
+        NDK_CLANG,
+        "--target=aarch64-linux-android29",
+        f"--sysroot={ANDROID_SYSROOT}",
+        "-O2", "-std=c11", "-march=armv8-a+crypto", "-funwind-tables", "-fPIC",
+        "-I" + os.path.join(HERE, "core"),
+    ]
+    run(common_flags + ["-c", os.path.join(HERE, "core", "bench_kernels.c"), "-o", obj_kernels])
+    run(common_flags + ["-fno-vectorize", "-fno-slp-vectorize", "-c", os.path.join(HERE, "android", "jni", "bench_jni.c"), "-o", obj_jni])
     run([
         NDK_CLANG,
         "--target=aarch64-linux-android29",
         f"--sysroot={ANDROID_SYSROOT}",
-        "-O2", "-std=c11", "-march=armv8-a+crypto", "-funwind-tables",
-        "-fPIC", "-shared",
-        "-fuse-ld=lld", "-Wl,--eh-frame-hdr", "-Wl,-Bsymbolic",
+        "-shared", "-fuse-ld=lld", "-Wl,--eh-frame-hdr", "-Wl,-Bsymbolic",
         "-Wl,-z,max-page-size=4096",
         f"-L{ANDROID_LIB_DIR}", "-nodefaultlibs",
-        "-I" + os.path.join(HERE, "core"),
-        os.path.join(HERE, "core", "bench_kernels.c"),
-        os.path.join(HERE, "android", "jni", "bench_jni.c"),
+        obj_kernels, obj_jni,
         "-lc", "-ldl",
         "-o", out_so,
     ])

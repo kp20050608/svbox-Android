@@ -7,7 +7,7 @@ import {
   instanceConfigStore,
   ResolutionPresetItem
 } from '../common/AppWindowPrefs';
-import { getDeviceFormFactor, getHostCapability } from '../common/DeviceProfile';
+import { getDeviceFormFactor, getHostCapability, isPhoneStandaloneOnlyMode } from '../common/DeviceProfile';
 import { initAppLang, normalizeLangPref, tr } from '../common/I18n';
 import { syncExtraMountsConfig } from '../common/ExtraMountsHelper';
 import { PersistedMountEntry } from '../common/UserDirHelper';
@@ -52,9 +52,12 @@ export function formatBaseImageLabel(id: string, lang?: string): string {
 }
 
 export function formatRunModeLabel(runMode: string, lang?: string): string {
+  if (isPhoneStandaloneOnlyMode()) {
+    return tr('传统模拟器（独立窗口）', 'Classic Emulator (Standalone)', lang);
+  }
   return runMode === 'multiwindow'
-    ? tr('应用融合模式', 'App Fusion Mode', lang)
-    : tr('传统模拟器模式', 'Classic Emulator Mode', lang);
+    ? tr('应用融合（自由窗口）', 'App Fusion (Freeform)', lang)
+    : tr('传统模拟器（独立窗口）', 'Classic Emulator (Standalone)', lang);
 }
 
 export function normalizeGmsMode(mode: string | undefined, legacyEnableGms?: boolean): string {
@@ -299,6 +302,12 @@ export function normalizeArm32TranslatorMode(mode: string | undefined): string {
 }
 
 export function normalizeExecutionMode(mode: string | undefined): string {
+  if (mode === 'native_wcm' || mode === 'wcm' || mode === 'tier1_native') {
+    return 'native_wcm';
+  }
+  if (mode === 'no_accel' || mode === 'interpreter' || mode === 'no_jit') {
+    return 'no_accel';
+  }
   if (mode === 'hybrid_jit' || mode === 'hybrid' ||
       mode === 'tier2_wasm_jit' || mode === 'tier2_wasm_nocache') {
     return 'hybrid_jit';
@@ -307,11 +316,13 @@ export function normalizeExecutionMode(mode: string | undefined): string {
 }
 
 export function formatExecutionModeLabel(mode: string | undefined, lang?: string): string {
-  if (mode === 'tier1_native') return tr('原生运行（1.0×）', 'Native (1.0x)', lang);
-  if (mode === 'tier1s_signed_hsp') return tr('原生运行（1.0× 无 JIT）', 'Native (1.0x Zero-JIT)', lang);
+  if (mode === 'tier1_native') return tr('原生直通 (WCM)', 'Native Direct (WCM)', lang);
+  if (mode === 'tier1s_signed_hsp') return tr('坚盾纯签名模式', 'Shield Signed-Only', lang);
   const norm: string = normalizeExecutionMode(mode);
-  if (norm === 'hybrid_jit') return tr('混合 JIT（FORT）', 'Hybrid JIT (FORT)', lang);
-  return tr('原生运行（无 JIT / 坚盾兼容）', 'Native (Zero-JIT / Shield Safe)', lang);
+  if (norm === 'native_wcm') return tr('原生直通 (WCM 测试)', 'Native Direct (WCM Test)', lang);
+  if (norm === 'no_accel') return tr('无加速模式（纯解释）', 'No-Accel (Interpreter)', lang);
+  if (norm === 'hybrid_jit') return tr('FORT 混合加速', 'FORT Hybrid Acceleration', lang);
+  return tr('坚盾纯签名模式', 'Shield Signed-Only', lang);
 }
 
 export function formatArm32TranslatorModeLabel(mode: string, lang?: string): string {
@@ -336,6 +347,15 @@ class InstanceManagerStore {
   private settings: GlobalSettings = defaultGlobalSettings();
 
   private syncFusionRunModes(): void {
+    if (isPhoneStandaloneOnlyMode()) {
+      this.settings.fusionDeviceId = '';
+      this.settings.autoStartFusionOnLaunch = false;
+      for (let i: number = 0; i < this.instances.length; i++) {
+        this.instances[i].runMode = 'emulator';
+        this.instances[i].displayHost = 'standalone';
+      }
+      return;
+    }
     const fid: string = this.settings.fusionDeviceId;
     let found: boolean = false;
     for (let i: number = 0; i < this.instances.length; i++) {
@@ -371,7 +391,7 @@ class InstanceManagerStore {
       androidVersion: 'Android 14',
       baseImageId: 'redroid14',
       dataSubdir: 'userdata14',
-      runMode: (form === 'phone' || form === 'foldable') ? 'emulator' : (legacy.runMode === 'emulator' ? 'emulator' : 'multiwindow'),
+      runMode: isPhoneStandaloneOnlyMode(cap) ? 'emulator' : (legacy.runMode === 'emulator' ? 'emulator' : 'multiwindow'),
       resolutionKey: preset.key,
       width: preset.w,
       height: preset.h,
@@ -380,7 +400,7 @@ class InstanceManagerStore {
       gpuMode: legacy.gpuMode,
       syscallMode: 'adaptive',
       arm32TranslatorMode: 'auto',
-      executionMode: 'native',
+      executionMode: isPhoneStandaloneOnlyMode(cap) ? 'hybrid_jit' : 'native',
       profile: form === 'foldable' ? 'Balanced' : legacy.profile,
       cpuCores: clampedCores,
       memLimitMb: clampedMem,
@@ -409,6 +429,8 @@ class InstanceManagerStore {
   private ensureLoaded(filesDir: string): void {
     if (this.loaded && this.filePath.length > 0) return;
     if (filesDir.length === 0) return;
+    // Probe host capability once so phoneTargetBuild is cached before syncFusionRunModes() runs
+    getHostCapability(filesDir);
     this.filePath = `${filesDir}/instances_v2.json`;
     this.loaded = true;
     try {
@@ -598,8 +620,8 @@ class InstanceManagerStore {
       this.nextIndex += 1;
       const now: number = Date.now() + i;
       const id: string = `inst_${now}_${idx}`;
-      // Globally only 1 device may be bound to Fusion Mode ('multiwindow').
-      const resolvedRunMode: string = (this.settings.fusionDeviceId.length === 0 && i === 0 && opts.runMode === 'multiwindow')
+      // Globally only 1 device may be bound to Fusion Mode ('multiwindow'); disabled in Phone Mode.
+      const resolvedRunMode: string = (!isPhoneStandaloneOnlyMode(cap) && this.settings.fusionDeviceId.length === 0 && i === 0 && opts.runMode === 'multiwindow')
         ? 'multiwindow'
         : 'emulator';
       if (resolvedRunMode === 'multiwindow') {
@@ -622,7 +644,7 @@ class InstanceManagerStore {
         gpuMode: opts.gpuMode,
         syscallMode: 'adaptive',
         arm32TranslatorMode: 'auto',
-        executionMode: 'native',
+        executionMode: isPhoneStandaloneOnlyMode() ? 'hybrid_jit' : 'native',
         profile: profile,
         cpuCores: cpuCores,
         memLimitMb: memMb,
