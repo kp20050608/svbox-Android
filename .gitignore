@@ -1,3 +1,8 @@
+# IDE caches
+.idea/
+hap/.idea/
+hap/.cache/
+
 # Android rootfs & images (downloaded externally, never committed)
 rootfs/
 rootfs14/

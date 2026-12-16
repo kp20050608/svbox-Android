@@ -2716,7 +2716,7 @@ std::vector<std::string> AndroidRuntime::BaseSvboxArgs(bool includeStorageSubmou
         "-e", "ANDROID_I18N_ROOT=/apex/com.android.i18n",
         "-e", "ANDROID_TZDATA_ROOT=/apex/com.android.tzdata",
         "-e", "ANDROID_RUNTIME_ROOT=/apex/com.android.runtime",
-        "-e", "EXTERNAL_STORAGE=/sdcard",
+        "-e", "EXTERNAL_STORAGE=/storage/emulated/0",
         "-e", "ASEC_MOUNTPOINT=/mnt/asec",
         "-e", std::string("BOOTCLASSPATH=") + kBootClassPath,
         "-e", std::string("DEX2OATBOOTCLASSPATH=") + kDex2OatBootClassPath,

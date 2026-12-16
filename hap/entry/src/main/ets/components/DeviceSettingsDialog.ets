@@ -3177,8 +3177,8 @@ export struct DeviceSettingsSheet {
     sections.push(`LogDir: ${logDir}`);
     sections.push('========================================\n');
 
-    const files: string[] = ['boot.log', 'fault.log', 'logcat.txt', 'binderd.log', 'propd.log', 'wm_agent.log', 'svbox_net.log'];
-    const limits: number[] = [65536, 65536, 262144, 32768, 32768, 32768, 32768];
+    const files: string[] = ['boot.log', 'fault.log', 'logcat.txt', 'binderd.log', 'propd.log', 'wm_agent.log', 'svbox_net.log', 'netd.log'];
+    const limits: number[] = [65536, 65536, 262144, 32768, 32768, 32768, 32768, 65536];
     for (let i = 0; i < files.length; i++) {
       const name: string = files[i];
       sections.push(`\n---------- ${name} ----------\n`);
